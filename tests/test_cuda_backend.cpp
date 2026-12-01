@@ -1586,7 +1586,7 @@ bool test_nvfp4_moe_provider() {
         ExpertSource gate_source, down_source;
         std::vector<uint8_t> gate_bytes[2], down_bytes[2], gs, ds;
         std::vector<float> row_scales;
-        int pins = 0, borrows = 0, requests = 0;
+        int pins = 0, borrows = 0, requests = 0, consumed = 0;
         // Decode fixture: expert 0 can only arrive after expert 1's batch launched.
         const CudaBackend* decode_backend = nullptr;
         bool delay_zero = false;
@@ -1639,6 +1639,10 @@ bool test_nvfp4_moe_provider() {
         }
         bool evict(const ExpertSource*, const ExpertSource*, int) override { return false; }
         void release_lease(void*) noexcept override { --pins; }
+        void release_consumed_lease(void* token, uint64_t) noexcept override {
+            ++consumed;
+            release_lease(token);
+        }
     } provider;
     CudaBackend backend;
     provider.decode_backend = &backend;
@@ -1676,14 +1680,22 @@ bool test_nvfp4_moe_provider() {
         if (!upload(backend, x, input)) return false;
         // Both experts are routed by every row; each is borrowed once per call.
         provider.delay_zero = rows == 1;
-        const int before = provider.borrows;
+        const int before = provider.borrows, consumed_before = provider.consumed;
         backend.dispatch(node, {&x, &route, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
         if (cpu.dispatch_failed() || backend.dispatch_failed() || provider.pins != 0 ||
-            provider.borrows - before != 2 || !download(backend, y, actual) ||
+            provider.borrows - before != 2 || provider.consumed - consumed_before != (rows == 1 ? 2 : 0) ||
+            !download(backend, y, actual) ||
             !close_enough(actual, expected, 1e-6f)) return false;
         if (rows == 1 && (provider.delivery_order != std::vector<int>{1, 0} ||
                           backend.demand_decode_batches_submitted() != 2)) return false;
         provider.delay_zero = false;
+        if (rows == 1) {
+            const auto waves = backend.demand_decode_batches_submitted();
+            backend.dispatch(node, {&x, &route, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
+            if (backend.dispatch_failed() || provider.pins || provider.consumed != consumed_before + 4 ||
+                backend.demand_decode_batches_submitted() != waves || !download(backend, y, actual) ||
+                !close_enough(actual, expected, 1e-6f)) return false;
+        }
         // An expert that is not ready without waiting is waited for, and no
         // pin outlives the call whichever path produced the output.
         provider.miss_nonblocking = true;
@@ -1701,12 +1713,13 @@ bool test_nvfp4_moe_provider() {
         node.params.i32 = {32, 2, 2, 16, 16, 0, 1, 1, 1, 1, 1};
         Tensor x = device_tensor(backend, 32), y = device_tensor(backend, 32);
         if (!upload(backend, x, std::vector<float>(32, .25f))) return false;
-        const int before = provider.requests;
+        const int before = provider.requests, consumed_before = provider.consumed;
         provider.fail_zero = true;
         backend.set_operator_fallback_policy(OperatorFallbackPolicy::ALLOW_REFERENCE);
         backend.dispatch(node, {&x, &decode_router, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
         provider.fail_zero = false;
-        if (!backend.dispatch_failed() || provider.pins != 0 || provider.requests != before + 1) return false;
+        if (!backend.dispatch_failed() || provider.pins != 0 || provider.requests != before + 1 ||
+            provider.consumed != consumed_before) return false;
     }
     provider.resident_capability = true;
     {

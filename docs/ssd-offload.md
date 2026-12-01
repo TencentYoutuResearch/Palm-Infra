@@ -211,10 +211,12 @@ with the weights and scores it selects.
   the target layer expires its remaining candidates. Starting another pass
   also invalidates outstanding hint lists. Physical reads already in flight
   complete normally.
-* **Reusing a slot in the active layer.** After a single-token CPU ready batch
-  finishes all projections, it can confirm the last use of each weight pair.
-  A hint can then reuse that slot if it comes first in the global eviction
-  order, has no borrowers, and is outside the set retained for the next pass.
+* **Reusing a slot in the active layer.** CPU confirms the last use of each
+  weight pair when a single-token ready batch finishes all projections. CUDA
+  can confirm it after the existing demand wave event or full-batch device
+  synchronization succeeds. A hint can reuse a slot if it comes first in the
+  global eviction order, has no borrowers, and is outside the set retained
+  for the next pass.
   A new request or borrow invalidates the earlier confirmation. CPU streaming
   refills keep the active slots available for outstanding demand.
 

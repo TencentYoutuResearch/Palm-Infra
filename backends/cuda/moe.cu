@@ -1206,18 +1206,24 @@ bool CudaBackend::try_nvfp4_moe(
                         if (!mollm_cuda::report_cuda(cudaEventSynchronize(impl_->moe_demand_batch_done),
                                 "demand MoE batch retirement")) return fail();
                         completed_routes += wave.experts.size();
+                        const bool done = next.status == ExpertBatchStatus::Done;
+                        if (done != (completed_routes == total_routes) || (!done &&
+                            (next.status != ExpertBatchStatus::Ready ||
+                             !std::all_of(next.leases.begin(), next.leases.end(), valid_lease)))) return fail();
+                        // The queue delivers each ID once and the event covers all its GPU reads.
+                        for (auto& lease : wave.leases) lease.finish_use();
+                        if (done) break;
                         wave = std::move(next);
-                        if (wave.status == ExpertBatchStatus::Done && completed_routes == total_routes) break;
-                        if (wave.status != ExpertBatchStatus::Ready ||
-                            !std::all_of(wave.leases.begin(), wave.leases.end(), valid_lease)) return fail();
                     }
                     ++impl_->moe_demand_gpu_calls;
                     return true;
                 }
-                enqueue();
+                const bool enqueued = enqueue();
                 if (impl_->failed) return true;  // fail() has already drained the device.
-                if (!mollm_cuda::report_cuda(cudaDeviceSynchronize(), "demand MoE lease completion"))
+                if (!enqueued || !mollm_cuda::report_cuda(cudaDeviceSynchronize(), "demand MoE lease completion"))
                     return fail();
+                if (rows == 1)
+                    for (auto& lease : leases) lease.finish_use();
                 ++impl_->moe_demand_gpu_calls;
                 return true;
             }
@@ -1279,5 +1285,8 @@ bool CudaBackend::try_nvfp4_moe(
     mollm_cuda::launch_moe_activation(gate_up, gate_up + inter, weights.data(),
                                       activated, routes, inter, 2 * inter);
     mollm_cuda::launch_nvfp4_projections(down_jobs.data(), routes, hidden, inter);
-    return finish(true);
+    const bool handled = finish(true);
+    if (rows == 1 && wait_for_experts && handled && !impl_->failed)
+        for (auto& lease : leases) lease.finish_use();
+    return handled;
 }
