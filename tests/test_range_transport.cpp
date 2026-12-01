@@ -41,7 +41,7 @@ void check_reads(mollm::RangeTransport& transport, const std::vector<uint8_t>& e
                              {expected.size() - 1, 1}, {expected.size(), 0}}) {
         std::vector<uint8_t> part(range.second, 0xee);
         check(transport.read(range.first, part.data(), part.size()) &&
-              !std::memcmp(part.data(), expected.data() + range.first, range.second), what);
+              (part.empty() || !std::memcmp(part.data(), expected.data() + range.first, part.size())), what);
     }
     // One contiguous range delivered into three buffers, one of them empty.
     std::vector<uint8_t> a(100), b, c(3000);
