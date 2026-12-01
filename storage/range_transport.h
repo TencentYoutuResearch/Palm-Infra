@@ -82,7 +82,18 @@ public:
     // Optional decode policy for a worker that can poll its device completions.
     virtual bool supports_worker_decode_poll() const { return false; }
     virtual bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) = 0;
+    // index and count describe new misses in this layer batch. The cache owns
+    // writable padding on both sides of the payload for aligned device reads.
+    virtual bool submit_expert(size_t slot, uint64_t offset, void* dst, size_t bytes,
+                               size_t /*index*/, size_t /*count*/,
+                               size_t /*padding_before*/, size_t /*padding_after*/) {
+        return submit(slot, offset, dst, bytes);
+    }
     virtual Completion wait() = 0;
+    // Multiplexing queues may reap whichever device finishes first. A false
+    // return leaves every outstanding slot borrowed.
+    virtual bool can_try_wait() const { return false; }
+    virtual bool try_wait(Completion&) { return false; }
     // Reap an outstanding read. A polling worker returns to ordinary waits
     // when its scope ends, including while the device is still working.
     virtual Completion wait_for_completion(const std::atomic<bool>&) { return wait(); }
@@ -127,6 +138,9 @@ public:
     // filling only the bytes that exist, so a caller can always round a range
     // out to whole units. Every other read still works.
     virtual size_t direct_alignment() const { return 0; }
+    // For fixed registered slots, keep payload and file offset congruent modulo
+    // this power of two, with room for a direct read rounded to full pages.
+    virtual size_t slot_file_alignment() const { return 1; }
 
     // Short name for diagnostics, such as "file" or "memory".
     virtual const char* kind() const = 0;

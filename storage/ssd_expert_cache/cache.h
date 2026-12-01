@@ -382,6 +382,7 @@ private:
     struct IoJob {
         std::vector<Entry*> entries;
         static constexpr uint8_t ExpertPair = 6;
+        size_t batch_index = 0, batch_size = 1;
         uint8_t component = 0;
         uint64_t trace_id = 0;
         uint64_t read_start_ns = 0;

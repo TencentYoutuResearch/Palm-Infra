@@ -15,13 +15,25 @@ parser.add_argument("device", choices=["cpu","cuda"])
 parser.add_argument("prompt", nargs="+")
 parser.add_argument("--cache-mib", type=int, default=4096)
 parser.add_argument("--tokens", type=int, default=8)
-parser.add_argument("--paths", type=int, choices=[1,2], default=1)
+parser.add_argument("--paths", type=int, choices=[1,2], help="remote QPs (one by default, two in dual-source mode)")
 parser.add_argument("--workers", type=int)
+parser.add_argument("--dual-source", action="store_true", help="read experts from local O_DIRECT NVMe and remote DRAM together (two QPs)")
+parser.add_argument("--split-granularity", choices=("whole", "half", "eighth"),
+                    help="dual-source payload grid; default half, also enables dual-source mode")
 parser.add_argument("--no-expert-decode-poll", action="store_true",
                     help="block on expert queues instead of polling during CUDA decode")
 parser.add_argument("--repeat", type=int, default=1)
 args = parser.parse_args()
+mixed = args.dual_source or args.split_granularity is not None
+if mixed and args.paths == 1:
+    parser.error("dual-source mode requires two remote QPs")
+args.paths = args.paths or (2 if mixed else 1)
+if args.workers is not None and args.workers < 1:
+    parser.error("--workers must be positive")
 env = os.environ.copy()
+env.pop("MOLLM_DUAL_SOURCE_GRID", None)
+if mixed:
+    env["MOLLM_DUAL_SOURCE_GRID"] = args.split_granularity or "half"
 env.pop("MOLLM_ROCE_DUAL", None)
 if args.no_expert_decode_poll:
     env["MOLLM_ROCE_DISABLE_DECODE_POLL"] = "1"
@@ -33,6 +45,8 @@ desc = subprocess.check_output([*ssh,shlex.join([serve,args.remote_package,"--de
 size, experts, layers, payload, pinned = map(int, desc.split())
 if size != args.package.stat().st_size or not 0 < payload <= pinned:
     sys.exit("model size or remote expert layout mismatch")
+if mixed and payload != experts * 2_780_160:
+    sys.exit("dual-source benchmark calibration requires 2,780,160-byte experts")
 limit = pinned + (64 << 20)
 command = (f"sudo -n prlimit --pid $$ --memlock={limit}:{limit} && exec " +
            shlex.join((["env", "MOLLM_ROCE_DUAL=1"] if args.paths == 2 else []) + ["numactl","--interleave=all","--cpunodebind=4",serve,args.remote_package,"--experts"]))
@@ -52,7 +66,7 @@ with a,b:
     server = subprocess.Popen([*ssh,command],stdin=a,stdout=a)
     try:
         client = subprocess.Popen([args.work/"decode",args.device,"once",args.package,"--full",
-                                   str(args.cache_mib),str(args.workers or args.paths),str(args.tokens),str(args.repeat),*args.prompt],stdin=b,stdout=b,env=env)
+                                   str(args.cache_mib),str(args.workers or (10 if mixed else args.paths)),str(args.tokens),str(args.repeat),*args.prompt],stdin=b,stdout=b,env=env)
         try:
             a.close()
             b.close()

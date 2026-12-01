@@ -48,6 +48,7 @@ public:
         ready_.reserve(depth);
     }
     bool open() { return syscall(SYS_io_setup, unsigned(slots_.size()), &ctx_) == 0; }
+    size_t max_depth() const override { return slots_.size(); }
     bool supports_worker_decode_poll() const override { return true; }
     ~DirectReadQueue() override {
         while (outstanding_) wait();
@@ -89,7 +90,17 @@ public:
         return wait_for_completion(blocking);
     }
 
+    bool can_try_wait() const override { return true; }
+    bool try_wait(Completion& done) override { return outstanding_ && reap(0, done); }
+
     Completion wait_for_completion(const std::atomic<bool>& poll) override {
+        Completion done;
+        while (!reap(poll.load(std::memory_order_relaxed) ? 0 : 1, done)) {}
+        return done;
+    }
+
+private:
+    bool reap(long minimum, Completion& done) {
         if (ready_.empty()) {
             io_event event{};
             long rc;
@@ -97,9 +108,9 @@ public:
                 // min_nr=0 reaps an available completion without sleeping.
                 // Recheck the scope so pending reads can drain with a blocking
                 // wait after generation ends or the cache begins shutting down.
-                const long minimum = poll.load(std::memory_order_relaxed) ? 0 : 1;
                 rc = syscall(SYS_io_getevents, ctx_, minimum, 1L, &event, nullptr);
-            } while (rc == 0 || (rc < 0 && errno == EINTR));
+            } while (rc < 0 && errno == EINTR);
+            if (rc == 0) return false;
             if (rc == 1) {
                 const size_t slot = event.data;
                 const auto& op = slots_[slot].op;
@@ -126,7 +137,8 @@ public:
         file_->finish_read(s.op.aio_nbytes, s.sample_start, completion.result);
         s.busy = false;
         --outstanding_;
-        return {completion.slot, completion.result.ok};
+        done = {completion.slot, completion.result.ok};
+        return true;
     }
 };
 #endif

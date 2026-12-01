@@ -397,7 +397,7 @@ struct MoeSsdCache::ByteBuffer {
 struct MoeSsdCache::DemandSlots {
     ResidentArena mapping;
     std::unique_ptr<mollm::DestinationRegistration> registration;
-    size_t stride = 0;
+    size_t stride = 0, component_span = 0, file_alignment = 1;
     std::array<uint64_t, 4> sizes{};
     std::array<size_t, 4> offsets{};
     std::vector<uint8_t*> returned;

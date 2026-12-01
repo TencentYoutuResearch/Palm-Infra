@@ -1,5 +1,6 @@
 #include "examples/cli_common.h"
 #include "storage/roce_range_transport.h"
+#include "storage/dual_source_transport.h"
 #include "probe_link.h"
 #include <fstream>
 #include <map>
@@ -176,8 +177,15 @@ private:
             ++outstanding_;
             return true;
         }
-        Completion wait() override {
-            const auto done = wire_->wait();
+        bool can_try_wait() const override { return wire_->can_try_wait(); }
+        bool try_wait(Completion& done) override {
+            if (!wire_->try_wait(done)) return false;
+            retire(done);
+            return true;
+        }
+        Completion wait() override { return retire(wire_->wait()); }
+    private:
+        Completion retire(Completion done) {
             const auto& s = slots_[done.slot];
             src_->finish_read(s.bytes, s.start, {done.ok, done.ok ? s.bytes : 0});
             --outstanding_;
@@ -253,6 +261,26 @@ int main(int argc, char** argv) try {
     opts.weight_loading = WeightLoadingMode::MMAP;
     auto cfg = make_engine_config(opts);
     cfg.moe_expert_transport = src;
+    std::shared_ptr<mollm::DualSourceTransport> mixed;
+    std::shared_ptr<mollm::FileRangeTransport> disk;
+    if (const char* name = std::getenv("MOLLM_DUAL_SOURCE_GRID")) {
+        require(full && once && dual, "dual source requires a full paired package and two QPs");
+        // Spark + EPYC calibration for a 2,780,160-byte paired expert; values
+        // are local eighths for batches of zero through ten misses.
+        const std::map<std::string, std::vector<unsigned>> grids{
+            {"whole",  {0,0,0,0,8,8,8,8,8,16,16}},
+            {"half",   {0,0,0,4,4,8,8,12,12,16,16}},
+            {"eighth", {0,0,1,3,5,8,9,11,13,15,17}},
+        };
+        auto grid = grids.find(name);
+        require(grid != grids.end(), "invalid dual-source split granularity");
+        disk = mollm::FileRangeTransport::open(argv[3], mollm::FileReadMode::Direct);
+        mixed = mollm::DualSourceTransport::create(src, disk, 2780160, grid->second);
+        require(bool(mixed), "cannot create dual-source transport with local direct I/O");
+        cfg.moe_expert_transport = mixed;
+        std::cerr << "dual_source split_granularity=" << name << " workers=" << workers << '\n';
+    }
+    const auto accounting = mixed ? cfg.moe_expert_transport : wire;
     size_t probe_bytes = 0;
     const auto registered_start = registered.load(), released_start = released.load();
     {
@@ -260,7 +288,7 @@ int main(int argc, char** argv) try {
         require(engine.load(cfg), "load full engine");
         const size_t pool_bytes = engine.moe_ssd_stats().slot_pool_bytes;
         require(src->pools == 1 && src->pool_bytes == pool_bytes, "range pool registration");
-        require(pool_bytes > (size_t(cache_mib) << 20) - 2780160 &&
+        require(pool_bytes > (size_t(cache_mib) << 20) - (2780160 + (mixed ? 8192 : 0)) &&
                 pool_bytes <= (size_t(cache_mib) << 20), "fixed pool capacity");
         Tokenizer tokenizer;
         require(tokenizer.load(engine.config().tokenizer_path, engine.config().chat_template_path,
@@ -276,30 +304,57 @@ int main(int argc, char** argv) try {
         for (int input = 0; input < std::max(1, argc-9); ++input) {
             auto prompt = tokenizer.apply_chat({{"user", argc > 9 ? argv[9+input] : "Give me a short story"}}, opts.enable_thinking);
             for (int run = 0; run < repeat; ++run) {
-                const auto start = wire->stats();
+                const auto start = accounting->stats();
                 engine.reset_moe_ssd_stats();
                 mollm::TransportStats before_decode;
                 std::array<uint64_t, 2> before_paths{};
+                mollm::TransportStats before_disk, before_wire;
+                uint64_t local_before = 0, splits_before = 0;
                 uint64_t queued_before = 0, overlap_before = 0;
-                require(generate_tokens(engine, tokenizer, prompt, tokens, tokenizer.eos_id(), result, error,
+                if (!generate_tokens(engine, tokenizer, prompt, tokens, tokenizer.eos_id(), result, error,
                         {}, true, nullptr, -1, [&] {
-                            before_decode = wire->stats();
+                            before_decode = accounting->stats();
+                            before_wire = wire->stats();
+                            if (mixed) {
+                                before_disk = disk->stats();
+                                local_before = mixed->local_payload_bytes();
+                                splits_before = mixed->split_reads();
+                            }
                             queued_before = src->queued_reads.load();
                             overlap_before = src->submitted_with_pending.load();
                             if (dual) before_paths = {striped->path_bytes(0), striped->path_bytes(1)};
                             engine.reset_moe_ssd_stats();
-                        }), "generate");
+                        })) {
+                    const auto failed = accounting->stats();
+                    std::cerr << "generation failed: " << error << " completed=" << failed.completed
+                              << " failures=" << failed.failures << " queued_remote=" << src->queued_reads
+                              << " remote_bytes=" << wire->stats().transferred_bytes
+                              << " local_bytes=" << (disk ? disk->stats().transferred_bytes : 0) << '\n';
+                    throw std::runtime_error("generate");
+                }
                 const auto stats = engine.moe_ssd_stats();
-                const auto io = wire->stats().since(before_decode);
+                const auto io = accounting->stats().since(before_decode);
                 if (full && io.completed && std::getenv("MOLLM_ROCE_STREAM_PROBE"))
                     probe_bytes = io.transferred_bytes / io.completed;
                 auto metrics = compute_generation_metrics(prompt.size(), result);
                 require((metrics.decode_tokens == tokens - 1 || (full && result.hit_eos)) && io.completed == stats.misses &&
                         io.transferred_bytes == stats.bytes_read && !io.failures && !before_decode.since(start).failures && stats.cross_layer_tasks == 0 &&
-                        !io.direct_file_bytes && !io.buffered_file_bytes, "decode accounting");
+                        (mixed || !io.direct_file_bytes) && !io.buffered_file_bytes, "decode accounting");
                 const auto first = dual ? striped->path_bytes(0) - before_paths[0] : io.transferred_bytes;
                 const auto second_bytes = dual ? striped->path_bytes(1) - before_paths[1] : 0;
-                require(first + second_bytes == io.transferred_bytes, "RoCE path byte totals");
+                const auto remote_io = wire->stats().since(before_wire);
+                const uint64_t local = mixed ? mixed->local_payload_bytes() - local_before : 0;
+                require(!remote_io.failures && first + second_bytes == remote_io.transferred_bytes &&
+                        remote_io.transferred_bytes + local == io.transferred_bytes, "per-source payload totals");
+                if (mixed) {
+                    const auto physical = disk->stats().since(before_disk);
+                    require(!physical.failures && !physical.buffered_file_bytes &&
+                            physical.transferred_bytes == physical.direct_file_bytes &&
+                            physical.direct_file_bytes == io.direct_file_bytes && physical.direct_file_bytes >= local, "dual-source direct I/O accounting");
+                    std::cerr << "dual_read remote_payload=" << remote_io.transferred_bytes
+                              << " nvme_payload=" << local << " nvme_direct=" << physical.direct_file_bytes
+                              << " split_experts=" << mixed->split_reads()-splits_before << '\n';
+                }
                 std::cerr << "read_bw paths=" << (dual ? 2 : 1) << " active_ns=" << io.active_ns
                           << " primary_bytes=" << first
                           << " secondary_bytes=" << second_bytes
@@ -312,6 +367,12 @@ int main(int argc, char** argv) try {
                           << pool_bytes << ',' << before_decode.since(start).completed << '\n';
             }
         }
+    }
+    if (mixed) {
+        require(src->queued_reads.load() == wire->stats().completed && src->queued_reads > 0,
+                "dual-source inference requires queued remote reads");
+        std::cerr << "dual_session nvme_direct=" << disk->stats().direct_file_bytes
+                  << " nvme_buffered=" << disk->stats().buffered_file_bytes << '\n';
     }
     const auto mr_count = registered.load() - registered_start;
     require(mr_count == (once ? (dual ? 2u : 1u) : wire->stats().completed * (dual ? 2u : 1u)) &&

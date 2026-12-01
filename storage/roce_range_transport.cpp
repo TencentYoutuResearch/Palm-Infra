@@ -144,23 +144,26 @@ private:
 
     // One poller consumes the head. Other callers can post while it polls.
     // Blocking fallback reads may also retire requests belonging to a queue.
-    void progress(std::unique_lock<std::mutex>& lock) {
+    void progress(std::unique_lock<std::mutex>& lock, bool block = true) {
         if (polling_) {
-            changed_.wait(lock);
+            if (block) changed_.wait(lock);
             return;
         }
         polling_ = true;
         auto& req = *fifo_[head_];
-        lock.unlock();
+        if (block) lock.unlock();
+        bool complete = true;
         for (unsigned i = 0; i < count_; ++i) {
             if (!req.posted[i]) continue;
             Path& path = paths_[i];
             if (path.reset) { req.result.ok = false; continue; }
             ibv_wc wc{};
             int n;
-            do { n = ibv_poll_cq(path.qp->send_cq, 1, &wc); } while (n == 0);
+            do { n = ibv_poll_cq(path.qp->send_cq, 1, &wc); } while (block && n == 0);
+            if (n == 0) { complete = false; continue; }
+            req.posted[i] = false;
             if (n < 0 || wc.wr_id != reinterpret_cast<uintptr_t>(&req) || wc.status != IBV_WC_SUCCESS) {
-                std::lock_guard<std::mutex> guard(queue_mutex_);
+                if (block) lock.lock();
                 failed_ = true;
                 req.result.ok = false;
                 std::fprintf(stderr, "RoCE: read failed on path %u at offset %llu (%s)\n", i,
@@ -172,17 +175,20 @@ private:
                     if (ibv_modify_qp(path.qp.get(), &reset, IBV_QP_STATE)) std::terminate();
                     path.reset = true;
                 }
+                if (block) lock.unlock();
             } else {
                 path_bytes_[i].fetch_add(req.parts[i].bytes, std::memory_order_relaxed);
                 req.result.bytes += req.parts[i].bytes;
             }
         }
-        lock.lock();
-        req.done = true;
-        head_ = (head_ + 1) % count_;
-        --pending_;
+        if (block) lock.lock();
+        if (complete) {
+            req.done = true;
+            head_ = (head_ + 1) % count_;
+            --pending_;
+        }
         polling_ = false;
-        changed_.notify_all();
+        if (block || complete) changed_.notify_all();
     }
 
     size_t first_bytes(size_t bytes) const { return count_ == 2 ? bytes - bytes / 2 : bytes; }
@@ -253,12 +259,28 @@ private:
             ++count_;
             return true;
         }
+        bool can_try_wait() const override { return true; }
+        bool try_wait(Completion& done) override {
+            if (!count_) return false;
+            std::unique_lock<std::mutex> lock(wire_->queue_mutex_);
+            auto& request = slots_[order_[head_]].request;
+            if (!request.done) wire_->progress(lock, false);
+            if (!request.done) return false;
+            lock.unlock();
+            done = retire();
+            return true;
+        }
         Completion wait() override {
+            auto& request = slots_[order_[head_]].request;
+            std::unique_lock<std::mutex> lock(wire_->queue_mutex_);
+            while (!request.done) wire_->progress(lock);
+            lock.unlock();
+            return retire();
+        }
+    private:
+        Completion retire() {
             const size_t id = order_[head_];
             auto& s = slots_[id];
-            std::unique_lock<std::mutex> lock(wire_->queue_mutex_);
-            while (!s.request.done) wire_->progress(lock);
-            lock.unlock();
             bool ok = wire_->finish_read(s.bytes, s.start, s.request.result);
             s.pool.reset();
             head_ = (head_ + 1) % depth_;

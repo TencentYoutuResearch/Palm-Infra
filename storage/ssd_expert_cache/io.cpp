@@ -115,6 +115,8 @@ void MoeSsdCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
                     continue;
                 IoJob job;
                 job.component = component;
+                job.batch_index = index;
+                job.batch_size = sorted.size();
                 job.trace_id = next_trace_id_++;
                 job.speculative = low_priority;
                 job.entries.push_back(entry);
@@ -280,8 +282,8 @@ bool MoeSsdCache::read_job(const IoJob& job) {
         }
 #endif
 #if defined(__linux__)
-        if (entry.slot && entry.pool->stride == entry.bytes())
-            return read_exact(offset, entry.slot, entry.bytes());
+        if (entry.slot && entry.pool->component_span == entry.bytes())
+            return read_exact(offset, gate.data(), entry.bytes());
 #endif
         std::vector<mollm::ReadSegment> segments;
         for (uint8_t i = 0; i < 4; ++i) {
@@ -491,8 +493,10 @@ void MoeSsdCache::io_worker_main(int worker_index) {
                         read_queue_->submit(slot, range.offset, gate.storage.get(), range.bytes);
                 }
 #if defined(__linux__)
-                else if (entry.slot && entry.pool->stride == entry.bytes()) {
-                    submitted = read_queue_->submit(slot, offset, entry.slot, entry.bytes());
+                else if (entry.slot && entry.pool->component_span == entry.bytes()) {
+                    const size_t prefix = gate.data() - entry.slot;
+                    submitted = read_queue_->submit_expert(slot, offset, gate.data(), entry.bytes(),
+                        job.batch_index, job.batch_size, prefix, entry.pool->stride - prefix - entry.bytes());
                 }
 #endif
                 if (submitted) {

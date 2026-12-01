@@ -628,6 +628,15 @@ bool MoeSsdCache::prepare_demand_slots(const std::vector<std::pair<
         if (padded > SIZE_MAX - pool->stride) return false;
         pool->stride += padded;
     }
+    pool->component_span = pool->stride;
+    const size_t alignment = transport_->slot_file_alignment();
+    if (!alignment || (alignment & (alignment - 1)) || alignment > size_t(getpagesize())) return false;
+    pool->file_alignment = alignment;
+    if (alignment > 1) {
+        // Space for the file offset's page prefix, then round the whole slot.
+        if (pool->stride > SIZE_MAX - 2 * (alignment - 1)) return false;
+        pool->stride = (pool->stride + 2 * (alignment - 1)) & ~(alignment - 1);
+    }
     // Rounding must not make a previously usable per-layer quota unusable.
     for (int layer : layers_)
         if (!global_capacity_pool_ && layer_capacity_bytes_locked(layer) < pool->stride) return true;
@@ -1017,11 +1026,12 @@ MoeSsdCache::Entry* MoeSsdCache::reserve_entry_locked(
             entry->slot = demand_slots_->acquire();
             if (!entry->slot) return nullptr;
             entry->pool = demand_slots_.get();
-            for (int j = 0; j < 4; ++j) {
-                auto& buffer = component_buffer(*entry, j);
-                buffer.length = demand_slots_->sizes[j];
-                buffer.slice = buffer.length ? entry->slot + demand_slots_->offsets[j] : nullptr;
-            }
+        }
+        const auto prefix = gate_up->spec.data_file_offset(expert) % demand_slots_->file_alignment;
+        for (int j = 0; j < 4; ++j) {
+            auto& buffer = component_buffer(*entry, j);
+            buffer.length = demand_slots_->sizes[j];
+            buffer.slice = buffer.length ? entry->slot + prefix + demand_slots_->offsets[j] : nullptr;
         }
 #endif
     } else if (resident_arena_) {

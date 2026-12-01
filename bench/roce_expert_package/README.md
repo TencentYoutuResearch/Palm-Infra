@@ -42,3 +42,11 @@ MOLLM_CHECK_EXPERT_EDGES=1 MOLLM_ROCE_STREAM_PROBE=1 python3 "$src/run.py" \
 ```
 
 For CUDA with a striped RoCE read queue, decode keeps the submitter runnable and polls for ready experts. The two threads can each occupy one logical CPU during decode. The submitter returns to blocking waits after generation. Pass `--no-expert-decode-poll` to `run.py` to use blocking waits throughout.
+
+## Local NVMe and remote DRAM together
+
+Pass `--dual-source` to the runner on Spark to enable local Linux O_DIRECT reads alongside the two remote QPs. In this mode the default split granularity is `half`. Use `--split-granularity whole`, `half`, or `eighth` to select the grid explicitly. Specifying a grid also enables dual-source mode. The default logical queue depth is ten and `--workers` overrides it.
+
+The Spark/EPYC table uses the number of cache misses in the current layer to choose how much data to read from each source. It was calibrated for 2,780,160-byte paired experts. For example, the half grid sends two misses entirely over RoCE, sends half an expert to NVMe for three misses, and sends two whole experts to NVMe for ten misses. Each group of up to ten can contain one split expert. Both fragments write into the final cache slot. The slot becomes ready when both fragments complete. Page rounding keeps the local read aligned. Cross-layer prefetch is disabled.
+
+The `dual_read` line reports effective bytes served by each source, actual NVMe direct bytes including padding, and the number of split experts. The `read_bw` active time covers outstanding logical expert reads, including their wait for a device slot. Each QP byte count covers its share of the remote payload. Compare TPS across modes with the same model, prompt, cache capacity and repeats.

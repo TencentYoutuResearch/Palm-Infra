@@ -1,5 +1,6 @@
 // Ranged-read transports and an expert cache served from memory instead of a file.
 #include "storage/range_transport.h"
+#include "storage/dual_source_transport.h"
 #include "storage/ssd_expert_cache/cache.h"
 
 #include <atomic>
@@ -95,6 +96,73 @@ bool borrow_all(MoeSsdCache& cache, const uint16_t* package) {
     return good;
 }
 
+// Two independently queued file handles stand in for replicas. Compare every
+// payload byte, including a split and a whole local expert at an unaligned
+// file offset. The ten logical slots exceed either child queue's depth.
+void check_dual_queue(const std::string& path, const std::vector<uint8_t>& reference,
+                      const std::shared_ptr<mollm::FileRangeTransport>& disk) {
+    auto remote = mollm::FileRangeTransport::open(path, mollm::FileReadMode::Direct);
+    const size_t page = disk->direct_alignment();
+    const size_t bytes = 16 * page;
+    auto dual = mollm::DualSourceTransport::create(remote, disk, bytes, {0, 0, 4, 12});
+    auto queue = dual ? dual->open_read_queue(10) : nullptr;
+    check(bool(queue), "open two-source queue");
+    if (!queue) return;
+    void* raw = nullptr;
+    check(posix_memalign(&raw, page, 3 * (bytes + 2 * page)) == 0, "aligned dual-source slots");
+    if (!raw) return;
+    std::unique_ptr<void, decltype(&std::free)> allocation(raw, &std::free);
+    auto* base = static_cast<uint8_t*>(raw);
+    const size_t ids[]{9, 7, 3};
+    const size_t offsets[]{page, 30 * page, 60 * page + 128};
+    const auto before = disk->stats();
+    size_t outstanding = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        const size_t prefix = offsets[i] % page;
+        auto* payload = base + i * (bytes + 2 * page) + prefix;
+        std::memset(payload, 0, bytes);
+        if (i == 2) {
+            check(!queue->submit_expert(ids[i], offsets[i], payload, bytes, i, 3, 0, page),
+                  "reject local read without prefix padding");
+        }
+        const bool ok = queue->submit_expert(ids[i], offsets[i], payload, bytes, i, 3, prefix, page);
+        check(ok && !queue->submit(ids[i], offsets[i], payload, bytes), "dual source owns logical slot");
+        outstanding += ok;
+    }
+    bool seen[10]{};
+    const std::atomic<bool> active{true};
+    while (outstanding) {
+        --outstanding;
+        const auto c = queue->wait_for_completion(active);
+        check(c.ok && c.slot < 10 && !seen[c.slot], "one completion per logical expert");
+        if (c.slot < 10) seen[c.slot] = true;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        const auto* payload = base + i * (bytes + 2 * page) + offsets[i] % page;
+        check(seen[ids[i]] && !std::memcmp(payload, reference.data() + offsets[i], bytes),
+              "source fragments reconstruct the original expert");
+    }
+    const auto physical = disk->stats().since(before);
+    check(dual->split_reads() == 1 && dual->local_payload_bytes() == 3 * bytes / 2 &&
+          dual->stats().transferred_bytes == 3 * bytes && !dual->stats().failures &&
+          physical.direct_file_bytes == 3 * bytes / 2 + page && !physical.buffered_file_bytes &&
+          dual->stats().direct_file_bytes == physical.direct_file_bytes,
+          "combined logical payload and direct alignment overhead are accounted separately");
+
+    // An unaligned prefix is rejected by the stand-in remote file queue. The
+    // logical failure must still drain its accepted local suffix before reuse.
+    const bool accepted = queue->submit_expert(9, offsets[2], base + 128, bytes, 1, 2, 128, page);
+    check(accepted, "split enters the logical queue even if a child rejects its part");
+    if (accepted) {
+        const auto failed = queue->wait();
+        check(!failed.ok && failed.slot == 9 && dual->stats().failures == 1 &&
+              disk->stats().inflight == 0, "failed split drains its sibling");
+        const bool reused = queue->submit(9, offsets[0], base, bytes);
+        check(reused && queue->wait().ok && !std::memcmp(base, reference.data() + offsets[0], bytes),
+              "completed failed slot can serve a new expert");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +234,8 @@ int main() {
                   direct->read(8 * unit, aligned, unit - 1) && direct->direct_reads() == before,
                   "any misalignment falls back to the page cache");
             if (auto queue = direct->open_read_queue(2)) {
+                check(queue->max_depth() == 2, "AIO reports its open depth");
+                check_dual_queue(local, large, direct);
                 check(queue->supports_worker_decode_poll() && !queue->prefers_active_decode(),
                       "native AIO offers worker polling and keeps the ready consumer blocking");
                 const auto baseline = direct->stats();

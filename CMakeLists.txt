@@ -76,6 +76,7 @@ set(SOURCES
     # storage
     storage/mapped_file.cpp
     storage/file_read_queue.cpp
+    storage/dual_source_transport.cpp
     storage/range_transport.cpp
     storage/byte_ranges.cpp
     storage/ssd_expert_cache/provider.cpp
@@ -182,6 +183,7 @@ set(PUBLIC_CPU_BACKEND_HEADERS
 set(PUBLIC_STORAGE_HEADERS
     storage/mapped_file.h
     storage/range_transport.h
+    storage/dual_source_transport.h
     storage/byte_ranges.h
 )
 
