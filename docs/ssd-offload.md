@@ -190,17 +190,20 @@ demand-only comparison. The graph submits a ranked list of expert IDs through
 with the weights and scores it selects.
 
 * **Producing a hint.** An executor snapshots a live activation, then a worker
-  evaluates the target router. On host graphs with a matching gated-residual
-  branch, the worker first applies the target branch's group normalization and
-  learned read gates to the earlier residual. Other eligible graphs use the
-  preceding MoE input. A token-to-expert table can supply exact IDs directly.
+  evaluates the target router. On matching gated-residual graphs the worker
+  applies the target branch's group normalization and learned read gates to
+  the earlier residual. CPU captures it before the current normalization.
+  CUDA captures it after normalization dispatch, while the input is still
+  live and a fused residual can be restored for readback. Other eligible graphs
+  use the preceding MoE input. A token-to-expert table can supply exact IDs directly.
   CPU and CUDA share the provider interface and keep their own compute paths.
 * **Choosing reads.** Each hint names a forward pass and a target layer. For
   ranked predictions the cache learns how often a candidate that was absent
   at its rank later appeared in the actual route. It shortens the tail as the
-  fraction of decode time with reads in flight increases. Two consecutive
-  fully hot routes suppress the next estimated prediction for that layer. A
-  cold route enables it again. Exact token-table hints bypass both heuristics.
+  fraction of time with reads in flight between consecutive decode passes
+  increases. Two consecutive fully hot routes suppress the next estimated
+  prediction for that layer. A cold route enables it again. Exact token-table
+  hints bypass both heuristics.
 * **Dispatching and expiring.** The I/O worker takes demand first and reserves
   a slot for a speculative expert only when it can issue the read. At most two
   speculative experts can be in flight. Real demand joins any matching load
@@ -213,7 +216,7 @@ The transport reports occupancy and dispatch capacity. Package offsets,
 splitting reads over QPs or storage devices, and registration of destination
 buffers stay inside the I/O path. A trace can follow `next_layer_router`,
 `hint_experts` and `pread.prefetch` through to `wait_ready_batch`. On matching
-host graphs it also shows `next_layer_residual_projection`. Compare
+CPU and CUDA graphs it also shows `next_layer_residual_projection`. Compare
 decode-only foreground wait, actual bytes read and tokens/s together. A
 correct prediction can help by making more experts ready for the same CPU
 batch even if foreground wait changes little.
