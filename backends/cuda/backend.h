@@ -82,6 +82,7 @@ public:
                        BufferPool* pool) override;
     void free_output(Tensor& tensor, BufferPool* pool) override;
     bool is_device_resident() const override { return true; }
+    bool supports_residual_prediction_readback() const override { return true; }
     bool reshape_view_strides(const Tensor& source, const Tensor& target,
                               size_t strides[4]) const override;
     size_t strided_reshape_view_calls() const;

@@ -130,6 +130,7 @@ void test_gated_residual_prediction() {
     constexpr int hidden_width = 16, wide = hidden_width * 2;
     std::array<float, wide> residual, gamma, router;
     std::array<Q4B8G32Block, wide / 8> down{}, up{};
+    std::function<void()> host_prediction;
     float gain = 1;
     for (int i = 0; i < wide; ++i) {
         residual[i] = router[i] = i < hidden_width ? -1.f : 1.f;
@@ -196,6 +197,7 @@ void test_gated_residual_prediction() {
               "matched gated residual uses the earlier decode activation");
         provider.prediction_epoch = 9;
         schedule_moe_cross_layer_prefetch(graph.runtime.tensors[x], ctx.moe_prediction_targets[1], cpu);
+        host_prediction = std::move(provider.prediction);
 
         auto fallback = [&] {
             prepare_execution(ctx, false);
@@ -215,15 +217,45 @@ void test_gated_residual_prediction() {
         check(fallback(), "unrecognized target gate operation falls back to direct route prediction");
         graph.nodes[gates].op_type = OpType::SIGMOID;
         class Device : public CPUBackend {
+        public:
+            bool readback = false;
+            const Tensor* completed_norm_input = nullptr;
+            int copies = 0;
             bool is_device_resident() const override { return true; }
+            bool supports_residual_prediction_readback() const override { return readback; }
+            void dispatch(const GraphNode& node, const std::vector<const Tensor*>& inputs,
+                          Tensor* output, ThreadPool* pool) override {
+                CPUBackend::dispatch(node, inputs, output, pool);
+                if (node.op_type == OpType::GROUP_RMS_NORM) completed_norm_input = inputs.front();
+            }
+            bool copy_to_host(const Tensor& source, void* dst, size_t bytes, size_t off) override {
+                ++copies;
+                check(&source == completed_norm_input, "device snapshots raw carry after norm dispatch");
+                return Backend::copy_to_host(source, dst, bytes, off);
+            }
         } device;
         ctx.backend = &device;
-        check(fallback(), "device execution keeps the single hidden-vector prediction");
+        check(fallback(), "device without residual readback keeps the single hidden-vector prediction");
+        device.readback = true;
+        ctx.pool = &graph.runtime.pool;
+        prepare_execution(ctx, false);
+        provider.prediction_epoch = 0;
+        execute_graph(ctx, source_norm);
+        check(!ctx.execution_failed && device.copies == 0 && !provider.prediction,
+              "ineligible device target completes norm without a prediction readback");
+        device.completed_norm_input = nullptr;
+        provider.prediction_epoch = 10;
+        execute_graph(ctx, source_norm);
+        check(!ctx.execution_failed && device.copies == 1 && provider.prediction,
+              "eligible device target takes one post-norm snapshot");
     }
     for (auto& value : residual) value = -value;
-    if (provider.prediction) provider.prediction();
+    if (host_prediction) host_prediction();
     check(provider.hint_epoch == 9 && provider.hints == std::vector<int>{1},
-          "deferred target gate safely projects the captured residual after graph teardown");
+          "host target gate projects the captured residual after graph teardown");
+    if (provider.prediction) provider.prediction();
+    check(provider.hint_epoch == 10 && provider.hints == std::vector<int>{1},
+          "device target gate projects the captured residual after graph teardown");
 }
 
 void run_case(bool threaded, bool readiness_changed, bool read_failed, bool delay_first = false) {

@@ -795,13 +795,16 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             }
         }
 
-        // Capture the matched predictor input before this node consumes it.
+        const MoePredictionTarget* post_norm_prediction = nullptr;
         if (!ctx.next_moe_target.empty() &&
             ctx.next_moe_target[i] >= 0 && !inputs.empty() && inputs[0] &&
             inputs[0]->shape[1] == 1) {
             const auto& target = ctx.moe_prediction_targets[ctx.next_moe_target[i]];
             if (ctx.moe_hash_cross_layer_prefetch && target.has_hash_route()) {
                 submit_hash_route(target, false);
+            } else if (ctx.moe_cross_layer_prefetch && device_resident && target.gated_residual) {
+                // A fused norm may be the first operation to produce the carry.
+                post_norm_prediction = &target;
             } else if (ctx.moe_cross_layer_prefetch) {
                 schedule_moe_cross_layer_prefetch(*inputs[0], target, *ctx.backend);
                 if (ctx.backend->dispatch_failed()) {
@@ -931,6 +934,17 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
                 std::to_string(out.shape[3]) + "]}";
             mollm_trace::record_duration("graph", op_type_name(node.op_type), trace_start,
                                          mollm_trace::now_ns(), args);
+        }
+
+        // The selected norm has now dispatched. Its input still owns live
+        // storage until the release queue below. copy_to_host also resolves
+        // compact device carries and the provider can decline before any copy.
+        if (post_norm_prediction) {
+            schedule_moe_cross_layer_prefetch(*inputs[0], *post_norm_prediction, *ctx.backend);
+            if (ctx.backend->dispatch_failed()) {
+                ctx.execution_failed = true;
+                return;
+            }
         }
 
         // Node dumping is an opt-in diagnostic.  Do not probe the process

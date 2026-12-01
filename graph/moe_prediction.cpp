@@ -156,7 +156,7 @@ void prepare_moe_predictions(ExecContext& ctx) {
         if (previous >= 0) {
             size_t trigger = static_cast<size_t>(previous);
             if (target.router && ctx.moe_cross_layer_prefetch && ctx.backend &&
-                !ctx.backend->is_device_resident() &&
+                (!ctx.backend->is_device_resident() || ctx.backend->supports_residual_prediction_readback()) &&
                 !(target.has_hash_route() && ctx.moe_hash_cross_layer_prefetch)) {
                 const auto* norm = bind_gated_residual(*ctx.graph, producers, nodes[previous], node, target);
                 if (norm) {

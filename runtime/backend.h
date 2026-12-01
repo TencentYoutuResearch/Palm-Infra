@@ -220,6 +220,9 @@ public:
     /// BufferPool memory. The executor uses this to classify borrowed views by
     /// op type instead of host-pointer equality.
     virtual bool is_device_resident() const { return false; }
+    // Device backends may opt in when copy_to_host can restore a canonical
+    // residual after GROUP_RMS_NORM dispatch, including any fused carry.
+    virtual bool supports_residual_prediction_readback() const { return false; }
     // Optional exact, address-preserving reshape of a strided input. Must be
     // pure and agree with dispatch: executor allocation and borrowed-owner
     // reset/release classification all use this same predicate. Default keeps
