@@ -28,3 +28,15 @@ python3 "$src/validate.py" "$work" "$pkg" "$remote_pkg" "$work/results"
 ## Recorded validation
 
 The 123,744,957,700-byte package had SHA-256 `15a7cb1ae80e308ab019c075a73c239ef7432391aa4820ebb0b558c8aeb2d1b7` on both hosts. The server registered 68,325,396,480 bytes for the 68,325,212,160 bytes of weights across 48 layers and 24,576 experts. Both prompts generated eight tokens on each compute backend, with one RDMA READ per decode miss. Each session verified all 96 region edges. An initial connection hit a transport retry timeout and the jumbo probe saw transient packet loss before the successful runs. [Remote results](results/validation.csv) · [Local references](results/local-references.csv)
+
+## Two requester paths
+
+Pass `--paths 2` to use one RC QP on each Spark PCIe function. The second path uses Spark `roceP2p1s0f0`, GID 5, 10.200.0.5 and EPYC `rocep65s0f0`, GID 5, 10.200.0.6. Verify both addresses and the 9000-byte Ethernet MTU. The two responder QPs share one PD and one registered expert mapping. The client registers its existing cache pool with both local devices. Each paired expert miss issues two RDMA READs into disjoint halves of its final cache slot. Both completions make the expert ready. An odd byte goes to the first path.
+
+With two paths, the engine uses its range read queue and one submitter. The logical window is the smaller of `--workers` and two (default two). Each QP has four READ credits and at most two half-expert reads outstanding. Cross-layer prefetch is disabled. With one path, the client uses the blocking transport. Build the matching responder before using the two-path mode. The optional continuous probe runs after decode, with two producers, three passes over deterministic random full-expert reads, and byte checks outside the timer. The active decode bandwidth uses the time union across paths.
+
+```sh
+MOLLM_CHECK_EXPERT_EDGES=1 MOLLM_ROCE_STREAM_PROBE=1 python3 "$src/run.py" \
+    "$work" "$pkg" "$remote_pkg" cuda "Give me a short story" \
+    --paths 2 --workers 2 --cache-mib 4096 --tokens 64 --repeat 3
+```

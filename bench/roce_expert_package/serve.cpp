@@ -27,7 +27,13 @@ int main(int argc, char** argv) try {
     {
         Link link;
         link.open("rocep65s0f0", 3, data, bytes, true);
-        link.connect();
+        const bool dual = argc == 3 && std::getenv("MOLLM_ROCE_DUAL");
+        link.connect(dual ? 4 : 1);
+        Link second;
+        if (dual) {
+            second.open_responder_in(link, 5);
+            second.connect(4);
+        }
         std::cout << reinterpret_cast<uintptr_t>(data) << ' ' << link.mr->rkey << ' ' << bytes << std::endl;
         if (all_experts) {
             std::cout << st.st_size << ' ' << model.spans.size() << '\n';
@@ -41,6 +47,7 @@ int main(int argc, char** argv) try {
         require(bool(std::cin >> ack) && ack == "loaded", "unexpected model-load handshake");
         require(std::system("ping -q -c2 -i0.2 -W2 10.200.0.1 >&2") == 0,
                 "post-load reverse link probe");
+        if (dual) require(std::system("ping -q -c2 -i0.2 -W2 10.200.0.5 >&2") == 0, "second reverse link probe");
         std::cout << "ready" << std::endl;
         require(bool(std::cin >> ack) && ack == "done", "client disconnected");
     }

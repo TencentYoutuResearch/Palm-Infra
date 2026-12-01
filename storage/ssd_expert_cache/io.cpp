@@ -463,7 +463,7 @@ void MoeSsdCache::io_worker_main(int worker_index) {
     }
     // An ordinary worker owns one blocking job. A queued backend uses one
     // thread for submission and completion and one stable job slot per read.
-    const size_t depth = read_queue_ ? size_t(io_workers_count_) : 0;
+    const size_t depth = read_queue_ ? std::min(size_t(io_workers_count_), read_queue_->max_depth()) : 0;
     std::vector<IoJob> pending(depth);
     std::vector<size_t> available;
     for (size_t i = 0; i < depth; ++i) available.push_back(i);
@@ -476,15 +476,23 @@ void MoeSsdCache::io_worker_main(int worker_index) {
             if (read_queue_ && job.component == IoJob::ExpertPair && job.entries.size() == 1) {
                 auto& entry = *job.entries.front();
                 auto& gate = entry.gate_up_data;
+                const auto offset = component_offset(entry, 0);
+                const size_t slot = available.back();
+                bool submitted = false;
                 if (gate.direct() && entry.gate_up_scales.is_view) {
-                    const auto range = gate.direct_range(component_offset(entry, 0));
-                    const size_t slot = available.back();
-                    if (range.bytes <= gate.allocated &&
-                        read_queue_->submit(slot, range.offset, gate.storage.get(), range.bytes)) {
-                        pending[slot] = std::move(job);
-                        available.pop_back();
-                        continue;
-                    }
+                    const auto range = gate.direct_range(offset);
+                    submitted = range.bytes <= gate.allocated &&
+                        read_queue_->submit(slot, range.offset, gate.storage.get(), range.bytes);
+                }
+#if defined(__linux__)
+                else if (entry.slot && entry.pool->stride == entry.bytes()) {
+                    submitted = read_queue_->submit(slot, offset, entry.slot, entry.bytes());
+                }
+#endif
+                if (submitted) {
+                    pending[slot] = std::move(job);
+                    available.pop_back();
+                    continue;
                 }
             }
 #endif
@@ -498,8 +506,10 @@ void MoeSsdCache::io_worker_main(int worker_index) {
 #if !defined(__APPLE__)
         if (done.ok) {
             Entry& entry = *completed.entries.front();
-            bind_pair_views(entry);
-            lock_read_buffer(entry.gate_up_data);
+            if (entry.gate_up_scales.is_view) {
+                bind_pair_views(entry);
+                lock_read_buffer(entry.gate_up_data);
+            }
         }
 #endif
         complete_io_job(completed, done.ok, static_cast<int>(done.slot));

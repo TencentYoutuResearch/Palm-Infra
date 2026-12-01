@@ -74,6 +74,8 @@ class RangeReadQueue {
 public:
     struct Completion { size_t slot; bool ok; };
     virtual ~RangeReadQueue() = default;
+    // A backend may support fewer slots than requested when opening the queue.
+    virtual size_t max_depth() const { return SIZE_MAX; }
     virtual bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) = 0;
     virtual Completion wait() = 0;
 };
@@ -102,7 +104,8 @@ public:
         return true;
     }
 
-    // Optional queued reads into direct-aligned destinations; slots are [0, depth).
+    // Optional queued reads. Use slots below min(depth, max_depth()); submit may
+    // decline unsupported alignment or destinations without borrowing the buffer.
     virtual std::unique_ptr<RangeReadQueue> open_read_queue(size_t) { return {}; }
     TransportStats stats() const;
     // One in N calls is timed on average (default 16). Zero disables timing.

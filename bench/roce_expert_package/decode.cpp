@@ -4,6 +4,8 @@
 #include <fstream>
 #include <map>
 #include <atomic>
+#include <thread>
+#include <random>
 #include <unistd.h>
 
 // Count actual verbs calls, including registrations inside the transport.
@@ -22,7 +24,7 @@ extern "C" int __wrap_ibv_dereg_mr(ibv_mr* mr) {
 }
 
 // Expose registered expert regions at their absolute package offsets.
-class ExpertRegions final : public mollm::RangeTransport {
+class ExpertRegions final : public mollm::RangeTransport, public std::enable_shared_from_this<ExpertRegions> {
 public:
     ExpertRegions(std::shared_ptr<RangeTransport> wire, std::istream& in, bool register_pool, bool page_mapped)
         : wire_(std::move(wire)), register_pool_(register_pool) {
@@ -65,22 +67,128 @@ public:
                         !std::memcmp(reference.data(), received.data(), n), "remote expert region content mismatch");
             }
         }
+        // Exercise slot reuse, odd half lengths and a blocking read while the
+        // queue owns both hardware slots. Each read has its own destination.
+        if (auto queue = open_read_queue(8)) {
+            const auto off = ranges_.begin()->first;
+            require(queue->max_depth() == 2 && ranges_.begin()->second.bytes >= 2049, "queue check geometry");
+            local.seekg(off);
+            require(bool(local.read(reference.data(), 2049)), "read local reference for queue check");
+            for (size_t i = 0; i < 2049; ++i) received[i] = static_cast<char>(~reference[i]);
+            require(queue->submit(0, off, received.data(), 513) &&
+                    !queue->submit(0, off, received.data(), 513) &&
+                    queue->submit(1, off+513, received.data()+513, 1025), "queue admission");
+            require(read(off+1538, received.data()+1538, 510), "blocking read with live queue");
+            const auto first = queue->wait(), second = queue->wait();
+            require(first.ok && second.ok && first.slot != second.slot, "two logical completions");
+            require(queue->submit(first.slot, off+2048, received.data()+2048, 1), "reuse completed slot");
+            queue.reset();  // Drain the one-byte read before inspecting its destination.
+            require(!std::memcmp(reference.data(), received.data(), 2049), "queued odd-length ranges");
+            std::cerr << "checked_striped_queue=1\n";
+        }
         std::cerr << "checked_region_edges=" << 2 * ranges_.size() << '\n';
     }
+    void measure_continuous(const char* package, size_t expert_bytes, unsigned paths) {
+        std::vector<uint64_t> offsets;
+        for (const auto& [start, range] : ranges_) {
+            require(expert_bytes && range.bytes % expert_bytes == 0, "probe requires equal-size experts");
+            for (uint64_t delta = 0; delta < range.bytes; delta += expert_bytes)
+                offsets.push_back(start + delta);
+        }
+        std::vector<char> slots(2 * expert_bytes), expected(expert_bytes);
+        std::unique_ptr<mollm::DestinationRegistration> registration;
+        require(wire_->register_destination(slots.data(), slots.size(), registration), "register probe slots");
+        std::ifstream local(package, std::ios::binary);
+        for (unsigned rep = 0; rep < 3; ++rep) {
+            constexpr size_t count = 2048;
+            std::array<uint64_t, count> trace;
+            std::mt19937 rng(811 + rep);
+            for (auto& offset : trace) offset = offsets[rng() % offsets.size()];
+            std::array<std::thread, 2> threads;
+            std::array<bool, 2> ok{true, true};
+            std::atomic<unsigned> ready{0};
+            std::atomic<bool> go{false};
+            for (unsigned i = 0; i < threads.size(); ++i) {
+                threads[i] = std::thread([&, i] {
+                    ++ready;
+                    while (!go.load()) std::this_thread::yield();
+                    for (size_t j = i; j < count; j += threads.size())
+                        if (!read(trace[j], slots.data() + i * expert_bytes, expert_bytes)) {
+                            ok[i] = false;
+                            break;
+                        }
+                });
+            }
+            while (ready.load() != threads.size()) std::this_thread::yield();
+            const auto start = std::chrono::steady_clock::now();
+            go.store(true);
+            for (auto& thread : threads) thread.join();
+            const auto sec = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+            for (unsigned i = 0; i < threads.size(); ++i) {
+                local.seekg(trace[count-threads.size()+i]);
+                require(ok[i] && local.read(expected.data(), expert_bytes) &&
+                        !memcmp(expected.data(), slots.data()+i*expert_bytes, expert_bytes), "stream probe content");
+            }
+            std::cerr << "stream_probe paths=" << paths << " count=" << count << " bytes=" << expert_bytes
+                      << " GB_s=" << (count*expert_bytes/sec/1e9) << '\n';
+        }
+    }
+    std::atomic<uint64_t> queued_reads{0}, submitted_with_pending{0};
     unsigned pools = 0;
     size_t pool_bytes = 0;
 private:
     struct Range { uint64_t bytes, packed; };
-    ReadResult do_read(uint64_t offset, void* dst, size_t n) override {
+    bool locate(uint64_t offset, size_t bytes, uint64_t& packed) const {
         auto pos = ranges_.upper_bound(offset);
-        if (pos != ranges_.begin()) {
-            --pos;
-            const auto delta = offset - pos->first;
-            if (delta <= pos->second.bytes && n <= pos->second.bytes - delta &&
-                wire_->read(pos->second.packed + delta, dst, n)) return {true, n};
-        }
+        if (pos == ranges_.begin()) return false;
+        --pos;
+        const auto delta = offset - pos->first;
+        if (delta > pos->second.bytes || bytes > pos->second.bytes - delta) return false;
+        packed = pos->second.packed + delta;
+        return true;
+    }
+    ReadResult do_read(uint64_t offset, void* dst, size_t n) override {
+        uint64_t packed;
+        if (locate(offset, n, packed) && wire_->read(packed, dst, n)) return {true, n};
         std::cerr << "failed expert offset=" << offset << " bytes=" << n << '\n';
         return {false, 0};
+    }
+
+    class Queue final : public mollm::RangeReadQueue {
+        struct Slot { size_t bytes; Clock::time_point start; };
+        std::shared_ptr<ExpertRegions> src_;
+        std::unique_ptr<mollm::RangeReadQueue> wire_;
+        std::vector<Slot> slots_;
+        size_t outstanding_ = 0;
+    public:
+        Queue(std::shared_ptr<ExpertRegions> src, std::unique_ptr<mollm::RangeReadQueue> wire, size_t depth)
+            : src_(std::move(src)), wire_(std::move(wire)), slots_(std::min(depth, wire_->max_depth())) {}
+        size_t max_depth() const override { return slots_.size(); }
+        ~Queue() override { while (outstanding_) wait(); }
+        bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) override {
+            uint64_t packed;
+            if (slot >= slots_.size() || !src_->locate(offset, bytes, packed) ||
+                !wire_->submit(slot, packed, dst, bytes)) return false;
+            slots_[slot] = {bytes, src_->begin_read(bytes)};
+            src_->queued_reads.fetch_add(1, std::memory_order_relaxed);
+            if (outstanding_) src_->submitted_with_pending.fetch_add(1, std::memory_order_relaxed);
+            ++outstanding_;
+            return true;
+        }
+        Completion wait() override {
+            const auto done = wire_->wait();
+            const auto& s = slots_[done.slot];
+            src_->finish_read(s.bytes, s.start, {done.ok, done.ok ? s.bytes : 0});
+            --outstanding_;
+            return done;
+        }
+    };
+
+    std::unique_ptr<mollm::RangeReadQueue> open_read_queue(size_t depth) override {
+        if (!register_pool_) return {};
+        auto queue = wire_->open_read_queue(depth);
+        if (!queue) return {};
+        return std::make_unique<Queue>(shared_from_this(), std::move(queue), depth);
     }
     std::shared_ptr<RangeTransport> wire_;
     bool register_pool_;
@@ -100,8 +208,15 @@ int main(int argc, char** argv) try {
     require(once || std::string(argv[2]) == "per_read", "registration mode");
     char scratch{};
     auto link = std::make_shared<Link>();
-    link->open("rocep1s0f0", 5, &scratch, 1, false);
-    link->connect();
+    const bool dual = std::getenv("MOLLM_ROCE_DUAL") != nullptr;
+    link->open("rocep1s0f0", 5, &scratch, 1, false, dual ? 2 : 1);
+    link->connect(dual ? 4 : 1);
+    std::shared_ptr<Link> second;
+    if (dual) {
+        second = std::make_shared<Link>();
+        second->open("roceP2p1s0f0", 5, &scratch, 1, false, 2);
+        second->connect(4);
+    }
     uint64_t addr, bytes;
     uint32_t key;
     require(bool(std::cin >> addr >> key >> bytes), "remote MR");
@@ -109,7 +224,15 @@ int main(int argc, char** argv) try {
     // a normal log stream, keeping a dedicated control descriptor for the peer.
     const int control = dup(STDOUT_FILENO);
     require(control >= 0 && dup2(STDERR_FILENO, STDOUT_FILENO) >= 0, "isolate engine stdout");
-    auto wire = mollm::make_roce_transport(std::shared_ptr<ibv_qp>(link, link->qp), addr, key, bytes);
+    std::shared_ptr<mollm::RangeTransport> wire;
+    std::shared_ptr<mollm::RoceRangeTransport> striped;
+    auto primary = std::shared_ptr<ibv_qp>(link, link->qp);
+    if (dual) {
+        striped = mollm::make_striped_roce_transport(primary, std::shared_ptr<ibv_qp>(second, second->qp), addr, key, bytes);
+        wire = striped;
+    } else {
+        wire = mollm::make_roce_transport(primary, addr, key, bytes);
+    }
     require(bool(wire), "create transport");
     const bool full = std::string(argv[4]) == "--full";
     require(!full || once, "full package uses fixed destination registration");
@@ -128,6 +251,7 @@ int main(int argc, char** argv) try {
     opts.weight_loading = WeightLoadingMode::MMAP;
     auto cfg = make_engine_config(opts);
     cfg.moe_expert_transport = src;
+    size_t probe_bytes = 0;
     const auto registered_start = registered.load(), released_start = released.load();
     {
         LLMEngine engine;
@@ -146,23 +270,39 @@ int main(int argc, char** argv) try {
         require(bool(std::cin >> ready) && ready == "ready", "server alive after model load");
         require(std::system("ping -q -c2 -i0.2 -M do -s8972 -W2 10.200.0.2 >&2") == 0,
                 "post-load jumbo link probe");
+        if (dual) require(std::system("ping -q -c2 -i0.2 -M do -s8972 -W2 10.200.0.6 >&2") == 0, "second post-load link probe");
         for (int input = 0; input < std::max(1, argc-9); ++input) {
             auto prompt = tokenizer.apply_chat({{"user", argc > 9 ? argv[9+input] : "Give me a short story"}}, opts.enable_thinking);
             for (int run = 0; run < repeat; ++run) {
                 const auto start = wire->stats();
                 engine.reset_moe_ssd_stats();
                 mollm::TransportStats before_decode;
+                std::array<uint64_t, 2> before_paths{};
+                uint64_t queued_before = 0, overlap_before = 0;
                 require(generate_tokens(engine, tokenizer, prompt, tokens, tokenizer.eos_id(), result, error,
                         {}, true, nullptr, -1, [&] {
                             before_decode = wire->stats();
+                            queued_before = src->queued_reads.load();
+                            overlap_before = src->submitted_with_pending.load();
+                            if (dual) before_paths = {striped->path_bytes(0), striped->path_bytes(1)};
                             engine.reset_moe_ssd_stats();
                         }), "generate");
                 const auto stats = engine.moe_ssd_stats();
                 const auto io = wire->stats().since(before_decode);
+                if (full && io.completed && std::getenv("MOLLM_ROCE_STREAM_PROBE"))
+                    probe_bytes = io.transferred_bytes / io.completed;
                 auto metrics = compute_generation_metrics(prompt.size(), result);
                 require((metrics.decode_tokens == tokens - 1 || (full && result.hit_eos)) && io.completed == stats.misses &&
                         io.transferred_bytes == stats.bytes_read && !io.failures && !before_decode.since(start).failures && stats.cross_layer_tasks == 0 &&
                         !io.direct_file_bytes && !io.buffered_file_bytes, "decode accounting");
+                const auto first = dual ? striped->path_bytes(0) - before_paths[0] : io.transferred_bytes;
+                const auto second_bytes = dual ? striped->path_bytes(1) - before_paths[1] : 0;
+                require(first + second_bytes == io.transferred_bytes, "RoCE path byte totals");
+                std::cerr << "read_bw paths=" << (dual ? 2 : 1) << " active_ns=" << io.active_ns
+                          << " primary_bytes=" << first
+                          << " secondary_bytes=" << second_bytes
+                          << " queue_reads=" << src->queued_reads.load() - queued_before
+                          << " submitted_with_pending=" << src->submitted_with_pending.load() - overlap_before << '\n';
                 std::cerr << "tokens=";
                 for (int id : result.token_ids) std::cerr << id << ',';
                 std::cerr << "\nresult," << argv[1] << ',' << argv[2] << ',' << metrics.decode_tps << ','
@@ -172,10 +312,11 @@ int main(int argc, char** argv) try {
         }
     }
     const auto mr_count = registered.load() - registered_start;
-    require(mr_count == (once ? 1 : wire->stats().completed) &&
+    require(mr_count == (once ? (dual ? 2u : 1u) : wire->stats().completed * (dual ? 2u : 1u)) &&
             released.load() - released_start == mr_count, "MR lifetime and hot-path registration count");
     std::cerr << "registrations=" << mr_count << " deregistrations=" << released.load()-released_start << '\n';
     if (full && std::getenv("MOLLM_CHECK_EXPERT_EDGES")) src->check_edges(argv[3]);
+    if (probe_bytes) src->measure_continuous(argv[3], probe_bytes, dual ? 2 : 1);
     require(dprintf(control, "done\n") > 0, "notify server");
     close(control);
     return 0;

@@ -15,7 +15,7 @@ find_package(Threads REQUIRED)
 # options
 # ---------------------------------------------------------------------------
 
-option(MOLLM_ROCE "Build the libibverbs single-QP range reader" OFF)
+option(MOLLM_ROCE "Build the libibverbs RoCE range reader" OFF)
 option(MOLLM_BUILD_TESTS "Build tests" ON)
 option(MOLLM_BUILD_EXAMPLE "Build example CLI" ON)
 option(MOLLM_ARM_NATIVE "Build ARM64 kernels with -mcpu=native for local benchmarking" OFF)

@@ -234,11 +234,12 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
         layer_stats_.clear();
         last_evicted_epoch_.clear();
     }
-    if (paired_demand && transport_->direct_alignment())
+    if (paired_demand)
         read_queue_ = transport_->open_read_queue(static_cast<size_t>(io_workers));
     const int worker_threads = read_queue_ ? 1 : io_workers;
     if (read_queue_)
-        std::fprintf(stderr, "MoE SSD: direct read queue, one submitter, depth=%d\n", io_workers);
+        std::fprintf(stderr, "MoE SSD: %s read queue, one submitter, depth=%zu\n",
+                     transport_->direct_alignment() ? "direct" : "range", std::min(size_t(io_workers), read_queue_->max_depth()));
     io_workers_.reserve(static_cast<size_t>(worker_threads));
     for (int i = 0; i < worker_threads; i++) {
         io_workers_.emplace_back(&MoeSsdCache::io_worker_main, this, i);

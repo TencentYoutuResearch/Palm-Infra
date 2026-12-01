@@ -21,12 +21,14 @@ struct Link {
     ibv_port_attr port{};
     int gid_index{};
 
+    bool borrowed_pd = false;
+
     ~Link() {
         if (qp) ibv_destroy_qp(qp);
         if (mr) ibv_dereg_mr(mr);
         if (cq) ibv_destroy_cq(cq);
-        if (pd) ibv_dealloc_pd(pd);
-        if (ctx) ibv_close_device(ctx);
+        if (pd && !borrowed_pd) ibv_dealloc_pd(pd);
+        if (ctx && !borrowed_pd) ibv_close_device(ctx);
     }
 
     void open(const char* name, int index, void* data, size_t bytes, bool server, unsigned depth = 1) {
@@ -38,10 +40,27 @@ struct Link {
         if (devices) ibv_free_device_list(devices);
         require(ctx && !ibv_query_port(ctx, 1, &port) && !ibv_query_gid(ctx, 1, index, &gid), "device/port/GID");
         pd = ibv_alloc_pd(ctx);
-        cq = ibv_create_cq(ctx, depth + 1, nullptr, nullptr, 0);
-        require(pd && cq, "PD/CQ");
+        require(pd, "allocate PD");
         mr = ibv_reg_mr(pd, data, bytes, server ? IBV_ACCESS_REMOTE_READ : IBV_ACCESS_LOCAL_WRITE);
         require(mr, "register memory (check memlock)");
+        create_qp(server, depth);
+    }
+
+    // Both responder GIDs belong to one device. Share its PD so both QPs
+    // can read the same registered model with the same rkey.
+    void open_responder_in(Link& owner, int index) {
+        ctx = owner.ctx;
+        pd = owner.pd;
+        borrowed_pd = true;
+        port = owner.port;
+        gid_index = index;
+        require(!ibv_query_gid(ctx, 1, index, &gid), "second responder GID");
+        create_qp(true, 1);
+    }
+
+    void create_qp(bool server, unsigned depth) {
+        cq = ibv_create_cq(ctx, depth + 1, nullptr, nullptr, 0);
+        require(cq, "create CQ");
         ibv_qp_init_attr init{};
         init.qp_type = IBV_QPT_RC;
         init.send_cq = init.recv_cq = cq;
