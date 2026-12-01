@@ -38,8 +38,7 @@ struct ExecContext {
     // DeepSeek-V4 activations are BF16 in the published inference graph.
     // prepare_execution() derives this from DeepSeek-specific graph nodes.
     bool          emulate_bf16_activations = false;
-    // Decode-only expert prediction using the current gate input and
-    // the next MoE layer's router.
+    // Decode-only expert prediction using the next MoE layer's router.
     bool          moe_cross_layer_prefetch = false;
     // Exact next-layer prefetch for token-id hash-routed MoE layers.
     bool          moe_hash_cross_layer_prefetch = false;
@@ -88,7 +87,8 @@ struct ExecContext {
     // Node input Tensor addresses are stable after graph_load(). Resolve them
     // once instead of allocating a temporary vector for every node/token.
     std::vector<std::vector<const Tensor*>> resolved_inputs;
-    // For each MoE node, the following MoE's prediction target, if present.
+    // Indexed by execution order. The selected node's first input supplies
+    // either the current MoE input or its earlier multi-stream residual.
     std::vector<int> next_moe_target;
     std::vector<MoePredictionTarget> moe_prediction_targets;
     int first_hash_target = -1;

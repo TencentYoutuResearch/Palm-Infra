@@ -1,4 +1,5 @@
 #include "graph/execute.h"
+#include "graph/moe_prediction.h"
 #include "graph/hc_deferred_rms.h"
 #include "runtime/backend.h"
 #include "runtime/host_matmul_backend.h"
@@ -102,57 +103,6 @@ void reset_profile_stats(ExecContext& ctx) {
         ctx.profile_stats[i].op_type = nodes[i].op_type;
         ctx.profile_stats[i].calls = 0;
         ctx.profile_stats[i].total_ns = 0;
-    }
-}
-
-static void prepare_moe_predictions(ExecContext& ctx) {
-    const auto& nodes = ctx.graph->nodes;
-    ctx.next_moe_target.clear();
-    ctx.moe_prediction_targets.clear();
-    ctx.first_hash_target = -1;
-    if (!ctx.moe_cross_layer_prefetch && !ctx.moe_hash_cross_layer_prefetch) return;
-
-    ctx.next_moe_target.assign(nodes.size(), -1);
-    std::vector<OpType> producers(ctx.graph->runtime.tensors.size());
-    int prev_moe = -1;
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const auto& node = nodes[i];
-        producers[node.id] = node.op_type;
-        if (node.op_type != OpType::MOE) continue;
-        const int previous = prev_moe;
-        prev_moe = static_cast<int>(i);
-        const auto& inputs = ctx.resolved_inputs[i];
-        if (inputs.size() < 4) continue;
-
-        // Asynchronous route evaluation may borrow only model-weight backing.
-        // Runtime-generated router/bias tensors can change during this pass.
-        auto input_at = [&](int index, OpType op) -> const Tensor* {
-            if (index < 0 || size_t(index) >= inputs.size() ||
-                producers[node.inputs[index]] != op) return nullptr;
-            return inputs[index];
-        };
-        MoePredictionTarget target;
-        target.gate_up = inputs[2];
-        target.down = inputs[3];
-        target.router = input_at(1, OpType::CONSTANT);
-        const int bias_index = graph_params::get_i32(node.params, 11, -1);
-        target.bias = input_at(bias_index, OpType::CONSTANT);
-        if (bias_index >= 0 && !target.bias) target.router = nullptr;
-        // Hash lookahead reads the host-supplied decode token even on device
-        // backends. Other graph-produced token tensors await normal routing.
-        target.token_ids = input_at(graph_params::get_i32(node.params, 12, -1), OpType::INPUT);
-        target.token_to_experts = input_at(graph_params::get_i32(node.params, 13, -1), OpType::CONSTANT);
-        target.hidden_size = graph_params::get_i32(node.params, 0);
-        target.num_experts = graph_params::get_i32(node.params, 1);
-        target.top_k = graph_params::get_i32(node.params, 2);
-        target.score_func = graph_params::get_i32(node.params, 5);
-        target.num_groups = graph_params::get_i32(node.params, 8, 1);
-        target.topk_groups = graph_params::get_i32(node.params, 9, 1);
-
-        const int target_index = static_cast<int>(ctx.moe_prediction_targets.size());
-        if (previous >= 0) ctx.next_moe_target[previous] = target_index;
-        if (target.has_hash_route() && ctx.first_hash_target < 0) ctx.first_hash_target = target_index;
-        ctx.moe_prediction_targets.push_back(target);
     }
 }
 
@@ -845,8 +795,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             }
         }
 
-        // Submit the next layer's optional hint while the current MoE executes.
-        if (node.op_type == OpType::MOE && !ctx.next_moe_target.empty() &&
+        // Capture the matched predictor input before this node consumes it.
+        if (!ctx.next_moe_target.empty() &&
             ctx.next_moe_target[i] >= 0 && !inputs.empty() && inputs[0] &&
             inputs[0]->shape[1] == 1) {
             const auto& target = ctx.moe_prediction_targets[ctx.next_moe_target[i]];

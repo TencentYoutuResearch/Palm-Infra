@@ -2,7 +2,18 @@
 
 #include "core/tensor.h"
 
+#include <memory>
+
 class Backend;
+
+// Immutable descriptors for the target branch's normalization and low-rank
+// read gate. Package-owned backing outlives the provider's prediction queue.
+struct MoeGatedResidualProjection {
+    Tensor gamma, down, scale, up;
+    int hidden_size = 0;
+    int streams = 0;
+    float epsilon = 0;
+};
 
 // The graph owns the tensors and binds token_ids for each decode step.
 // Router, bias and token_to_experts are model weights with stable backing.
@@ -19,6 +30,7 @@ struct MoePredictionTarget {
     int score_func = 0;
     int num_groups = 1;
     int topk_groups = 1;
+    std::shared_ptr<const MoeGatedResidualProjection> gated_residual;
 
     bool has_hash_route() const { return token_ids && token_to_experts; }
 };

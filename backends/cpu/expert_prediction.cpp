@@ -1,5 +1,7 @@
 #include "runtime/expert_prediction.h"
 
+#include "kernels/cpu/elementwise.h"
+#include "kernels/cpu/gated_residual.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include "kernels/cpu/moe/moe_routing.h"
 #include "runtime/backend.h"
@@ -16,6 +18,31 @@ ExpertProvider* common_provider(const ExpertSource* gate, const ExpertSource* do
     return gate && down && gate->provider == down->provider ? gate->provider : nullptr;
 }
 
+// The worker reuses its private scratch across layers. All operations consume
+// one token, so the foreground compute pool remains available for inference.
+bool project_residual(const MoeGatedResidualProjection& plan, const Tensor& input,
+                      Tensor& reduced) {
+    const size_t wide = input.shape[0];
+    const size_t rank = plan.down.shape[0];
+    thread_local std::vector<float> scratch;
+    scratch.resize(wide * 2 + rank + plan.hidden_size);
+    auto vector = [](size_t count, float* values) {
+        return Tensor::create(Precision::FP32, MemoryType::EXTERNAL, count, 1, 1, 1, values);
+    };
+    Tensor normalized = vector(wide, scratch.data());
+    Tensor gates = vector(wide, scratch.data() + wide);
+    Tensor low = vector(rank, scratch.data() + wide * 2);
+    reduced = vector(plan.hidden_size, scratch.data() + wide * 2 + rank);
+    if (!kernel_group_rms_norm(input, plan.gamma, normalized, plan.hidden_size, plan.epsilon))
+        return false;
+    kernel_matmul_fp32(normalized, plan.down, low, nullptr);
+    kernel_elementwise(ElementwiseOp::MUL, {&low, &plan.scale}, &low);
+    kernel_elementwise(ElementwiseOp::SILU, {&low}, &low);
+    kernel_matmul_fp32(low, plan.up, gates, nullptr);
+    kernel_elementwise(ElementwiseOp::SIGMOID, {&gates}, &gates);
+    return kernel_gr_reduce(normalized, gates, reduced, plan.hidden_size, plan.streams);
+}
+
 }  // namespace
 
 void schedule_moe_cross_layer_prefetch(
@@ -24,10 +51,12 @@ void schedule_moe_cross_layer_prefetch(
     const ExpertSource* gate = target.gate_up->moe_ssd_source;
     const ExpertSource* down = target.down->moe_ssd_source;
     ExpertProvider* provider = common_provider(gate, down);
+    const int64_t input_width = target.gated_residual ? target.gated_residual->gamma.shape[0]
+                                                      : target.hidden_size;
     if (!provider || !target.router || !target.router->data ||
         activation.prec != Precision::FP32 || !activation.is_contiguous() ||
-        target.hidden_size <= 0 || activation.shape[0] != target.hidden_size ||
-        activation.nelements() != target.hidden_size ||
+        target.hidden_size <= 0 || activation.shape[0] != input_width ||
+        activation.nelements() != input_width ||
         target.top_k <= 0 || target.top_k > target.num_experts ||
         target.router->shape[0] != target.num_experts ||
         target.router->shape[1] != target.hidden_size) return;
@@ -39,13 +68,13 @@ void schedule_moe_cross_layer_prefetch(
     // into the worker-owned snapshot, even on a device-resident backend.
     std::vector<float> input;
     if (backend.is_device_resident()) {
-        input.resize(target.hidden_size);
+        input.resize(input_width);
         if (!backend.copy_to_host(activation, input.data(), input.size() * sizeof(float)))
             return;
     } else {
         if (!activation.data) return;
         const float* values = activation.ptr<float>();
-        input.assign(values, values + target.hidden_size);
+        input.assign(values, values + input_width);
     }
     mollm::detail::MoeRoutingParams routing;
     routing.num_experts = target.num_experts;
@@ -58,11 +87,20 @@ void schedule_moe_cross_layer_prefetch(
     // Only the weight backing is shared. Copy the descriptor because the
     // graph (and its Tensor objects) can be destroyed before the worker joins.
     provider->schedule_prediction(
-        [input = std::move(input), router = *target.router, bias,
+        [input = std::move(input), router = *target.router, bias, projection = target.gated_residual,
          gate, down, routing, provider, epoch]() mutable {
+            // A worker can reuse the same activation address across tokens.
+            // FP8 matmul caches input quantization until its generation changes.
+            matmul_reset_activation_cache();
             std::vector<float> logits(routing.num_experts);
             Tensor x = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                                       input.size(), 1, 1, 1, input.data());
+            if (projection) {
+                mollm_trace::ScopedEvent event("ssd.predict", "next_layer_residual_projection");
+                Tensor reduced;
+                if (!project_residual(*projection, x, reduced)) return;
+                x = reduced;
+            }
             Tensor y = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                                       logits.size(), 1, 1, 1, logits.data());
             {

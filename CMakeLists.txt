@@ -95,6 +95,7 @@ set(SOURCES
     backends/cpu/recurrent_ops.cpp
     backends/cpu/expert_prediction.cpp
     graph/execute.cpp
+    graph/moe_prediction.cpp
     # kernels
     kernels/cpu/matmul/matmul.cpp
     kernels/cpu/matmul/matmul_dense.cpp

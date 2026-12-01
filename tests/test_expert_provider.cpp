@@ -1,6 +1,8 @@
 #include "runtime/expert_provider.h"
 #include "runtime/expert_prediction.h"
 #include "backends/cpu/backend.h"
+#include "graph/execute.h"
+#include "core/quant_layouts.h"
 #include "runtime/threading.h"
 #include "kernels/cpu/moe/moe.h"
 
@@ -122,6 +124,108 @@ void test_prediction_snapshot() {
           "a deferred hint uses the captured activation and originating pass");
 }
 
+void test_gated_residual_prediction() {
+    MemoryExperts provider;
+    CPUBackend cpu;
+    constexpr int hidden_width = 16, wide = hidden_width * 2;
+    std::array<float, wide> residual, gamma, router;
+    std::array<Q4B8G32Block, wide / 8> down{}, up{};
+    float gain = 1;
+    for (int i = 0; i < wide; ++i) {
+        residual[i] = router[i] = i < hidden_width ? -1.f : 1.f;
+        gamma[i] = down[i / 8].scales[i % 8] = up[i / 8].scales[i % 8] = 1;
+        down[i / 8].q[i % 8][hidden_width / 2] = 1;
+        up[i / 8].q[i % 8][0] = i < hidden_width ? 0x08 : 0x07; // signed -8 or +7
+    }
+    {
+        Graph graph;
+        auto node = [&](OpType op, std::vector<uint32_t> inputs, int cols, int rows,
+                        std::vector<int32_t> params, float* data = nullptr) {
+            auto& n = graph.nodes.emplace_back();
+            n.id = static_cast<uint32_t>(graph.nodes.size() - 1);
+            n.op_type = op;
+            n.inputs = std::move(inputs);
+            n.params.i32 = std::move(params);
+            n.out_shape[0] = cols;
+            n.out_shape[1] = rows;
+            graph.runtime.tensors.push_back(Tensor::create(
+                Precision::FP32, MemoryType::EXTERNAL, cols, rows, 1, 1, data));
+            return n.id;
+        };
+        auto x = node(OpType::INPUT, {}, wide, 1, {}, residual.data());
+        auto g = node(OpType::CONSTANT, {}, wide, 1, {}, gamma.data());
+        auto r = node(OpType::CONSTANT, {}, 2, hidden_width, {}, router.data());
+        auto gu = node(OpType::CONSTANT, {}, 1, 1, {});
+        auto dw = node(OpType::CONSTANT, {}, 1, 1, {});
+        graph.runtime.tensors[gu].moe_ssd_source = &provider.gate_source;
+        graph.runtime.tensors[dw].moe_ssd_source = &provider.down_source;
+        auto source_norm = node(OpType::GROUP_RMS_NORM, {x,g}, wide, 1, {hidden_width});
+        auto source_hidden = node(OpType::GR_REDUCE, {source_norm,x}, hidden_width, 1, {hidden_width,2});
+        auto previous = node(OpType::MOE, {source_hidden,r,gu,dw}, hidden_width, 1, {hidden_width,2,1});
+        // Logical FP16 graph matrices can arrive from the package as packed INT4.
+        auto matrix = [&](Q4B8G32Block* data) {
+            auto id = node(OpType::CONSTANT, {}, wide, wide, {});
+            graph.nodes[id].out_prec = Precision::FP16;
+            auto& t = graph.runtime.tensors[id];
+            t = Tensor::create(Precision::INT4, MemoryType::EXTERNAL, wide, wide, 1, 1, data);
+            t.is_q4_g32_packed = true;
+            t.q4_g32_data = data;
+            t.group_size = 32;
+            t.groups_per_row = 1;
+            return id;
+        };
+        auto w_down = matrix(down.data());
+        auto scale = node(OpType::CONSTANT, {}, 1, 1, {}, &gain);
+        auto w_up = matrix(up.data());
+        auto norm = node(OpType::GROUP_RMS_NORM, {x,g}, wide, 1, {hidden_width});
+        auto low = node(OpType::MATMUL, {norm,w_down}, wide, 1, {});
+        auto mul = node(OpType::MUL, {low,scale}, wide, 1, {});
+        auto silu = node(OpType::SILU, {mul}, wide, 1, {});
+        auto logits = node(OpType::MATMUL, {silu,w_up}, wide, 1, {});
+        auto gates = node(OpType::SIGMOID, {logits}, wide, 1, {});
+        auto hidden = node(OpType::GR_REDUCE, {norm,gates}, hidden_width, 1, {hidden_width,2});
+        node(OpType::MOE, {hidden,r,gu,dw}, hidden_width, 1, {hidden_width,2,1});
+
+        ExecContext ctx;
+        ctx.backend = &cpu;
+        ctx.graph = &graph;
+        ctx.moe_cross_layer_prefetch = true;
+        prepare_execution(ctx, false);
+        check(ctx.next_moe_target[source_norm] == 1 && ctx.next_moe_target[previous] < 0 &&
+              ctx.moe_prediction_targets[1].gated_residual != nullptr,
+              "matched gated residual uses the earlier decode activation");
+        provider.prediction_epoch = 9;
+        schedule_moe_cross_layer_prefetch(graph.runtime.tensors[x], ctx.moe_prediction_targets[1], cpu);
+
+        auto fallback = [&] {
+            prepare_execution(ctx, false);
+            return ctx.next_moe_target[previous] == 1 && ctx.next_moe_target[source_norm] < 0 &&
+                   !ctx.moe_prediction_targets[1].gated_residual;
+        };
+        graph.runtime.tensors[w_down].q4_g32_data = nullptr;
+        check(fallback(), "gate matrix missing its packed backing falls back");
+        graph.runtime.tensors[w_down].q4_g32_data = down.data();
+        graph.nodes[scale].op_type = OpType::INPUT;
+        check(fallback(), "mutable target gate inputs fall back to direct route prediction");
+        graph.nodes[scale].op_type = OpType::CONSTANT;
+        graph.nodes[source_hidden].params.i32[1] = 4;
+        check(fallback(), "incompatible residual layouts fall back to direct route prediction");
+        graph.nodes[source_hidden].params.i32[1] = 2;
+        graph.nodes[gates].op_type = OpType::EXP;
+        check(fallback(), "unrecognized target gate operation falls back to direct route prediction");
+        graph.nodes[gates].op_type = OpType::SIGMOID;
+        class Device : public CPUBackend {
+            bool is_device_resident() const override { return true; }
+        } device;
+        ctx.backend = &device;
+        check(fallback(), "device execution keeps the single hidden-vector prediction");
+    }
+    for (auto& value : residual) value = -value;
+    if (provider.prediction) provider.prediction();
+    check(provider.hint_epoch == 9 && provider.hints == std::vector<int>{1},
+          "deferred target gate safely projects the captured residual after graph teardown");
+}
+
 void run_case(bool threaded, bool readiness_changed, bool read_failed, bool delay_first = false) {
     MemoryExperts provider;
     provider.lose_readiness = readiness_changed;
@@ -163,6 +267,7 @@ void run_case(bool threaded, bool readiness_changed, bool read_failed, bool dela
 
 int main() {
     test_prediction_snapshot();
+    test_gated_residual_prediction();
     run_case(false, false, false);
     run_case(true, false, false);
     run_case(true, true, false);
