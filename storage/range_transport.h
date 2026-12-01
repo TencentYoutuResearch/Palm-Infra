@@ -76,6 +76,10 @@ public:
     virtual ~RangeReadQueue() = default;
     // A backend may support fewer slots than requested when opening the queue.
     virtual size_t max_depth() const { return SIZE_MAX; }
+    // Called by the single queue owner with a free logical slot. A queue
+    // with an internal backlog may defer optional work until a completion
+    // frees device capacity. Demand submissions bypass this check.
+    virtual bool can_dispatch_hint() const { return true; }
     // Hint for latency-sensitive decode: keep the submitter and ready consumer
     // runnable between reads. Other traffic can use ordinary blocking waits.
     virtual bool prefers_active_decode() const { return false; }

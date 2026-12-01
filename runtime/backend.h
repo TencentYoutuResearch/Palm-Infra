@@ -254,6 +254,13 @@ public:
             source_offset > source.view_span_bytes() ||
             nbytes > source.view_span_bytes() - source_offset)
             return false;
+        // Device backends using a shared host mapping must publish pending
+        // writes before the CPU copies it. A backend implementing its own
+        // transfer (e.g. cudaMemcpy) supplies its own synchronization.
+        if (is_device_resident()) {
+            synchronize_for_host_read();
+            if (dispatch_failed()) return false;
+        }
         std::memcpy(
             destination,
             static_cast<const uint8_t*>(source.data) + source_offset,

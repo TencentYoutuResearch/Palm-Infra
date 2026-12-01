@@ -116,12 +116,14 @@ void check_dual_queue(const std::string& path, const std::vector<uint8_t>& refer
     const size_t ids[]{9, 7, 3};
     const size_t offsets[]{page, 30 * page, 60 * page + 128};
     const auto before = disk->stats();
+    check(queue->can_dispatch_hint(), "idle replicas have room for an advisory read");
     size_t outstanding = 0;
     for (size_t i = 0; i < 3; ++i) {
         const size_t prefix = offsets[i] % page;
         auto* payload = base + i * (bytes + 2 * page) + prefix;
         std::memset(payload, 0, bytes);
         if (i == 2) {
+            check(!queue->can_dispatch_hint(), "logical room does not imply a free remote slot");
             check(!queue->submit_expert(ids[i], offsets[i], payload, bytes, i, 3, 0, page),
                   "reject local read without prefix padding");
         }
@@ -143,6 +145,7 @@ void check_dual_queue(const std::string& path, const std::vector<uint8_t>& refer
               "source fragments reconstruct the original expert");
     }
     const auto physical = disk->stats().since(before);
+    check(queue->can_dispatch_hint(), "draining the source restores advisory capacity");
     check(dual->split_reads() == 1 && dual->local_payload_bytes() == 3 * bytes / 2 &&
           dual->stats().transferred_bytes == 3 * bytes && !dual->stats().failures &&
           physical.direct_file_bytes == 3 * bytes / 2 + page && !physical.buffered_file_bytes &&

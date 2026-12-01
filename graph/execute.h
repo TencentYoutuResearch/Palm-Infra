@@ -1,6 +1,7 @@
 #pragma once
 
 #include "graph/graph.h"
+#include "runtime/expert_prediction.h"
 #include <vector>
 
 class ThreadPool;
@@ -37,7 +38,7 @@ struct ExecContext {
     // DeepSeek-V4 activations are BF16 in the published inference graph.
     // prepare_execution() derives this from DeepSeek-specific graph nodes.
     bool          emulate_bf16_activations = false;
-    // Decode-only experimental SSD prefetch using the current gate input and
+    // Decode-only expert prediction using the current gate input and
     // the next MoE layer's router.
     bool          moe_cross_layer_prefetch = false;
     // Exact next-layer prefetch for token-id hash-routed MoE layers.
@@ -87,6 +88,10 @@ struct ExecContext {
     // Node input Tensor addresses are stable after graph_load(). Resolve them
     // once instead of allocating a temporary vector for every node/token.
     std::vector<std::vector<const Tensor*>> resolved_inputs;
+    // For each MoE node, the following MoE's prediction target, if present.
+    std::vector<int> next_moe_target;
+    std::vector<MoePredictionTarget> moe_prediction_targets;
+    int first_hash_target = -1;
     // Runtime-only adjacent gate fusion plan. Serialized graph/IDs unchanged.
     std::vector<int32_t> sigmoid_gr_reduce_producers;
     std::vector<std::vector<const Tensor*>> sigmoid_gr_reduce_inputs;

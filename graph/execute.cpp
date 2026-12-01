@@ -3,7 +3,6 @@
 #include "runtime/backend.h"
 #include "runtime/host_matmul_backend.h"
 #include "core/bf16.h"
-#include "storage/ssd_expert_cache/cache.h"
 #include "core/tensor.h"
 #include "runtime/trace.h"
 #include <algorithm>
@@ -106,6 +105,64 @@ void reset_profile_stats(ExecContext& ctx) {
     }
 }
 
+static void prepare_moe_predictions(ExecContext& ctx) {
+    const auto& nodes = ctx.graph->nodes;
+    ctx.next_moe_target.clear();
+    ctx.moe_prediction_targets.clear();
+    ctx.first_hash_target = -1;
+    if (!ctx.moe_cross_layer_prefetch && !ctx.moe_hash_cross_layer_prefetch) return;
+
+    ctx.next_moe_target.assign(nodes.size(), -1);
+    std::vector<OpType> producers(ctx.graph->runtime.tensors.size());
+    int prev_moe = -1;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes[i];
+        producers[node.id] = node.op_type;
+        if (node.op_type != OpType::MOE) continue;
+        const int previous = prev_moe;
+        prev_moe = static_cast<int>(i);
+        const auto& inputs = ctx.resolved_inputs[i];
+        if (inputs.size() < 4) continue;
+
+        // Asynchronous route evaluation may borrow only model-weight backing.
+        // Runtime-generated router/bias tensors can change during this pass.
+        auto input_at = [&](int index, OpType op) -> const Tensor* {
+            if (index < 0 || size_t(index) >= inputs.size() ||
+                producers[node.inputs[index]] != op) return nullptr;
+            return inputs[index];
+        };
+        MoePredictionTarget target;
+        target.gate_up = inputs[2];
+        target.down = inputs[3];
+        target.router = input_at(1, OpType::CONSTANT);
+        const int bias_index = graph_params::get_i32(node.params, 11, -1);
+        target.bias = input_at(bias_index, OpType::CONSTANT);
+        if (bias_index >= 0 && !target.bias) target.router = nullptr;
+        // Hash lookahead reads the host-supplied decode token even on device
+        // backends. Other graph-produced token tensors await normal routing.
+        target.token_ids = input_at(graph_params::get_i32(node.params, 12, -1), OpType::INPUT);
+        target.token_to_experts = input_at(graph_params::get_i32(node.params, 13, -1), OpType::CONSTANT);
+        target.hidden_size = graph_params::get_i32(node.params, 0);
+        target.num_experts = graph_params::get_i32(node.params, 1);
+        target.top_k = graph_params::get_i32(node.params, 2);
+        target.score_func = graph_params::get_i32(node.params, 5);
+        target.num_groups = graph_params::get_i32(node.params, 8, 1);
+        target.topk_groups = graph_params::get_i32(node.params, 9, 1);
+
+        const int target_index = static_cast<int>(ctx.moe_prediction_targets.size());
+        if (previous >= 0) ctx.next_moe_target[previous] = target_index;
+        if (target.has_hash_route() && ctx.first_hash_target < 0) ctx.first_hash_target = target_index;
+        ctx.moe_prediction_targets.push_back(target);
+    }
+}
+
+static void submit_hash_route(const MoePredictionTarget& target, bool demand_priority) {
+    schedule_moe_hash_cross_layer_prefetch(
+        *target.token_ids, *target.token_to_experts,
+        target.gate_up->moe_ssd_source, target.down->moe_ssd_source,
+        target.num_experts, target.top_k, demand_priority);
+}
+
 void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     auto& nodes = ctx.graph->nodes;
     const size_t N = nodes.size();
@@ -124,6 +181,7 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
         for (uint32_t input_id : nodes[i].inputs)
             resolved.push_back(&ctx.graph->runtime.tensors[input_id]);
     }
+    prepare_moe_predictions(ctx);
     ctx.sigmoid_gr_reduce_producers.assign(N, -1);
     ctx.sigmoid_gr_reduce_inputs.assign(N, {});
     ctx.sigmoid_gr_reduce_release_queue.assign(N, {});
@@ -601,34 +659,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
     // the graph starts. Queue it here; later hash layers are already covered
     // by the ordinary one-layer-ahead scheduler, and eagerly queueing all of
     // them would delay the layer-0 reads that are on the critical path.
-    if (ctx.moe_hash_cross_layer_prefetch) {
-        for (const GraphNode& moe : nodes) {
-            if (moe.op_type != OpType::MOE || moe.inputs.size() < 4)
-                continue;
-            const auto& moe_inputs = moe.inputs;
-            const int token_ids_input =
-                graph_params::get_i32(moe.params, 12, -1);
-            const int hash_table_input =
-                graph_params::get_i32(moe.params, 13, -1);
-            if (token_ids_input >= 0 && hash_table_input >= 0 &&
-                static_cast<size_t>(token_ids_input) < moe_inputs.size() &&
-                static_cast<size_t>(hash_table_input) < moe_inputs.size()) {
-                const Tensor& gate = tensors[moe_inputs[2]];
-                const Tensor& down = tensors[moe_inputs[3]];
-                schedule_moe_hash_cross_layer_prefetch(
-                    tensors[moe_inputs[token_ids_input]],
-                    tensors[moe_inputs[hash_table_input]],
-                    dynamic_cast<const MoeSsdTensorSource*>(
-                        gate.moe_ssd_source),
-                    dynamic_cast<const MoeSsdTensorSource*>(
-                        down.moe_ssd_source),
-                    graph_params::get_i32(moe.params, 1, 0),
-                    graph_params::get_i32(moe.params, 2, 0),
-                    true);
-                break;
-            }
-        }
-    }
+    if (ctx.moe_hash_cross_layer_prefetch && ctx.first_hash_target >= 0)
+        submit_hash_route(ctx.moe_prediction_targets[ctx.first_hash_target], true);
 
     } // Only a fresh pass clears tensors and schedules initial prefetch.
 
@@ -813,100 +845,18 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             }
         }
 
-        // Fate-style cross-layer gate prediction. At the beginning of MoE
-        // layer i, the gate input is already available. Feed its copied decode
-        // vector to the real router from the next MoE layer on an idle SSD
-        // worker, so its speculative reads can overlap this layer and the next
-        // attention block. The next layer always recomputes its exact route.
-        if ((ctx.moe_cross_layer_prefetch ||
-             ctx.moe_hash_cross_layer_prefetch) &&
-            node.op_type == OpType::MOE && inputs.size() >= 4 && inputs[0] &&
+        // Submit the next layer's optional hint while the current MoE executes.
+        if (node.op_type == OpType::MOE && !ctx.next_moe_target.empty() &&
+            ctx.next_moe_target[i] >= 0 && !inputs.empty() && inputs[0] &&
             inputs[0]->shape[1] == 1) {
-            if (device_resident) {
-                ctx.backend->synchronize_for_host_read();
+            const auto& target = ctx.moe_prediction_targets[ctx.next_moe_target[i]];
+            if (ctx.moe_hash_cross_layer_prefetch && target.has_hash_route()) {
+                submit_hash_route(target, false);
+            } else if (ctx.moe_cross_layer_prefetch) {
+                schedule_moe_cross_layer_prefetch(*inputs[0], target, *ctx.backend);
                 if (ctx.backend->dispatch_failed()) {
                     ctx.execution_failed = true;
                     return;
-                }
-            }
-            const auto next_it = std::find_if(nodes.begin() + static_cast<ptrdiff_t>(i + 1),
-                                              nodes.end(),
-                                              [](const auto& candidate) {
-                                                  return candidate.op_type == OpType::MOE;
-                                              });
-            if (next_it != nodes.end() && next_it->inputs.size() >= 4) {
-                const auto& next_inputs = next_it->inputs;
-                const Tensor& next_router = tensors[next_inputs[1]];
-                const Tensor& next_gate = tensors[next_inputs[2]];
-                const Tensor& next_down = tensors[next_inputs[3]];
-                const int next_bias_input =
-                    graph_params::get_i32(next_it->params, 11, -1);
-                const Tensor* next_bias =
-                    next_bias_input >= 0 &&
-                            static_cast<size_t>(next_bias_input) <
-                                next_inputs.size()
-                        ? &tensors[next_inputs[next_bias_input]]
-                        : nullptr;
-                const int num_experts =
-                    graph_params::get_i32(next_it->params, 1, 0);
-                const int top_k =
-                    graph_params::get_i32(next_it->params, 2, 0);
-                const int token_ids_input =
-                    graph_params::get_i32(next_it->params, 12, -1);
-                const int hash_table_input =
-                    graph_params::get_i32(next_it->params, 13, -1);
-                const bool exact_hash_route =
-                    ctx.moe_hash_cross_layer_prefetch &&
-                    token_ids_input >= 0 && hash_table_input >= 0 &&
-                    static_cast<size_t>(token_ids_input) <
-                        next_inputs.size() &&
-                    static_cast<size_t>(hash_table_input) <
-                        next_inputs.size();
-                if (exact_hash_route) {
-                    schedule_moe_hash_cross_layer_prefetch(
-                        tensors[next_inputs[token_ids_input]],
-                        tensors[next_inputs[hash_table_input]],
-                        dynamic_cast<const MoeSsdTensorSource*>(
-                            next_gate.moe_ssd_source),
-                        dynamic_cast<const MoeSsdTensorSource*>(
-                            next_down.moe_ssd_source),
-                        num_experts, top_k);
-                } else if (ctx.moe_cross_layer_prefetch) {
-                    MoeSsdPredictConfig config;
-                    config.hidden_size =
-                        graph_params::get_i32(next_it->params, 0, 0);
-                    config.num_experts = num_experts;
-                    config.top_k = top_k;
-                    config.router_score_func =
-                        graph_params::get_i32(next_it->params, 5, 0);
-                    config.n_group =
-                        graph_params::get_i32(next_it->params, 8, 1);
-                    config.topk_group =
-                        graph_params::get_i32(next_it->params, 9, 1);
-                    Tensor prediction_input = *inputs[0];
-                    std::vector<uint32_t> prediction_storage;
-                    if (device_resident) {
-                        const size_t bytes = inputs[0]->nbytes();
-                        prediction_storage.resize(
-                            (bytes + sizeof(uint32_t) - 1) /
-                            sizeof(uint32_t));
-                        if (!ctx.backend->copy_to_host(
-                                *inputs[0], prediction_storage.data(),
-                                bytes)) {
-                            ctx.execution_failed = true;
-                            return;
-                        }
-                        prediction_input.data = prediction_storage.data();
-                        prediction_input.device.buffer = nullptr;
-                        prediction_input.device.offset = 0;
-                    }
-                    schedule_moe_cross_layer_prefetch(
-                        prediction_input, next_router, next_bias,
-                        dynamic_cast<const MoeSsdTensorSource*>(
-                            next_gate.moe_ssd_source),
-                        dynamic_cast<const MoeSsdTensorSource*>(
-                            next_down.moe_ssd_source),
-                        config);
                 }
             }
         }

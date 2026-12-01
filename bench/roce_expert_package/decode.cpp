@@ -165,6 +165,7 @@ private:
         Queue(std::shared_ptr<ExpertRegions> src, std::unique_ptr<mollm::RangeReadQueue> wire, size_t depth)
             : src_(std::move(src)), wire_(std::move(wire)), slots_(std::min(depth, wire_->max_depth())) {}
         size_t max_depth() const override { return slots_.size(); }
+        bool can_dispatch_hint() const override { return wire_->can_dispatch_hint(); }
         bool prefers_active_decode() const override { return wire_->prefers_active_decode(); }
         ~Queue() override { while (outstanding_) wait(); }
         bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) override {

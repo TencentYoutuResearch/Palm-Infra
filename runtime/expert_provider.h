@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 
+#include <functional>
 #include <utility>
 #include <memory>
 #include <vector>
@@ -84,6 +85,18 @@ public:
                                        std::vector<ExpertLease>&) { return false; }
     virtual bool request_many(const ExpertSource*, const ExpertSource*,
                               const std::vector<int>&) = 0;
+    // Optional next-layer hints. Capture the current pass before copying a
+    // prediction input. Zero indicates that this target cannot accept hints.
+    virtual uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*,
+                                    size_t /*route_width*/) const { return 0; }
+    // Prediction callbacks may run concurrently with demand. The provider
+    // drains running callbacks before releasing its sources and model weights.
+    virtual bool schedule_prediction(std::function<void()>) { return false; }
+    // rank is given by vector order. A hint from a past pass or for a target
+    // whose demand has already arrived expires. Only demand marks weights used.
+    virtual void hint_experts(const ExpertSource*, const ExpertSource*, uint64_t /*epoch*/,
+                              const std::vector<int>&, const std::vector<float>&,
+                              bool /*exact*/ = false) {}
     // Called after request_many for one layer's unique expert IDs.
     virtual std::shared_ptr<ExpertReadyQueue> ready_queue(
         const ExpertSource*, const ExpertSource*, const std::vector<int>&);

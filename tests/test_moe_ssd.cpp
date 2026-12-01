@@ -2,6 +2,7 @@
 #include "kernels/cpu/matmul/matmul.h"
 #include "kernels/cpu/matmul/gguf_k.h"
 #include "storage/ssd_expert_cache/cache.h"
+#include "runtime/expert_prediction.h"
 
 #include <chrono>
 #include <cstdio>
@@ -102,6 +103,77 @@ public:
         return std::make_unique<Queue>();
     }
 };
+
+void test_layer_hints() {
+    auto transport = std::make_shared<PausedReads>();
+    MoeSsdCache cache;
+    check(cache.open(transport, 64, 1, true, false), "open single-worker hint cache");
+    auto next_gate = spec("g1", 0), next_down = spec("d1", 12);
+    next_gate.layer = next_down.layer = 1;
+    check(cache.add_source(spec("g0", 0)) && cache.add_source(spec("d0", 12)) &&
+          cache.add_source(next_gate) && cache.add_source(next_down) &&
+          cache.set_global_capacity_pool(true), "register two hintable layers");
+    auto* g = cache.find_source("g1");
+    auto* d = cache.find_source("d1");
+    auto* g0 = cache.find_source("g0");
+    auto* d0 = cache.find_source("d0");
+    ExpertProvider& provider = cache;
+    cache.begin_forward_pass();
+    const auto epoch = provider.prefetch_epoch(g, d, 2);
+    check(epoch != 0, "prediction ticket available for next layer");
+
+    // Keep the only worker in a real read. Neither hint may reserve a slot.
+    transport->pause(true);
+    check(provider.request_many(g0, d0, {2}), "start source layer demand");
+    check(wait_until([&] { return transport->stats().inflight != 0; }), "demand is in flight");
+    provider.hint_experts(g, d, epoch, {0, 1}, {1, 1}, true);
+    check(!cache.contains(g, d, 0) && !cache.contains(g, d, 1), "unissued hints own no slots");
+    check(provider.request_many(g, d, {2}), "target layer requests a different expert");
+    // A delayed predictor returning within the same token is already stale.
+    provider.hint_experts(g, d, epoch, {0}, {1}, true);
+    transport->pause(false);
+    ExpertLease lease;
+    check(provider.borrow(g, d, 2, lease), "real target completes ahead of unissued hints");
+    check(cache.stats().prefetch_load_bytes == 0 &&
+          !cache.contains(g, d, 0) && !cache.contains(g, d, 1), "wrong candidates expire");
+    lease.reset();
+
+    cache.begin_forward_pass();
+    check(provider.request_many(g0, d0, {2}), "revisit source layer");
+    const auto next_epoch = provider.prefetch_epoch(g, d, 1);
+    check(next_epoch != 0 && next_epoch != epoch, "each forward pass has a distinct ticket");
+    provider.hint_experts(g, d, epoch, {0}, {1}, true);
+    transport->pause(true);
+    provider.hint_experts(g, d, next_epoch, {1}, {1}, true);
+    check(wait_until([&] { return transport->stats().inflight != 0; }), "correct prediction in flight");
+    check(cache.contains(g, d, 1) && !cache.contains(g, d, 0), "ignore prediction from previous token");
+    check(provider.request_many(g, d, {1}), "real route joins the in-flight hint");
+    transport->pause(false);
+    check(provider.borrow(g, d, 1, lease), "joined demand receives the prefetched expert");
+    const auto stats = cache.stats();
+    check(stats.cross_layer_experts == 1 && stats.misses == 2 && stats.bytes_read == 24 &&
+          stats.prefetch_load_bytes == 8, "one logical read per expert across hints and demand");
+}
+
+void test_hint_does_not_refresh_cache() {
+    auto transport = std::make_shared<PausedReads>();
+    MoeSsdCache cache;
+    check(cache.open(transport, 16, 1, true, false) && cache.add_source(spec("g", 0)) &&
+          cache.add_source(spec("d", 12)) && cache.set_global_capacity_pool(true),
+          "open two-entry hint recency cache");
+    auto* g = cache.find_source("g");
+    auto* d = cache.find_source("d");
+    ExpertLease lease;
+    check(cache.borrow(g, d, 0, lease) && cache.borrow(g, d, 1, lease), "establish access order");
+    lease.reset();
+    cache.begin_forward_pass();
+    ExpertProvider& provider = cache;
+    const auto epoch = provider.prefetch_epoch(g, d, 2);
+    provider.hint_experts(g, d, epoch, {0, 2}, {1, 1}, true);
+    check(wait_until([&] { return cache.is_ready(g, d, 2); }), "cold candidate obtains a slot");
+    check(!cache.contains(g, d, 0) && cache.contains(g, d, 1),
+          "guessing a hot expert does not refresh its last demand use");
+}
 
 void test_active_decode_wait() {
     auto transport = std::make_shared<ActiveQueueReads>();
@@ -404,6 +476,8 @@ void test_aligned_reads() {
 } // namespace
 
 int main() {
+    test_layer_hints();
+    test_hint_does_not_refresh_cache();
     test_ready_queue();
     test_active_decode_wait();
 #if defined(__linux__)
@@ -1575,12 +1649,12 @@ int main() {
               "submit cache-aware speculative request");
         check(!cache.contains(g1, d1, 0),
               "speculation does not evict current demand entries");
-        check(cache.stats().cross_layer_rejected == 1,
+        check(wait_until([&] { return cache.stats().cross_layer_rejected == 1; }),
               "rejected speculation is accounted");
         cache.begin_forward_pass();
         check(cache.prefetch_many(g1, d1, {0}, {1.0f}),
               "borrow stale global space for predicted layer");
-        check(cache.contains(g1, d1, 0), "global pool admits the next layer");
+        check(wait_until([&] { return cache.contains(g1, d1, 0); }), "global pool admits the next layer");
         check(cache.resident_count(g0, d0, {0, 1, 2}) == 2,
               "global pool evicts one layer-zero LRU entry");
     }

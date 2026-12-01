@@ -54,6 +54,9 @@ class DualSourceTransport::Queue final : public RangeReadQueue {
             for (size_t i = 0; i < inflight.size(); ++i) available.push_back(i);
         }
         bool active() const { return available.size() != inflight.size(); }
+        bool can_dispatch_hint() const {
+            return !available.empty() && pending.empty() && queue->can_dispatch_hint();
+        }
     };
     struct Slot {
         size_t remaining = 0, bytes = 0, local = 0;
@@ -131,6 +134,9 @@ public:
           disk_(std::move(disk), std::min(depth, local_depth)) {}
     ~Queue() override { while (outstanding_) wait(); }
     size_t max_depth() const override { return slots_.size(); }
+    bool can_dispatch_hint() const override {
+        return net_.can_dispatch_hint() && disk_.can_dispatch_hint();
+    }
     bool prefers_active_decode() const override { return true; }
     bool submit(size_t id, uint64_t off, void* dst, size_t n) override {
         return submit_expert(id, off, dst, n, 0, 0, 0, 0);

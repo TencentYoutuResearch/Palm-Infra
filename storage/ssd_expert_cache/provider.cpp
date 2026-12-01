@@ -1,7 +1,6 @@
 #include "storage/ssd_expert_cache/cache.h"
 #include "storage/ssd_expert_cache/internal.h"
 #include "storage/mapped_file.h"
-
 #include "runtime/trace.h"
 
 #include <cassert>
@@ -12,6 +11,41 @@ const MoeSsdTensorSource* ssd_source(const ExpertSource* source) {
     return dynamic_cast<const MoeSsdTensorSource*>(source);
 }
 }  // namespace
+
+uint64_t MoeSsdCache::prefetch_epoch(const ExpertSource* gate, const ExpertSource* down,
+                                     size_t route_width) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_io_ || fully_resident_ ||
+        !can_prefetch_pairs_locked(ssd_source(gate), ssd_source(down), route_width))
+        return 0;
+    const auto layout = layer_layouts_.find(gate->layer);
+    return layout == layer_layouts_.end() || layout->second.routed_epoch == forward_epoch_
+        ? 0 : forward_epoch_;
+}
+
+void MoeSsdCache::hint_experts(const ExpertSource* gate, const ExpertSource* down, uint64_t epoch,
+                               const std::vector<int>& ranked, const std::vector<float>& confidence,
+                               bool exact) {
+    const auto start = mollm_trace::now_ns();
+    bool accepted;
+    size_t count;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        count = exact ? ranked.size() : recommended_prefetch_count_locked(ranked.size());
+        accepted = offer_prediction_locked(ssd_source(gate), ssd_source(down), epoch, ranked, confidence, count);
+    }
+    if (start) {
+        std::string args = "{\"layer\":" + std::to_string(gate ? gate->layer : -1) +
+            ",\"epoch\":" + std::to_string(epoch) + ",\"selected\":" + std::to_string(count) +
+            ",\"accepted\":" + (accepted ? "true" : "false") + ",\"experts\":[";
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            if (i) args += ',';
+            args += std::to_string(ranked[i]);
+        }
+        args += "]}";
+        mollm_trace::record_duration("ssd.predict", "hint_experts", start, mollm_trace::now_ns(), args);
+    }
+}
 
 bool MoeSsdCache::borrow(const ExpertSource* gate, const ExpertSource* down,
                          int expert, ExpertLease& lease, bool wait) {

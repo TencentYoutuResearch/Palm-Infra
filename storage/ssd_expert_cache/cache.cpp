@@ -153,7 +153,7 @@ bool MoeSsdCache::clear_resident() {
     layer_route_widths_.clear();
     retained_experts_.clear();
     retained_scores_.clear();
-    pending_predictions_.clear();
+    advance_epoch_locked();
     resident_bytes_ = 0;
     active_layer_ = -1;
     return true;
@@ -163,6 +163,7 @@ void MoeSsdCache::stop_io_workers() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_io_ = true;
+        pending_predictions_.clear();
         poll_decode_io_.store(false, std::memory_order_relaxed);
         poll_decode_ready_.store(false, std::memory_order_relaxed);
     }
@@ -254,7 +255,8 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
         layer_route_widths_.clear();
         retained_experts_.clear();
         retained_scores_.clear();
-        pending_predictions_.clear();
+        advance_epoch_locked();
+        prefetch_in_flight_ = 0;
         layer_stats_.clear();
         last_evicted_epoch_.clear();
     }
@@ -582,11 +584,17 @@ bool MoeSsdCache::set_buffer_reuse_capacity(size_t bytes) {
 
 void MoeSsdCache::begin_forward_pass() {
     std::lock_guard<std::mutex> lock(mutex_);
+    advance_epoch_locked();
+}
+
+void MoeSsdCache::advance_epoch_locked() {
     if (++forward_epoch_ == 0) {
         forward_epoch_ = 1;
         for (const auto& entry : entries_) entry->forward_epoch = 0;
+        for (auto& layout : layer_layouts_) layout.second.routed_epoch = 0;
     }
     active_layer_ = -1;
+    pending_predictions_.clear();
 }
 
 const MoeSsdTensorSource* MoeSsdCache::find_source(const std::string& weight_ref) const {
@@ -1297,173 +1305,124 @@ Tensor MoeSsdCache::make_tensor(const MoeSsdTensorSource& source,
     return t;
 }
 
-bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up,
-                               const MoeSsdTensorSource* down,
-                               const std::vector<int>& experts) {
-    return request_many_impl(gate_up, down, experts, false);
+bool MoeSsdCache::offer_prediction_locked(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
+                                           uint64_t epoch, const std::vector<int>& ranked,
+                                           const std::vector<float>& confidence, size_t count) {
+    if (!valid_pair(gate, down, 0) || stop_io_ || fully_resident_ || epoch != forward_epoch_ ||
+        layer_layouts_.at(gate->layer).routed_epoch == epoch)
+        return false;
+
+    count = std::min(count, ranked.size());
+    pending_predictions_[gate->layer] = {gate, down, ranked, confidence, 0, count};
+    layer_stats_[gate->layer].prefetch_selected += count;
+    if (count) {
+        io_generation_.fetch_add(1, std::memory_order_relaxed);
+        io_cv_.notify_all();
+    }
+    return true;
 }
 
-bool MoeSsdCache::prefetch_many(const MoeSsdTensorSource* gate_up,
-                                const MoeSsdTensorSource* down,
-                                const std::vector<int>& experts,
-                                const std::vector<float>& confidence,
+bool MoeSsdCache::prefetch_many(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
+                                const std::vector<int>& experts, const std::vector<float>& confidence,
                                 size_t prefetch_count) {
-    return request_many_impl(gate_up, down, experts, true, confidence,
-                             prefetch_count);
+    std::lock_guard<std::mutex> lock(mutex_);
+    return offer_prediction_locked(gate, down, forward_epoch_, experts, confidence, prefetch_count);
 }
 
-bool MoeSsdCache::request_many_impl(const MoeSsdTensorSource* gate_up,
-                                    const MoeSsdTensorSource* down,
-                                    const std::vector<int>& experts,
-                                    bool speculative,
-                                    const std::vector<float>& confidence,
-                                    size_t request_count) {
-    if (!gate_up || !down || !valid_pair(gate_up, down, 0)) {
+void MoeSsdCache::score_prediction_locked(int layer, const std::vector<int>& actual) {
+    const auto it = pending_predictions_.find(layer);
+    if (it == pending_predictions_.end()) return;
+    const auto& prediction = it->second;
+    const size_t size = prediction.experts.size();
+    if (cross_layer_rank_attempts_.size() < size) {
+        cross_layer_rank_attempts_.resize(size);
+        cross_layer_rank_hits_.resize(size);
+        cross_layer_rank_confidence_sum_.resize(size);
+    }
+    if (prediction_policy_attempts_.size() < size) {
+        prediction_policy_attempts_.resize(size);
+        prediction_policy_hits_.resize(size);
+    }
+    auto& counters = layer_stats_[layer];
+    for (size_t i = 0; i < size; ++i) {
+        ++cross_layer_rank_attempts_[i];
+        ++prediction_policy_attempts_[i];
+        ++counters.prediction_attempts;
+        if (i < prediction.confidence.size())
+            cross_layer_rank_confidence_sum_[i] += prediction.confidence[i];
+        if (std::find(actual.begin(), actual.end(), prediction.experts[i]) != actual.end()) {
+            ++cross_layer_rank_hits_[i];
+            ++prediction_policy_hits_[i];
+            ++counters.prediction_matches;
+        }
+    }
+    // Erasing the ranking also cancels every candidate that has not started.
+    pending_predictions_.erase(it);
+}
+
+bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTensorSource* down,
+                               const std::vector<int>& experts) {
+    if (!valid_pair(gate_up, down, 0)) {
         std::fprintf(stderr, "MoE SSD: invalid expert pair request\n");
         return false;
     }
     const uint64_t trace_start = mollm_trace::now_ns();
-    std::vector<uint8_t> seen((size_t)gate_up->spec.num_experts, 0);
-    struct MissingExpert {
-        int expert = -1;
-        float prediction_confidence = 0.0f;
-    };
-    std::vector<MissingExpert> missing_experts;
+    std::vector<uint8_t> seen(static_cast<size_t>(gate_up->spec.num_experts), 0);
+    std::vector<int> missing;
     std::vector<Entry*> queued_entries;
     bool promoted_reads = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!speculative) active_layer_ = gate_up->spec.layer;
-        if (speculative) {
-            pending_predictions_[gate_up->spec.layer] =
-                PredictionRecord{forward_epoch_, experts, confidence};
-        } else {
-            const auto prediction = pending_predictions_.find(gate_up->spec.layer);
-            if (prediction != pending_predictions_.end() &&
-                prediction->second.forward_epoch == forward_epoch_) {
-                const std::vector<int>& predicted = prediction->second.experts;
-                if (cross_layer_rank_attempts_.size() < predicted.size()) {
-                    cross_layer_rank_attempts_.resize(predicted.size());
-                    cross_layer_rank_hits_.resize(predicted.size());
-                    cross_layer_rank_confidence_sum_.resize(predicted.size());
-                }
-                if (prediction_policy_attempts_.size() < predicted.size()) {
-                    prediction_policy_attempts_.resize(predicted.size());
-                    prediction_policy_hits_.resize(predicted.size());
-                }
-                for (size_t rank = 0; rank < predicted.size(); ++rank) {
-                    ++cross_layer_rank_attempts_[rank];
-                    if (rank < prediction->second.confidence.size()) {
-                        cross_layer_rank_confidence_sum_[rank] +=
-                            prediction->second.confidence[rank];
-                    }
-                    ++prediction_policy_attempts_[rank];
-                    const bool matched =
-                        std::find(experts.begin(), experts.end(),
-                                  predicted[rank]) != experts.end();
-                    if (matched) {
-                        ++cross_layer_rank_hits_[rank];
-                        ++prediction_policy_hits_[rank];
-                    }
-                    LayerCounters& layer_counters =
-                        layer_stats_[gate_up->spec.layer];
-                    ++layer_counters.prediction_attempts;
-                    if (matched) ++layer_counters.prediction_matches;
-                }
-
-                pending_predictions_.erase(prediction);
-            }
-        }
-        const size_t count = std::min(experts.size(), request_count);
-        if (speculative)
-            layer_stats_[gate_up->spec.layer].prefetch_selected += count;
-        missing_experts.reserve(count);
-        queued_entries.reserve(count);
+        const int layer = gate_up->layer;
+        active_layer_ = layer;
+        layer_layouts_.at(layer).routed_epoch = forward_epoch_;
+        score_prediction_locked(layer, experts);
         std::vector<Entry*> demanded_loading_entries;
 
-        // Protect every resident member of this route before reserving any
-        // misses. Reserving while walking the route can otherwise evict a
-        // cached expert that appears later in the same top-k list, turning a
-        // guaranteed hit into an avoidable read.
-        for (size_t index = 0; index < count; ++index) {
-            const int expert = experts[index];
-            const float prediction_confidence =
-                speculative && index < confidence.size()
-                    ? std::max(0.0f, confidence[index]) : 0.0f;
-            if (expert < 0 || expert >= gate_up->spec.num_experts || seen[(size_t)expert]) continue;
-            seen[(size_t)expert] = 1;
-            Entry* entry = find_entry_locked(gate_up, down, expert);
-            if (entry && entry->state == Entry::State::Failed) {
-                if (remove_entry_locked(entry, false))
-                    entry = nullptr;
-            }
-            if (entry) {
-                entry->used_at = ++clock_;
-                entry->forward_epoch = forward_epoch_;
-                if (speculative) {
-                    entry->prediction_epoch = forward_epoch_;
-                    entry->prediction_confidence =
-                        std::max(entry->prediction_confidence, prediction_confidence);
-                } else if (entry->is_loading()) {
-                    demanded_loading_entries.push_back(entry);
-                }
+        // Protect the complete resident part of the route before allocating
+        // misses; a cold member must not evict a later hit in the same route.
+        for (int expert : experts) {
+            if (expert < 0 || expert >= gate_up->spec.num_experts || seen[expert]) continue;
+            seen[expert] = 1;
+            auto* entry = find_entry_locked(gate_up, down, expert);
+            if (entry && entry->state == Entry::State::Failed && remove_entry_locked(entry, false))
+                entry = nullptr;
+            if (!entry) {
+                missing.push_back(expert);
                 continue;
             }
-            missing_experts.push_back({expert, prediction_confidence});
+            entry->used_at = ++clock_;
+            entry->forward_epoch = forward_epoch_;
+            if (entry->is_loading() && !low_priority_io_jobs_.empty()) demanded_loading_entries.push_back(entry);
         }
-        if (!speculative && !demanded_loading_entries.empty()) {
-            // A correct prediction may still have component jobs waiting in
-            // the advisory queue. Once the real router asks for that entry,
-            // promote those jobs ahead of unrelated demand misses; otherwise
-            // a prediction hit can paradoxically complete after a cold miss.
-            auto job = low_priority_io_jobs_.begin();
-            while (job != low_priority_io_jobs_.end()) {
-                const bool demanded = std::any_of(
-                    job->entries.begin(), job->entries.end(),
-                    [&](const Entry* entry) {
-                        return std::find(
-                                   demanded_loading_entries.begin(),
-                                   demanded_loading_entries.end(), entry) !=
-                               demanded_loading_entries.end();
-                    });
-                if (!demanded) {
-                    ++job;
-                    continue;
-                }
+        // A legacy layout may still have components outstanding from an
+        // admitted hint. Give its remaining components demand priority.
+        for (auto job = low_priority_io_jobs_.begin(); job != low_priority_io_jobs_.end();) {
+            if (std::find(demanded_loading_entries.begin(), demanded_loading_entries.end(),
+                          job->entries.front()) != demanded_loading_entries.end()) {
                 job->speculative = false;
                 io_jobs_.push_back(std::move(*job));
                 job = low_priority_io_jobs_.erase(job);
                 promoted_reads = true;
+            } else {
+                ++job;
             }
         }
-        if (!speculative) {
-            layer_route_widths_[gate_up->spec.layer] =
-                static_cast<size_t>(
-                    std::count(seen.begin(), seen.end(), uint8_t{1}));
-        }
-        for (const MissingExpert& missing : missing_experts) {
-            Entry* entry = reserve_entry_locked(
-                gate_up, down, missing.expert, speculative,
-                missing.prediction_confidence);
-            // Do not reserve beyond the per-layer byte budget. acquire() will
-            // submit this expert later after an in-flight slot becomes ready.
-            if (!entry) {
-                if (speculative) ++cross_layer_rejected_;
-                continue;
-            }
-            if (speculative) {
-                ++cross_layer_experts_;
-                ++layer_stats_[gate_up->spec.layer].prefetch_admitted;
-            }
-            else ++misses_;
+        layer_route_widths_[layer] = static_cast<size_t>(std::count(seen.begin(), seen.end(), uint8_t{1}));
+        queued_entries.reserve(missing.size());
+        for (int expert : missing) {
+            auto* entry = reserve_entry_locked(gate_up, down, expert);
+            if (!entry) continue;  // acquire() refills a streaming window.
+            ++misses_;
             queued_entries.push_back(entry);
         }
-        enqueue_entry_reads_locked(queued_entries, speculative);
+        enqueue_entry_reads_locked(queued_entries);
+        if (promoted_reads) io_generation_.fetch_add(1, std::memory_order_relaxed);
     }
     if (!queued_entries.empty() || promoted_reads) io_cv_.notify_all();
     if (trace_start != 0) {
         std::string trace_args =
-            "{\"layer\":" + std::to_string(gate_up->spec.layer) +
+            "{\"layer\":" + std::to_string(gate_up->layer) +
             ",\"requested\":" + std::to_string(experts.size()) +
             ",\"queued\":" + std::to_string(queued_entries.size()) +
             ",\"promoted\":" + (promoted_reads ? "true" : "false") +
@@ -1472,27 +1431,19 @@ bool MoeSsdCache::request_many_impl(const MoeSsdTensorSource* gate_up,
             if (i != 0) trace_args += ',';
             trace_args += std::to_string(experts[i]);
         }
-        trace_args += ']';
-        if (speculative) {
-            trace_args += ",\"confidence\":[";
-            for (size_t i = 0; i < confidence.size(); ++i) {
-                if (i != 0) trace_args += ',';
-                trace_args += std::to_string(confidence[i]);
-            }
-            trace_args += ']';
-        }
-        trace_args += '}';
-        mollm_trace::record_duration(
-            speculative ? "ssd.predict" : "ssd",
-            speculative ? "prefetch_many" : "request_many", trace_start, mollm_trace::now_ns(),
-            trace_args);
+        trace_args += "]}";
+        mollm_trace::record_duration("ssd", "request_many", trace_start, mollm_trace::now_ns(), trace_args);
     }
     return true;
 }
 
 size_t MoeSsdCache::recommended_prefetch_count(size_t predicted_count) const {
-    if (predicted_count == 0) return 0;
     std::lock_guard<std::mutex> lock(mutex_);
+    return recommended_prefetch_count_locked(predicted_count);
+}
+
+size_t MoeSsdCache::recommended_prefetch_count_locked(size_t predicted_count) const {
+    if (predicted_count == 0) return 0;
     constexpr uint64_t kMinimumSamples = 128;
     constexpr double kMinimumHitRate = 0.80;
     constexpr size_t configured_minimum = 3;
@@ -1515,7 +1466,7 @@ size_t MoeSsdCache::recommended_prefetch_count(size_t predicted_count) const {
     return count;
 }
 
-bool MoeSsdCache::submit_cross_layer_task(std::function<void()> task) {
+bool MoeSsdCache::schedule_prediction(std::function<void()> task) {
     if (!task) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     constexpr size_t kMaxQueuedTasks = 2;
@@ -1533,11 +1484,16 @@ bool MoeSsdCache::submit_cross_layer_task(std::function<void()> task) {
 bool MoeSsdCache::can_prefetch_pairs(const MoeSsdTensorSource* gate_up,
                                      const MoeSsdTensorSource* down,
                                      size_t pairs) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return can_prefetch_pairs_locked(gate_up, down, pairs);
+}
+
+bool MoeSsdCache::can_prefetch_pairs_locked(const MoeSsdTensorSource* gate_up,
+                                            const MoeSsdTensorSource* down, size_t pairs) const {
     if (!valid_pair(gate_up, down, 0) || pairs == 0) return false;
     size_t pair_bytes = 0;
     if (!expert_pair_bytes(gate_up, down, pair_bytes, read_alignment_))
         return false;
-    std::lock_guard<std::mutex> lock(mutex_);
     const size_t capacity = global_capacity_pool_ ? expert_capacity_bytes()
                                                    : layer_capacity_bytes_locked(gate_up->spec.layer);
     if (demand_slots_) pair_bytes = demand_slots_->stride;

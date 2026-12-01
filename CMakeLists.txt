@@ -93,7 +93,7 @@ set(SOURCES
     backends/cpu/moe_ops.cpp
     backends/cpu/normalization_ops.cpp
     backends/cpu/recurrent_ops.cpp
-    backends/cpu/ssd_prefetch.cpp
+    backends/cpu/expert_prediction.cpp
     graph/execute.cpp
     # kernels
     kernels/cpu/matmul/matmul.cpp
@@ -166,6 +166,7 @@ set(PUBLIC_CORE_HEADERS
 
 set(PUBLIC_RUNTIME_HEADERS
     runtime/expert_provider.h
+    runtime/expert_prediction.h
     runtime/backend.h
     runtime/accelerator_backend.h
     runtime/threading.h

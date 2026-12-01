@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -89,37 +90,6 @@ struct MoeSsdRegisteredPair {
 };
 #endif
 
-// Router metadata used by the advisory next-layer SSD prefetch predictor.
-struct MoeSsdPredictConfig {
-    int hidden_size = 0;
-    int num_experts = 0;
-    int top_k = 0;
-    int router_score_func = 0;
-    int n_group = 1;
-    int topk_group = 1;
-};
-
-// Copy one decode gate input and schedule prediction of the next MoE layer's
-// expert reads. The real next-layer router always recomputes the exact route.
-bool schedule_moe_cross_layer_prefetch(
-    const Tensor& gate_input,
-    const Tensor& next_router,
-    const Tensor* next_router_bias,
-    const MoeSsdTensorSource* next_gate_up,
-    const MoeSsdTensorSource* next_down,
-    const MoeSsdPredictConfig& config);
-
-// DeepSeek-V4's first layers route by an exact token-id lookup. Schedule the
-// next layer's known route without running an approximate gate predictor.
-bool schedule_moe_hash_cross_layer_prefetch(
-    const Tensor& token_ids,
-    const Tensor& token_to_experts,
-    const MoeSsdTensorSource* next_gate_up,
-    const MoeSsdTensorSource* next_down,
-    int num_experts,
-    int top_k,
-    bool demand_priority = false);
-
 class MoeSsdCache : public ExpertProvider {
 public:
     void begin_active_decode() override;
@@ -142,6 +112,11 @@ public:
                                std::vector<ExpertLease>&) override;
     bool request_many(const ExpertSource*, const ExpertSource*,
                       const std::vector<int>&) override;
+    uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t route_width) const override;
+    bool schedule_prediction(std::function<void()> task) override;
+    void hint_experts(const ExpertSource*, const ExpertSource*, uint64_t epoch,
+                      const std::vector<int>& ranked, const std::vector<float>& confidence,
+                      bool exact = false) override;
     bool retain_for_next_forward(const ExpertSource*, const ExpertSource*,
                                  const std::vector<int>&, bool) override;
     size_t resident_count(const ExpertSource*, const ExpertSource*,
@@ -295,10 +270,6 @@ public:
     // has accumulated. The full prediction is still recorded for adaptation.
     size_t recommended_prefetch_count(size_t predicted_count) const;
 
-    // Queue a tiny gate-prediction task on an otherwise-idle SSD worker. The
-    // queue is bounded so stale predictions never accumulate behind decode.
-    bool submit_cross_layer_task(std::function<void()> task);
-
     // A cross-layer prediction must not displace the next layer's real route
     // when its per-layer RAM window is too small for both candidate sets.
     bool can_prefetch_pairs(const MoeSsdTensorSource* gate_up,
@@ -354,11 +325,17 @@ private:
     struct LayerLayout {
         int num_experts = 0;
         size_t pair_bytes = 0;
+        uint64_t routed_epoch = 0;
     };
+    // Unissued candidates carry no cache slot. They share the target's
+    // lifetime with the ranking used for feedback at its real route.
     struct PredictionRecord {
-        uint64_t forward_epoch = 0;
+        const MoeSsdTensorSource* gate = nullptr;
+        const MoeSsdTensorSource* down = nullptr;
         std::vector<int> experts;
         std::vector<float> confidence;
+        size_t next = 0;
+        size_t selected = 0;
     };
     struct LayerCounters {
         uint64_t demand_acquires = 0;
@@ -392,12 +369,15 @@ private:
     bool valid_pair(const MoeSsdTensorSource* gate_up,
                     const MoeSsdTensorSource* down,
                     int expert) const;
-    bool request_many_impl(const MoeSsdTensorSource* gate_up,
-                           const MoeSsdTensorSource* down,
-                           const std::vector<int>& experts,
-                           bool speculative,
-                           const std::vector<float>& confidence = {},
-                           size_t request_count = static_cast<size_t>(-1));
+    bool offer_prediction_locked(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
+                                 uint64_t epoch, const std::vector<int>& ranked,
+                                 const std::vector<float>& confidence, size_t count);
+    void score_prediction_locked(int layer, const std::vector<int>& actual);
+    size_t recommended_prefetch_count_locked(size_t count) const;
+    bool can_prefetch_pairs_locked(const MoeSsdTensorSource*, const MoeSsdTensorSource*,
+                                   size_t pairs) const;
+    void advance_epoch_locked();
+    void admit_next_hint_locked();
     Entry* find_entry_locked(const MoeSsdTensorSource* gate_up,
                              const MoeSsdTensorSource* down, int expert);
     const Entry* find_entry_locked(const MoeSsdTensorSource* gate_up,
@@ -527,7 +507,10 @@ private:
     // which resident entries receive soft eviction protection; capacity
     // remains a shared global pool and the current route always wins.
     std::unordered_map<int, std::vector<float>> retained_scores_;
-    std::unordered_map<int, PredictionRecord> pending_predictions_;
+    // Ascending target layer: nearer hints are considered first.
+    std::map<int, PredictionRecord> pending_predictions_;
+    size_t prefetch_in_flight_ = 0;  // Logical experts, including all component reads.
+    static constexpr size_t kPrefetchWindow = 2;
     std::unordered_map<int, LayerCounters> layer_stats_;
     std::unordered_map<uint64_t, uint64_t> last_evicted_epoch_;
 };

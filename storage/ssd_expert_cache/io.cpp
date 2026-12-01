@@ -386,13 +386,48 @@ bool MoeSsdCache::read_job(const IoJob& job) {
     return true;
 }
 
+// Called only as an I/O worker chooses its next operation. Queued transports
+// have one owner; blocking transports may have several workers under mutex_.
+// Each admitted logical expert is charged until its last component completes.
+void MoeSsdCache::admit_next_hint_locked() {
+    if (prefetch_in_flight_ >= kPrefetchWindow ||
+        (read_queue_ && !read_queue_->can_dispatch_hint()))
+        return;
+    for (auto& target : pending_predictions_) {
+        auto& hint = target.second;
+        while (hint.next < hint.selected) {
+            const auto rank = hint.next++;
+            const int expert = hint.experts[rank];
+            if (expert < 0 || expert >= hint.gate->spec.num_experts ||
+                find_entry_locked(hint.gate, hint.down, expert))
+                continue;
+            const float confidence = rank < hint.confidence.size() ? hint.confidence[rank] : 0.0f;
+            Entry* entry = reserve_entry_locked(hint.gate, hint.down, expert, true, confidence);
+            if (!entry) {
+                ++cross_layer_rejected_;
+                continue;
+            }
+            ++prefetch_in_flight_;
+            ++cross_layer_experts_;
+            ++layer_stats_[target.first].prefetch_admitted;
+            enqueue_entry_reads_locked({entry}, true);
+            if (low_priority_io_jobs_.size() > 1) io_cv_.notify_all();
+            return;
+        }
+    }
+}
+
 bool MoeSsdCache::take_io_job(IoJob& job, bool wait) {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (wait) {
-        wait_for_queue(lock, io_cv_, poll_decode_io_, io_generation_, [&] {
-            return stop_io_ || !io_jobs_.empty() || !low_priority_io_jobs_.empty();
-        });
-    }
+    auto work_available = [&] {
+        if (io_jobs_.empty() && low_priority_io_jobs_.empty() && !pending_predictions_.empty() && !stop_io_)
+            admit_next_hint_locked();
+        return stop_io_ || !io_jobs_.empty() || !low_priority_io_jobs_.empty();
+    };
+    if (wait)
+        wait_for_queue(lock, io_cv_, poll_decode_io_, io_generation_, work_available);
+    else
+        work_available();
     auto& jobs = io_jobs_.empty() ? low_priority_io_jobs_ : io_jobs_;
     if (jobs.empty()) return false;
     job = std::move(jobs.front());
@@ -432,6 +467,7 @@ void MoeSsdCache::complete_io_job(const IoJob& job, bool ok, int slot) {
             if (!ok && entry->state == Entry::State::Loading)
                 entry->state = Entry::State::LoadingFailed;
             if (entry->pending_reads == 0) {
+                if (entry->load_origin_speculative) --prefetch_in_flight_;
                 entry->state = entry->state == Entry::State::LoadingFailed
                                    ? Entry::State::Failed
                                    : Entry::State::Ready;

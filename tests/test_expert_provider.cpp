@@ -1,4 +1,6 @@
 #include "runtime/expert_provider.h"
+#include "runtime/expert_prediction.h"
+#include "backends/cpu/backend.h"
 #include "runtime/threading.h"
 #include "kernels/cpu/moe/moe.h"
 
@@ -29,6 +31,22 @@ public:
     MemoryExperts() {
         gate_source.provider = down_source.provider = this;
         gate_source.layer = down_source.layer = 0;
+    }
+    uint64_t prediction_epoch = 0;
+    std::function<void()> prediction;
+    uint64_t hint_epoch = 0;
+    std::vector<int> hints;
+    uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t) const override {
+        return prediction_epoch;
+    }
+    bool schedule_prediction(std::function<void()> task) override {
+        prediction = std::move(task);
+        return true;
+    }
+    void hint_experts(const ExpertSource*, const ExpertSource*, uint64_t epoch,
+                      const std::vector<int>& ids, const std::vector<float>&, bool) override {
+        hints = ids;
+        hint_epoch = epoch;
     }
     bool borrow(const ExpertSource* gate, const ExpertSource* down, int expert,
                 ExpertLease& lease, bool wait) override {
@@ -65,6 +83,44 @@ private:
         ++released;
     }
 };
+
+// Delay the worker until after the producer's graph descriptors are gone.
+void test_prediction_snapshot() {
+    MemoryExperts provider;
+    class SharedDevice : public CPUBackend {
+    public:
+        bool is_device_resident() const override { return true; }
+        void synchronize_for_host_read() override { ++syncs; }
+        int syncs = 0;
+    } device;
+    float value = 1;
+    float weights[] = {-1, 1};
+    {
+        Tensor input = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, 1, 1, 1, 1, &value);
+        Tensor router = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, 2, 1, 1, 1, weights);
+        Tensor gate, down;
+        gate.moe_ssd_source = &provider.gate_source;
+        down.moe_ssd_source = &provider.down_source;
+        MoePredictionTarget target;
+        target.gate_up = &gate;
+        target.down = &down;
+        target.router = &router;
+        target.hidden_size = 1;
+        target.num_experts = 2;
+        target.top_k = 1;
+        schedule_moe_cross_layer_prefetch(input, target, device);
+        check(!provider.prediction && device.syncs == 0,
+              "ineligible target needs no activation transfer");
+        provider.prediction_epoch = 41;
+        schedule_moe_cross_layer_prefetch(input, target, device);
+    }
+    value = -1;
+    provider.prediction_epoch = 42;
+    check(device.syncs == 1 && provider.prediction != nullptr, "eligible target captures one snapshot");
+    if (provider.prediction) provider.prediction();
+    check(provider.hints == std::vector<int>{1} && provider.hint_epoch == 41,
+          "a deferred hint uses the captured activation and originating pass");
+}
 
 void run_case(bool threaded, bool readiness_changed, bool read_failed, bool delay_first = false) {
     MemoryExperts provider;
@@ -106,6 +162,7 @@ void run_case(bool threaded, bool readiness_changed, bool read_failed, bool dela
 }  // namespace
 
 int main() {
+    test_prediction_snapshot();
     run_case(false, false, false);
     run_case(true, false, false);
     run_case(true, true, false);
