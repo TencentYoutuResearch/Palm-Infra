@@ -96,7 +96,7 @@ bool schedule_moe_hash_cross_layer_prefetch(
     const int32_t token = *token_ids.ptr<int32_t>();
     if (token < 0 || token >= token_to_experts.shape[1])
         return false;
-    const uint64_t epoch = provider->prefetch_epoch(gate, down, top_k);
+    const uint64_t epoch = provider->prefetch_epoch(gate, down, top_k, true);
     if (!epoch) return false;
 
     const int32_t* row = token_to_experts.ptr<int32_t>() + size_t(token) * top_k;

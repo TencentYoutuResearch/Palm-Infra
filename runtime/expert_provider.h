@@ -88,7 +88,7 @@ public:
     // Optional next-layer hints. Capture the current pass before copying a
     // prediction input. Zero indicates that this target cannot accept hints.
     virtual uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*,
-                                    size_t /*route_width*/) const { return 0; }
+                                    size_t /*route_width*/, bool /*exact*/ = false) const { return 0; }
     // Prediction callbacks may run concurrently with demand. The provider
     // drains running callbacks before releasing its sources and model weights.
     virtual bool schedule_prediction(std::function<void()>) { return false; }

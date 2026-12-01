@@ -13,14 +13,16 @@ const MoeSsdTensorSource* ssd_source(const ExpertSource* source) {
 }  // namespace
 
 uint64_t MoeSsdCache::prefetch_epoch(const ExpertSource* gate, const ExpertSource* down,
-                                     size_t route_width) const {
+                                     size_t route_width, bool exact) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_io_ || fully_resident_ ||
         !can_prefetch_pairs_locked(ssd_source(gate), ssd_source(down), route_width))
         return 0;
     const auto layout = layer_layouts_.find(gate->layer);
-    return layout == layer_layouts_.end() || layout->second.routed_epoch == forward_epoch_
-        ? 0 : forward_epoch_;
+    if (layout == layer_layouts_.end() || layout->second.routed_epoch == forward_epoch_) return 0;
+    if (!exact && layout->second.routed_epoch + 1 == forward_epoch_ &&
+        layout->second.hot_passes >= LayerLayout::kHotPasses) return 0;
+    return forward_epoch_;
 }
 
 void MoeSsdCache::hint_experts(const ExpertSource* gate, const ExpertSource* down, uint64_t epoch,
@@ -32,7 +34,7 @@ void MoeSsdCache::hint_experts(const ExpertSource* gate, const ExpertSource* dow
     {
         std::lock_guard<std::mutex> lock(mutex_);
         count = exact ? ranked.size() : recommended_prefetch_count_locked(ranked.size());
-        accepted = offer_prediction_locked(ssd_source(gate), ssd_source(down), epoch, ranked, confidence, count);
+        accepted = offer_prediction_locked(ssd_source(gate), ssd_source(down), epoch, ranked, confidence, count, !exact);
     }
     if (start) {
         std::string args = "{\"layer\":" + std::to_string(gate ? gate->layer : -1) +

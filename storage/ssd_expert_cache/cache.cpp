@@ -154,6 +154,7 @@ bool MoeSsdCache::clear_resident() {
     retained_experts_.clear();
     retained_scores_.clear();
     advance_epoch_locked();
+    for (auto& layer : layer_layouts_) layer.second.hot_passes = 0;
     resident_bytes_ = 0;
     active_layer_ = -1;
     return true;
@@ -234,8 +235,11 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
         cross_layer_rank_attempts_.clear();
         cross_layer_rank_hits_.clear();
         cross_layer_rank_confidence_sum_.clear();
-        prediction_policy_attempts_.clear();
-        prediction_policy_hits_.clear();
+        cold_rank_attempts_.clear();
+        cold_rank_hits_.clear();
+        last_prefetch_sample_ = {};
+        last_active_ns_ = 0;
+        read_busy_fraction_ = 0.5;
         sources_.clear();
         layers_.clear();
         layer_layouts_.clear();
@@ -582,8 +586,24 @@ bool MoeSsdCache::set_buffer_reuse_capacity(size_t bytes) {
 #endif
 }
 
-void MoeSsdCache::begin_forward_pass() {
+void MoeSsdCache::begin_forward_pass(bool sample_prefetch) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (sample_prefetch && cross_layer_worker_.joinable()) {
+        const auto sample = transport_->stats();
+        if (last_prefetch_sample_ != std::chrono::steady_clock::time_point{}) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                sample.at - last_prefetch_sample_).count();
+            if (elapsed > 0) {
+                const double busy = std::min(1.0, double(sample.active_ns - last_active_ns_) / elapsed);
+                // Smooth one step's routing/I/O variation over several token steps.
+                read_busy_fraction_ += (busy - read_busy_fraction_) / 8;
+            }
+        }
+        last_prefetch_sample_ = sample.at;
+        last_active_ns_ = sample.active_ns;
+    } else {
+        last_prefetch_sample_ = {};
+    }
     advance_epoch_locked();
 }
 
@@ -591,7 +611,10 @@ void MoeSsdCache::advance_epoch_locked() {
     if (++forward_epoch_ == 0) {
         forward_epoch_ = 1;
         for (const auto& entry : entries_) entry->forward_epoch = 0;
-        for (auto& layout : layer_layouts_) layout.second.routed_epoch = 0;
+        for (auto& [id, layout] : layer_layouts_) {
+            layout.routed_epoch = 0;
+            layout.hot_passes = 0;
+        }
     }
     active_layer_ = -1;
     pending_predictions_.clear();
@@ -1307,15 +1330,23 @@ Tensor MoeSsdCache::make_tensor(const MoeSsdTensorSource& source,
 
 bool MoeSsdCache::offer_prediction_locked(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
                                            uint64_t epoch, const std::vector<int>& ranked,
-                                           const std::vector<float>& confidence, size_t count) {
+                                           const std::vector<float>& confidence, size_t count, bool learn) {
     if (!valid_pair(gate, down, 0) || stop_io_ || fully_resident_ || epoch != forward_epoch_ ||
         layer_layouts_.at(gate->layer).routed_epoch == epoch)
         return false;
 
     count = std::min(count, ranked.size());
-    pending_predictions_[gate->layer] = {gate, down, ranked, confidence, 0, count};
+    auto& prediction = pending_predictions_[gate->layer];
+    prediction = {gate, down, ranked, confidence, {}, learn, 0, count};
+    prediction.cold_at_offer.reserve(ranked.size());
+    for (int id : ranked) {
+        const Entry* entry = find_entry_locked(gate, down, id);
+        prediction.cold_at_offer.push_back(!entry || entry->state == Entry::State::Failed);
+    }
+    while (prediction.next < count && !prediction.cold_at_offer[prediction.next])
+        ++prediction.next;
     layer_stats_[gate->layer].prefetch_selected += count;
-    if (count) {
+    if (prediction.next < count) {
         io_generation_.fetch_add(1, std::memory_order_relaxed);
         io_cv_.notify_all();
     }
@@ -1339,20 +1370,21 @@ void MoeSsdCache::score_prediction_locked(int layer, const std::vector<int>& act
         cross_layer_rank_hits_.resize(size);
         cross_layer_rank_confidence_sum_.resize(size);
     }
-    if (prediction_policy_attempts_.size() < size) {
-        prediction_policy_attempts_.resize(size);
-        prediction_policy_hits_.resize(size);
+    if (cold_rank_attempts_.size() < size) {
+        cold_rank_attempts_.resize(size);
+        cold_rank_hits_.resize(size);
     }
     auto& counters = layer_stats_[layer];
     for (size_t i = 0; i < size; ++i) {
         ++cross_layer_rank_attempts_[i];
-        ++prediction_policy_attempts_[i];
+        const bool cold = prediction.learn && prediction.cold_at_offer[i];
+        if (cold) ++cold_rank_attempts_[i];
         ++counters.prediction_attempts;
         if (i < prediction.confidence.size())
             cross_layer_rank_confidence_sum_[i] += prediction.confidence[i];
         if (std::find(actual.begin(), actual.end(), prediction.experts[i]) != actual.end()) {
             ++cross_layer_rank_hits_[i];
-            ++prediction_policy_hits_[i];
+            if (cold) ++cold_rank_hits_[i];
             ++counters.prediction_matches;
         }
     }
@@ -1375,8 +1407,11 @@ bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTe
         std::lock_guard<std::mutex> lock(mutex_);
         const int layer = gate_up->layer;
         active_layer_ = layer;
-        layer_layouts_.at(layer).routed_epoch = forward_epoch_;
+        auto& layout = layer_layouts_.at(layer);
+        const uint64_t previous_route = layout.routed_epoch;
+        layout.routed_epoch = forward_epoch_;
         score_prediction_locked(layer, experts);
+        bool all_hot = !experts.empty();
         std::vector<Entry*> demanded_loading_entries;
 
         // Protect the complete resident part of the route before allocating
@@ -1388,12 +1423,22 @@ bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTe
             if (entry && entry->state == Entry::State::Failed && remove_entry_locked(entry, false))
                 entry = nullptr;
             if (!entry) {
+                all_hot = false;
                 missing.push_back(expert);
                 continue;
             }
+            // A ready entry that nobody has used since its speculative read
+            // still represents real demand for I/O in this pass.
+            if (!entry->is_ready() || entry->speculative) all_hot = false;
             entry->used_at = ++clock_;
             entry->forward_epoch = forward_epoch_;
             if (entry->is_loading() && !low_priority_io_jobs_.empty()) demanded_loading_entries.push_back(entry);
+        }
+        if (!all_hot) {
+            layout.hot_passes = 0;
+        } else if (previous_route != forward_epoch_) {
+            layout.hot_passes = previous_route + 1 == forward_epoch_
+                ? std::min(layout.hot_passes + 1, LayerLayout::kHotPasses) : 1;
         }
         // A legacy layout may still have components outstanding from an
         // admitted hint. Give its remaining components demand priority.
@@ -1443,24 +1488,17 @@ size_t MoeSsdCache::recommended_prefetch_count(size_t predicted_count) const {
 }
 
 size_t MoeSsdCache::recommended_prefetch_count_locked(size_t predicted_count) const {
-    if (predicted_count == 0) return 0;
-    constexpr uint64_t kMinimumSamples = 128;
-    constexpr double kMinimumHitRate = 0.80;
-    constexpr size_t configured_minimum = 3;
-    const size_t half_minimum =
-        std::max<size_t>(1, predicted_count / 2);
-    const size_t minimum = std::min(half_minimum, configured_minimum);
+    // One correctly predicted cold read displaces a future demand read.
+    // Price a wrong read by the observed fraction of the step during which
+    // the transport is occupied. Admit while p >= busy * (1 - p).
+    const double threshold = read_busy_fraction_ / (1 + read_busy_fraction_);
     size_t count = predicted_count;
-    while (count > minimum) {
+    while (count) {
         const size_t rank = count - 1;
-        if (rank >= prediction_policy_attempts_.size() ||
-            prediction_policy_attempts_[rank] < kMinimumSamples) {
-            break;
-        }
-        const double hit_rate =
-            static_cast<double>(prediction_policy_hits_[rank]) /
-            static_cast<double>(prediction_policy_attempts_[rank]);
-        if (hit_rate >= kMinimumHitRate) break;
+        if (rank >= cold_rank_attempts_.size()) break;
+        // A Beta(1,1) prior gives a previously unobserved rank a fair trial.
+        const double useful = double(cold_rank_hits_[rank] + 1) / (cold_rank_attempts_[rank] + 2);
+        if (useful >= threshold) break;
         --count;
     }
     return count;

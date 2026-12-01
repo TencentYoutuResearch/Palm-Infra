@@ -36,7 +36,7 @@ public:
     std::function<void()> prediction;
     uint64_t hint_epoch = 0;
     std::vector<int> hints;
-    uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t) const override {
+    uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t, bool) const override {
         return prediction_epoch;
     }
     bool schedule_prediction(std::function<void()> task) override {

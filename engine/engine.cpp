@@ -719,7 +719,7 @@ Tensor LLMEngine::run_graph(Graph& graph, ExecContext& exec_ctx,
                             int position,
                             int stop_after_node_index) {
     if (moe_ssd_cache_)
-        moe_ssd_cache_->begin_forward_pass();
+        moe_ssd_cache_->begin_forward_pass(exec_ctx.moe_cross_layer_prefetch);
     auto& tensors = graph.runtime.tensors;
     int32_t graph_position = static_cast<int32_t>(
         position >= 0 ? position : past_len_);

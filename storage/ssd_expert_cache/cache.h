@@ -112,7 +112,8 @@ public:
                                std::vector<ExpertLease>&) override;
     bool request_many(const ExpertSource*, const ExpertSource*,
                       const std::vector<int>&) override;
-    uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t route_width) const override;
+    uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t route_width,
+                            bool exact = false) const override;
     bool schedule_prediction(std::function<void()> task) override;
     void hint_experts(const ExpertSource*, const ExpertSource*, uint64_t epoch,
                       const std::vector<int>& ranked, const std::vector<float>& confidence,
@@ -229,7 +230,9 @@ public:
     bool configure_shallow_favoring(int shallow_layers);
     // Mark the start of a graph forward pass. The global cache uses this
     // boundary to distinguish stale entries from current/future entries.
-    void begin_forward_pass();
+    // Pass true for a decode that can predict. Only consecutive such passes
+    // contribute to the transport occupancy estimate.
+    void begin_forward_pass(bool sample_prefetch = false);
     const MoeSsdTensorSource* find_source(const std::string& weight_ref) const;
 
     // Fetch a single expert pair. The output Tensors borrow cache-owned
@@ -326,6 +329,8 @@ private:
         int num_experts = 0;
         size_t pair_bytes = 0;
         uint64_t routed_epoch = 0;
+        unsigned hot_passes = 0;
+        static constexpr unsigned kHotPasses = 2;
     };
     // Unissued candidates carry no cache slot. They share the target's
     // lifetime with the ranking used for feedback at its real route.
@@ -334,6 +339,9 @@ private:
         const MoeSsdTensorSource* down = nullptr;
         std::vector<int> experts;
         std::vector<float> confidence;
+        // Only cold positions in the ranked prefix can initiate a read.
+        std::vector<bool> cold_at_offer;
+        bool learn = true;
         size_t next = 0;
         size_t selected = 0;
     };
@@ -371,7 +379,8 @@ private:
                     int expert) const;
     bool offer_prediction_locked(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
                                  uint64_t epoch, const std::vector<int>& ranked,
-                                 const std::vector<float>& confidence, size_t count);
+                                 const std::vector<float>& confidence, size_t count,
+                                 bool learn = true);
     void score_prediction_locked(int layer, const std::vector<int>& actual);
     size_t recommended_prefetch_count_locked(size_t count) const;
     bool can_prefetch_pairs_locked(const MoeSsdTensorSource*, const MoeSsdTensorSource*,
@@ -458,8 +467,11 @@ private:
     std::vector<uint64_t> cross_layer_rank_attempts_;
     std::vector<uint64_t> cross_layer_rank_hits_;
     std::vector<double> cross_layer_rank_confidence_sum_;
-    std::vector<uint64_t> prediction_policy_attempts_;
-    std::vector<uint64_t> prediction_policy_hits_;
+    std::vector<uint64_t> cold_rank_attempts_;
+    std::vector<uint64_t> cold_rank_hits_;
+    std::chrono::steady_clock::time_point last_prefetch_sample_;
+    uint64_t last_active_ns_ = 0;
+    double read_busy_fraction_ = 0.5;
     mutable std::mutex mutex_;
     std::condition_variable io_cv_;
     std::condition_variable cross_layer_cv_;

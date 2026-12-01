@@ -398,7 +398,7 @@ void MoeSsdCache::admit_next_hint_locked() {
         while (hint.next < hint.selected) {
             const auto rank = hint.next++;
             const int expert = hint.experts[rank];
-            if (expert < 0 || expert >= hint.gate->spec.num_experts ||
+            if (!hint.cold_at_offer[rank] || expert < 0 || expert >= hint.gate->spec.num_experts ||
                 find_entry_locked(hint.gate, hint.down, expert))
                 continue;
             const float confidence = rank < hint.confidence.size() ? hint.confidence[rank] : 0.0f;

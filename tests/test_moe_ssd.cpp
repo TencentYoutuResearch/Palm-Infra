@@ -2025,6 +2025,46 @@ int main() {
               "per-layer demand acquisitions are counted");
     }
 
+    // A layer with a completely hot route need not copy/score activations.
+    // A confirmed speculative first use is still a saved read.
+    {
+        MoeSsdCache cache;
+        check(cache.open(path, 24, 1, true) &&
+              cache.add_source(spec("hot_gate", 0)) &&
+              cache.add_source(spec("hot_down", 6 * sizeof(uint16_t))), "set up hot-layer policy");
+        const auto* gate = cache.find_source("hot_gate");
+        const auto* down = cache.find_source("hot_down");
+        auto consume = [&](int expert) {
+            Tensor g, d;
+            return cache.request_many(gate, down, {expert}) && cache.acquire(gate, down, expert, g, d);
+        };
+        check(consume(0), "initially load hot route");
+        cache.begin_forward_pass();
+        check(consume(0) && consume(0), "repeat a demand within one hot pass");
+        cache.begin_forward_pass();
+        check(cache.prefetch_epoch(gate, down, 1) != 0, "count each hot pass only once");
+        check(consume(0), "finish second consecutive hot pass");
+        cache.begin_forward_pass();
+        check(cache.prefetch_epoch(gate, down, 1) == 0 &&
+              cache.prefetch_epoch(gate, down, 1, true) != 0, "hot gate only skips approximate prediction");
+
+        check(consume(1), "new route misses in a previously hot layer");
+        cache.begin_forward_pass();
+        check(cache.prefetch_epoch(gate, down, 1) != 0 && consume(1), "miss immediately restores prediction");
+        cache.begin_forward_pass();
+        cache.hint_experts(gate, down, cache.prefetch_epoch(gate, down, 1), {2}, {}, true);
+        check(wait_until([&] { return cache.is_ready(gate, down, 2); }) && consume(2),
+              "use newly prefetched expert after one hot pass");
+        cache.begin_forward_pass();
+        check(cache.prefetch_epoch(gate, down, 1) != 0, "helpful prefetch does not make layer look hot");
+        check(consume(2), "hot pass after useful hint");
+        cache.begin_forward_pass();
+        check(consume(2), "second hot pass after useful hint");
+        cache.begin_forward_pass();
+        check(cache.prefetch_epoch(gate, down, 1) == 0 && cache.clear_resident() &&
+              cache.prefetch_epoch(gate, down, 1) != 0, "clearing payloads reenables prediction");
+    }
+
     std::remove(path.c_str());
     std::remove(bg128_path.c_str());
     if (failures == 0) std::printf("All MoE SSD cache tests passed!\n");
