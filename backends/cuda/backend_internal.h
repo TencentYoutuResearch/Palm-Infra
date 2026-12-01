@@ -299,6 +299,8 @@ struct CudaBackend::Impl {
     size_t moe_gate_compact_prefill_calls = 0;
     size_t moe_down_compact_prefill_calls = 0;
     size_t moe_mtp_gate_pair_dispatches = 0; // Host dispatches, including graph capture.
+    size_t moe_demand_batches = 0; // Batches in split demand decode calls.
+    cudaEvent_t moe_demand_batch_done = nullptr;
     size_t moe_demand_gpu_calls = 0; // Demand-cached MoE calls that ran on the GPU.
     size_t moe_mtp_down_subwarp_dispatches = 0; // Host dispatches, including graph capture.
     size_t sigmoid_gr_reduce_fused_calls = 0;
@@ -666,6 +668,7 @@ struct CudaBackend::Impl {
         if (moe_capture_stream) cudaStreamDestroy(moe_capture_stream);
         if (moe_shared_stream) cudaStreamDestroy(moe_shared_stream);
         if (moe_shared_ready) cudaEventDestroy(moe_shared_ready);
+        if (moe_demand_batch_done) cudaEventDestroy(moe_demand_batch_done);
         if (moe_shared_done) cudaEventDestroy(moe_shared_done);
         if (moe_shared_overlap_enqueues)
             std::fprintf(stderr, "CudaBackend shared-expert overlap: enqueues=%llu\n",
@@ -695,6 +698,8 @@ struct CudaBackend::Impl {
             std::fprintf(stderr, "CudaBackend: compact gate NVFP4 prefill calls=%zu\n", moe_gate_compact_prefill_calls);
         if (moe_down_compact_prefill_calls)
             std::fprintf(stderr, "CudaBackend: compact down NVFP4 prefill calls=%zu\n", moe_down_compact_prefill_calls);
+        if (moe_demand_batches)
+            std::fprintf(stderr, "CudaBackend: split demand decode batches=%zu\n", moe_demand_batches);
         if (moe_demand_gpu_calls)
             std::fprintf(stderr, "CudaBackend: demand-cached MoE calls on GPU=%zu\n", moe_demand_gpu_calls);
         if (moe_mtp_gate_pair_dispatches)

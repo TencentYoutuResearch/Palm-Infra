@@ -1586,7 +1586,12 @@ bool test_nvfp4_moe_provider() {
         ExpertSource gate_source, down_source;
         std::vector<uint8_t> gate_bytes[2], down_bytes[2], gs, ds;
         std::vector<float> row_scales;
-        int pins = 0, borrows = 0;
+        int pins = 0, borrows = 0, requests = 0;
+        // Decode fixture: expert 0 can only arrive after expert 1's batch launched.
+        const CudaBackend* decode_backend = nullptr;
+        bool delay_zero = false;
+        bool fail_zero = false;
+        std::vector<int> delivery_order;
         bool miss_nonblocking = false;
         bool resident_capability = false;
         Provider() : gs(64, 56), ds(32, 56), row_scales(32, 1.f / 32) {
@@ -1600,6 +1605,7 @@ bool test_nvfp4_moe_provider() {
                     ExpertLease& lease, bool wait) override {
             lease.reset();
             if (expert < 0 || expert >= 2) return false;
+            if (expert == 0 && (fail_zero || (delay_zero && decode_backend->demand_decode_batches_submitted() == 0))) return false;
             if (!wait && miss_nonblocking && expert == 1) return false;
             Tensor gate = Tensor::create(Precision::NVFP4, MemoryType::EXTERNAL,
                 32, 32, 1, 1, gate_bytes[expert].data());
@@ -1609,11 +1615,15 @@ bool test_nvfp4_moe_provider() {
             gate.nvfp4_row_scales = down.nvfp4_row_scales = row_scales.data();
             gate.group_size = down.group_size = 16;
             gate.groups_per_row = 2; down.groups_per_row = 1;
+            if (delay_zero) delivery_order.push_back(expert);
             ++pins; ++borrows;
             lease = ExpertLease(*this, this, gate, down);
             return true;
         }
-        bool request_many(const ExpertSource*, const ExpertSource*, const std::vector<int>&) override { return true; }
+        bool request_many(const ExpertSource*, const ExpertSource*, const std::vector<int>&) override {
+            ++requests;
+            return true;
+        }
         bool borrow_resident_layer(const ExpertSource* gate, const ExpertSource* down,
                                    std::vector<ExpertLease>& leases) override {
             leases.clear();
@@ -1624,11 +1634,14 @@ bool test_nvfp4_moe_provider() {
         bool retain_for_next_forward(const ExpertSource*, const ExpertSource*, const std::vector<int>&, bool) override { return true; }
         size_t resident_count(const ExpertSource*, const ExpertSource*, const std::vector<int>&) const override { return 2; }
         bool contains(const ExpertSource*, const ExpertSource*, int) const override { return true; }
-        bool is_ready(const ExpertSource*, const ExpertSource*, int) const override { return true; }
+        bool is_ready(const ExpertSource*, const ExpertSource*, int expert) const override {
+            return expert != 0 || !delay_zero || decode_backend->demand_decode_batches_submitted() != 0;
+        }
         bool evict(const ExpertSource*, const ExpertSource*, int) override { return false; }
         void release_lease(void*) noexcept override { --pins; }
     } provider;
     CudaBackend backend;
+    provider.decode_backend = &backend;
     backend.set_operator_fallback_policy(OperatorFallbackPolicy::REQUIRE_NATIVE);
     std::vector<float> router_data(64, 0), shared_g(512, 1.f/32), shared_u(512, 1.f/16);
     std::vector<float> shared_d(512, 1.f/32), shared_scale(32, 0);
@@ -1644,6 +1657,9 @@ bool test_nvfp4_moe_provider() {
     Tensor down = Tensor::create(Precision::NVFP4, MemoryType::EXTERNAL, 32, 16, 2);
     gate.moe_ssd_source = &provider.gate_source;
     down.moe_ssd_source = &provider.down_source;
+    std::vector<float> distinct_logits(64, 0);
+    distinct_logits[0] = 1.f;
+    Tensor decode_router = weight(distinct_logits, 2, 32);
     for (int rows : {1, 3}) {
         std::vector<float> input(rows * 32), expected(rows * 32), actual;
         for (int row = 0; row < rows; ++row)
@@ -1653,26 +1669,44 @@ bool test_nvfp4_moe_provider() {
         GraphNode node;
         node.op_type = OpType::MOE;
         node.params.i32 = {32, 2, 2, 16, 16, 0, 1, 1, 1, 1, 1};
+        Tensor& route = rows == 1 ? decode_router : router;
         CPUBackend cpu;
-        cpu.dispatch(node, {&host_x, &router, &gate, &down, &sg, &su, &sd, &scale}, &host_y, nullptr);
+        cpu.dispatch(node, {&host_x, &route, &gate, &down, &sg, &su, &sd, &scale}, &host_y, nullptr);
         Tensor x = device_tensor(backend, 32, rows), y = device_tensor(backend, 32, rows);
         if (!upload(backend, x, input)) return false;
         // Both experts are routed by every row; each is borrowed once per call.
+        provider.delay_zero = rows == 1;
         const int before = provider.borrows;
-        backend.dispatch(node, {&x, &router, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
+        backend.dispatch(node, {&x, &route, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
         if (cpu.dispatch_failed() || backend.dispatch_failed() || provider.pins != 0 ||
             provider.borrows - before != 2 || !download(backend, y, actual) ||
             !close_enough(actual, expected, 1e-6f)) return false;
+        if (rows == 1 && (provider.delivery_order != std::vector<int>{1, 0} ||
+                          backend.demand_decode_batches_submitted() != 2)) return false;
+        provider.delay_zero = false;
         // An expert that is not ready without waiting is waited for, and no
         // pin outlives the call whichever path produced the output.
         provider.miss_nonblocking = true;
         backend.set_operator_fallback_policy(OperatorFallbackPolicy::ALLOW_REFERENCE);
-        backend.dispatch(node, {&x, &router, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
+        backend.dispatch(node, {&x, &route, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
         if (backend.dispatch_failed() || provider.pins != 0 ||
             !download(backend, y, actual) ||
             !close_enough(actual, expected, 1e-6f)) return false;
         provider.miss_nonblocking = false;
         backend.set_operator_fallback_policy(OperatorFallbackPolicy::REQUIRE_NATIVE);
+    }
+    {
+        GraphNode node;
+        node.op_type = OpType::MOE;
+        node.params.i32 = {32, 2, 2, 16, 16, 0, 1, 1, 1, 1, 1};
+        Tensor x = device_tensor(backend, 32), y = device_tensor(backend, 32);
+        if (!upload(backend, x, std::vector<float>(32, .25f))) return false;
+        const int before = provider.requests;
+        provider.fail_zero = true;
+        backend.set_operator_fallback_policy(OperatorFallbackPolicy::ALLOW_REFERENCE);
+        backend.dispatch(node, {&x, &decode_router, &gate, &down, &sg, &su, &sd, &scale}, &y, nullptr);
+        provider.fail_zero = false;
+        if (!backend.dispatch_failed() || provider.pins != 0 || provider.requests != before + 1) return false;
     }
     provider.resident_capability = true;
     {

@@ -216,6 +216,8 @@ void print_kv_summary(double load_ms, double load_warmup_ms, size_t load_warmup_
     if (engine.moe_ssd_offload_enabled()) {
         std::printf("moe_ssd_cache_mb=%.1f\n", engine.config().moe_ssd_cache_bytes / 1e6);
         std::printf("moe_ssd_io_workers=%d\n", engine.config().moe_ssd_io_workers);
+        std::printf("moe_ssd_slot_pool_mb=%.1f\n", decode_ssd.slot_pool_bytes / 1e6);
+        std::printf("moe_ssd_occupied_slots=%zu\n", decode_ssd.occupied_slots);
         std::printf("moe_ssd_resident_mb=%.1f\n", decode_ssd.resident_bytes / 1e6);
         print_kv_ssd_phase("prefill", prefill_ssd, m.prompt_tokens,
                            "prompt_token");
@@ -413,6 +415,8 @@ void print_human_summary(double load_ms, double load_warmup_ms, size_t load_warm
     if (engine.moe_ssd_offload_enabled()) {
         human_row("moe_ssd_cache_mb", engine.config().moe_ssd_cache_bytes / 1e6, "MB");
         human_row_int("moe_ssd_io_workers", engine.config().moe_ssd_io_workers, "");
+        human_row("moe_ssd_slot_pool_mb", decode_ssd.slot_pool_bytes / 1e6, "MB");
+        human_row_int("moe_ssd_occupied_slots", decode_ssd.occupied_slots, "slots");
         human_row("moe_ssd_resident_mb", decode_ssd.resident_bytes / 1e6, "MB");
     }
     if (engine.config().mtp_draft_tokens > 0) {

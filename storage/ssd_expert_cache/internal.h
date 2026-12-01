@@ -3,6 +3,7 @@
 #include "storage/ssd_expert_cache/cache.h"
 #include "runtime/cuda_host_memory_budget.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -376,15 +377,49 @@ struct MoeSsdCache::ByteBuffer {
     size_t capacity_bytes() const { return length; }
     bool is_locked() const { return locked || is_view; }
     uint8_t* data() {
-        return arena ? slice : is_view ? view : storage ? storage.get() + payload_offset : nullptr;
+        return slice ? slice : is_view ? view : storage ? storage.get() + payload_offset : nullptr;
     }
     const uint8_t* data() const {
-        return arena ? slice : is_view ? view : storage ? storage.get() + payload_offset : nullptr;
+        return slice ? slice : is_view ? view : storage ? storage.get() + payload_offset : nullptr;
     }
 };
 #endif
 
+// Entry lifetime and slot allocation are serialized by the cache mutex.
+struct MoeSsdCache::DemandSlots {
+    ResidentArena mapping;
+    size_t stride = 0;
+    std::array<uint64_t, 4> sizes{};
+    std::array<size_t, 4> offsets{};
+    std::vector<uint8_t*> returned;
+
+    uint8_t* acquire() {
+        if (returned.empty()) return mapping.allocate(stride);
+        auto* slot = returned.back();
+        returned.pop_back();
+        return slot;
+    }
+};
+
+// Queue and subscription state are protected by cache.mutex_. Workers hold
+// weak references so abandoning a forward never extends its lifetime.
+struct MoeSsdCache::ReadyQueue final : ExpertReadyQueue {
+    ReadyQueue(MoeSsdCache& owner, const ExpertSource* gate, const ExpertSource* down,
+               const std::vector<int>& experts)
+        : ExpertReadyQueue(gate, down, experts), cache(owner) {}
+    std::vector<int> next_ids(bool wait) override;
+    MoeSsdCache& cache;
+    std::vector<int> ready;
+    size_t loading = 0;
+    bool read_failed = false;  // Protected by cache.mutex_.
+};
+
 struct MoeSsdCache::Entry {
+    // The pool outlives all entries, including during cache teardown.
+    DemandSlots* pool = nullptr;
+    uint8_t* slot = nullptr;
+    ~Entry() { if (slot) pool->returned.push_back(slot); }
+    std::vector<std::weak_ptr<ReadyQueue>> waiters;
     enum class State {
         Loading,
         LoadingFailed,
@@ -419,6 +454,7 @@ struct MoeSsdCache::Entry {
     }
 
     size_t capacity_bytes() const {
+        if (pool) return pool->stride;
         return gate_up_data.capacity_bytes() + gate_up_scales.capacity_bytes() +
                down_data.capacity_bytes() + down_scales.capacity_bytes();
     }

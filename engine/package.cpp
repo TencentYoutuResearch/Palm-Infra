@@ -734,14 +734,14 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                         "Engine: package has no MoE expert storage entries\n");
                     return false;
                 }
+                std::vector<std::pair<const MoeSsdTensorSource*,
+                                      const MoeSsdTensorSource*>> pairs;
+                for (const auto& layer : (*storage_it)["layers"]) {
+                    pairs.emplace_back(
+                        cache->find_source(layer["gate_up"]["weight"].get<std::string>()),
+                        cache->find_source(layer["down"]["weight"].get<std::string>()));
+                }
                 if (cfg_.offload_ple) {
-                    std::vector<std::pair<const MoeSsdTensorSource*,
-                                          const MoeSsdTensorSource*>> pairs;
-                    for (const auto& layer : (*storage_it)["layers"]) {
-                        pairs.emplace_back(
-                            cache->find_source(layer["gate_up"]["weight"].get<std::string>()),
-                            cache->find_source(layer["down"]["weight"].get<std::string>()));
-                    }
                     if (!cache->load_resident(pairs))
                         return false;
                 } else {
@@ -772,6 +772,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                             cfg_.moe_ssd_shallow_cache_layers)) {
                         return false;
                     }
+                    if (!cache->prepare_demand_slots(pairs)) return false;
                     if (cfg_.moe_ssd_global_cache) {
                         std::fprintf(stderr, "Engine: SSD cache uses a shared "
                                              "global capacity pool\n");

@@ -867,17 +867,15 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
     if (can_batch_ready_decode)
         batched_slots.assign(num_experts, -1);
 
-    auto process_ready_batch = [&](const std::vector<int>& experts) {
+    auto process_ready_batch = [&](const ReadyExpertBatch& ready) {
+        const auto& experts = ready.experts;
+        const auto& leases = ready.leases;
         const size_t batch = experts.size();
         const size_t output_base =
             batch_down_out.size() / static_cast<size_t>(hidden_size);
-        std::vector<ExpertLease> leases(batch);
         std::vector<Tensor> gate_up_weights(batch);
         std::vector<Tensor> down_weights(batch);
         for (size_t i = 0; i < batch; ++i) {
-            if (!gate_up_source->provider->borrow(
-                    gate_up_source, down_source, experts[i], leases[i], false))
-                return false;  // Readiness changed; fall back to sequential borrowing.
             gate_up_weights[i] = leases[i].gate_up;
             down_weights[i] = leases[i].down;
         }
@@ -893,7 +891,7 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                 hidden_size, intermediate_size, swiglu_limit,
                 batch_down_out.data() + output_base * static_cast<size_t>(hidden_size),
                 thread_pool)) {
-            return true;
+            return;
         }
         std::vector<float> batch_gate_up_out(
             batch * static_cast<size_t>(2 * intermediate_size));
@@ -1008,28 +1006,23 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                     output_base * static_cast<size_t>(hidden_size),
                 batch * static_cast<size_t>(hidden_size));
         }
-        return true;
     };
 
     if (can_batch_ready_decode) {
-        // The first batch overlaps its compute with reads that were not ready
-        // after the shared expert. Re-scan after each wave so newly completed
-        // experts can share dispatches too. Consume even a singleton: otherwise
-        // the ordered fallback can wait on an earlier expert while this ready
-        // expert could have overlapped its compute with that read.
+        std::vector<int> eligible;
+        for (int id : selected_experts)
+            if (counts[id] == 1) eligible.push_back(id);
+        auto queue = gate_up_source->provider->ready_queue(gate_up_source, down_source, eligible);
         for (;;) {
-            std::vector<int> ready;
-            for (int expert : selected_experts) {
-                if (counts[expert] == 1 && batched_slots[expert] < 0 &&
-                    gate_up_source->provider->is_ready(
-                        gate_up_source, down_source, expert)) {
-                    ready.push_back(expert);
-                }
+            auto ready = queue->take(false);
+            if (ready.status == ExpertBatchStatus::Pending && !stream_expert_window) {
+                thread_pool->park();
+                ready = queue->take(true);
+                thread_pool->resume();
             }
-            if (ready.empty())
-                break;
-            if (!process_ready_batch(ready))
-                break;
+            if (ready.status == ExpertBatchStatus::Failed) return false;
+            if (ready.status != ExpertBatchStatus::Ready) break;
+            process_ready_batch(ready);
         }
     }
 

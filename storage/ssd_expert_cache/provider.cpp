@@ -2,7 +2,10 @@
 #include "storage/ssd_expert_cache/internal.h"
 #include "storage/mapped_file.h"
 
+#include "runtime/trace.h"
+
 #include <cassert>
+#include <chrono>
 
 namespace {
 const MoeSsdTensorSource* ssd_source(const ExpertSource* source) {
@@ -166,6 +169,44 @@ bool MoeSsdCache::borrow_resident_layer(
             make_tensor(*down, entry->down_data.data(), entry->down_scales.data()));
     }
     return true;
+}
+
+std::shared_ptr<ExpertReadyQueue> MoeSsdCache::ready_queue(
+    const ExpertSource* gate, const ExpertSource* down, const std::vector<int>& experts) {
+    auto queue = std::make_shared<ReadyQueue>(*this, gate, down, experts);
+    auto* g = ssd_source(gate);
+    auto* d = ssd_source(down);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (int id : experts) {
+        if (!valid_pair(g, d, id)) {
+            queue->read_failed = true;
+            break;
+        }
+        Entry* entry = find_entry_locked(g, d, id);
+        if (!entry) continue;  // Not admitted; caller handles the streaming window.
+        if (entry->is_ready()) queue->ready.push_back(id);
+        else if (entry->is_loading()) {
+            entry->waiters.push_back(queue);
+            ++queue->loading;
+        } else queue->read_failed = true;
+    }
+    return queue;
+}
+
+std::vector<int> MoeSsdCache::ReadyQueue::next_ids(bool wait) {
+    std::unique_lock<std::mutex> lock(cache.mutex_);
+    if (wait && ready.empty() && loading && !read_failed) {
+        const auto start = std::chrono::steady_clock::now();
+        mollm_trace::ScopedEvent event("ssd", "wait_ready_batch");
+        cache.ready_cv_.wait(lock, [&] { return !ready.empty() || !loading || read_failed; });
+        cache.layer_stats_[gate_->layer].acquire_wait_ns +=
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count();
+    }
+    std::vector<int> batch;
+    if (read_failed) failed_ = true;
+    else batch.swap(ready);
+    return batch;
 }
 
 bool MoeSsdCache::request_many(const ExpertSource* gate, const ExpertSource* down,

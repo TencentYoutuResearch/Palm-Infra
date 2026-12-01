@@ -69,6 +69,7 @@ set(SOURCES
     backends/cuda/state_prefix_plan.cpp
     # runtime
     runtime/host_buffer_pool.cpp
+    runtime/expert_ready_queue.cpp
     runtime/threading.cpp
     runtime/trace.cpp
     # storage

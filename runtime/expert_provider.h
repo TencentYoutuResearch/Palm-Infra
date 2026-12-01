@@ -7,6 +7,7 @@
 #include <vector>
 
 class ExpertProvider;
+class ExpertReadyQueue;
 class MoeSsdCache;
 
 // Stable source identity. The provider owns sources and outlives all leases.
@@ -79,6 +80,9 @@ public:
                                        std::vector<ExpertLease>&) { return false; }
     virtual bool request_many(const ExpertSource*, const ExpertSource*,
                               const std::vector<int>&) = 0;
+    // Called after request_many for one layer's unique expert IDs.
+    virtual std::shared_ptr<ExpertReadyQueue> ready_queue(
+        const ExpertSource*, const ExpertSource*, const std::vector<int>&);
     virtual bool retain_for_next_forward(const ExpertSource*, const ExpertSource*,
                                          const std::vector<int>&, bool) = 0;
     virtual size_t resident_count(const ExpertSource*, const ExpertSource*,
@@ -101,3 +105,31 @@ inline void ExpertLease::reset() noexcept {
     down = {};
     owned_payload.reset();
 }
+
+// One consumer per request. Delivered weights stay pinned until the caller
+// releases the batch (after device completion for an asynchronous backend).
+enum class ExpertBatchStatus { Ready, Pending, Done, Failed };
+
+struct ReadyExpertBatch {
+    ExpertBatchStatus status = ExpertBatchStatus::Pending;
+    std::vector<int> experts;
+    std::vector<ExpertLease> leases;
+};
+
+class ExpertReadyQueue {
+public:
+    virtual ~ExpertReadyQueue() = default;
+    // Nonblocking takes may report Pending. A blocking take returns a batch
+    // or a terminal status. Done means all requested leases were delivered.
+    ReadyExpertBatch take(bool wait);
+protected:
+    ExpertReadyQueue(const ExpertSource* gate, const ExpertSource* down,
+                     const std::vector<int>& experts)
+        : gate_(gate), down_(down), pending_(experts) {}
+    virtual std::vector<int> next_ids(bool wait);
+    const ExpertSource* gate_;
+    const ExpertSource* down_;
+    std::vector<int> pending_;
+    bool failed_ = false;  // Consumer-owned, sticky terminal failure.
+    friend class ExpertProvider;
+};

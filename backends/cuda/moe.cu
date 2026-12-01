@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 
+size_t CudaBackend::demand_decode_batches_submitted() const { return impl_->moe_demand_batches; }
 size_t CudaBackend::nvfp4_activation_fused_calls() const {return impl_->moe_mma_activation_fused_prefill_calls;}
 size_t CudaBackend::nvfp4_gate_scale_cache_bytes() const {return impl_->prefill_gate_scale_cache_bytes;}
 size_t CudaBackend::nvfp4_input_kmajor_calls() const {return impl_->prefill_input_scale_kmajor_calls;}
@@ -421,11 +422,18 @@ bool CudaBackend::try_nvfp4_moe(
     // it failed; false leaves the operator to the CPU bridge. Acquisition
     // reports which of the two a refusal is.
     bool acquisition_failed = false;
-    const auto lease_of = [&](int expert) -> const ExpertLease& {
-        return leases[static_cast<size_t>(
-            std::lower_bound(wanted.begin(), wanted.end(), expert) - wanted.begin())];
+    const auto lease_slot = [&](int expert) {
+        return std::lower_bound(wanted.begin(), wanted.end(), expert) - wanted.begin();
     };
-    const auto acquire_routed_experts = [&]() {
+    const auto lease_of = [&](int expert) -> const ExpertLease& {
+        return leases[lease_slot(expert)];
+    };
+    ReadyExpertBatch wave;
+    std::shared_ptr<ExpertReadyQueue> wave_queue;
+    const auto valid_lease = [&](const ExpertLease& lease) {
+        return valid(lease.gate_up, 2 * inter, hidden) && valid(lease.down, hidden, inter);
+    };
+    const auto acquire_routed_experts = [&](bool allow_waves) {
         if (!matmul(x, 1, logits, experts, hidden)) { fail(); acquisition_failed = true; return false; }
         std::vector<float> host_logits(static_cast<size_t>(rows) * experts);
         if (!mollm_cuda::copy_memory(host_logits.data(), logits,
@@ -470,13 +478,33 @@ bool CudaBackend::try_nvfp4_moe(
         // One lease per distinct expert. Without waiting, a miss or an
         // unsupported provider leaves the whole operator to the CPU bridge.
         leases = std::vector<ExpertLease>(wanted.size());
-        for (size_t i = 0; i < wanted.size(); ++i) {
-            if (!provider->borrow(gate_source, down_source, wanted[i], leases[i], wait_for_experts))
-                return false;
-            if (!valid(leases[i].gate_up, 2 * inter, hidden) ||
-                !valid(leases[i].down, hidden, inter)) return false;
+        if (rows == 1 && wait_for_experts) {
+            auto queue = provider->ready_queue(gate_source, down_source, wanted);
+            for (;;) {
+                auto batch = queue->take(true);
+                if (batch.status == ExpertBatchStatus::Done) break;
+                if (batch.status != ExpertBatchStatus::Ready) {
+                    fail();
+                    acquisition_failed = true;
+                    return false;
+                }
+                if (allow_waves && batch.experts.size() < wanted.size()) {
+                    if (!std::all_of(batch.leases.begin(), batch.leases.end(), valid_lease))
+                        return false;
+                    wave = std::move(batch);
+                    wave_queue = std::move(queue);
+                    return true;
+                }
+                for (size_t i = 0; i < batch.experts.size(); ++i)
+                    leases[lease_slot(batch.experts[i])] = std::move(batch.leases[i]);
+            }
+        } else {
+            for (size_t i = 0; i < wanted.size(); ++i) {
+                if (!provider->borrow(gate_source, down_source, wanted[i], leases[i], wait_for_experts))
+                    return false;
+            }
         }
-        return true;
+        return std::all_of(leases.begin(), leases.end(), valid_lease);
     };
     const bool host_routing = impl_->options.disable_resident_routes;
     const int score_func = graph_params::get_i32(p, 5, 0);
@@ -553,7 +581,7 @@ bool CudaBackend::try_nvfp4_moe(
         Impl::ResidentExperts demand_layer;
         const bool demand = !layer && wait_for_experts;
         if (demand) {
-            if (!acquire_routed_experts()) return acquisition_failed;
+            if (!acquire_routed_experts(true)) return acquisition_failed;
             demand_layer.down_source = down_source;
             demand_layer.hidden = hidden;
             demand_layer.inter = inter;
@@ -773,7 +801,18 @@ bool CudaBackend::try_nvfp4_moe(
             auto* down_jobs = gate_jobs + routes;
             if (native_mma && native_gate_parts > 1 && !impl_->reserve(impl_->moe_mma_partial, impl_->moe_mma_partial_bytes,
                     static_cast<size_t>(routes) * 2 * inter * native_gate_parts * sizeof(float))) return fail();
+            const size_t total_routes = routes;
+            size_t completed_routes = 0;
+            std::vector<mollm_cuda::Nvfp4Projection> host_gate, host_down;
+            std::vector<float> wave_weights;
             const auto enqueue = [&]() {
+                const size_t routes = wave_queue ? wave.experts.size() : total_routes;
+                if (wave_queue) {
+                    demand_layer.gate_pair_layout = std::all_of(wave.leases.begin(), wave.leases.end(),
+                        [](const ExpertLease& lease) { return lease.gate_up.nvfp4_q8_pair_data != nullptr; });
+                    demand_layer.down_pair_layout = std::all_of(wave.leases.begin(), wave.leases.end(),
+                        [](const ExpertLease& lease) { return lease.down.nvfp4_q8_pair_data != nullptr; });
+                }
                 // Demand routing already computed the logits to choose leases.
                 if (!demand && !matmul(x, 1, logits, experts, hidden)) return fail();
                 // Only canonical single-token Q4 projections are scratch-free
@@ -782,7 +821,7 @@ bool CudaBackend::try_nvfp4_moe(
                 for (int index : {4, 5, 6, 7})
                     parallel_shared = parallel_shared &&
                         impl_->find_weight(*inputs[index])->layout == Impl::WeightLayout::Q4Bg32Biased;
-                if (parallel_shared) {
+                if (parallel_shared && completed_routes == 0) {
                     const cudaStream_t parent = execution_stream;
                     if (!mollm_cuda::report_cuda(cudaEventRecord(impl_->moe_shared_ready, parent), "shared expert fork") ||
                         !mollm_cuda::report_cuda(cudaStreamWaitEvent(impl_->moe_shared_stream, impl_->moe_shared_ready, 0), "shared expert input dependency")) return fail();
@@ -794,21 +833,25 @@ bool CudaBackend::try_nvfp4_moe(
                     ++impl_->moe_shared_overlap_enqueues;
                 }
                 if (demand) {
-                    // The descriptors the routing kernel would write, built
-                    // from the leases in the same ascending-expert order.
-                    std::vector<mollm_cuda::Nvfp4Projection> host_gate(routes), host_down(routes);
+                    // Gate and activation scratch use batch order. Down writes directly
+                    // to the original route slot so the final reduction keeps its order.
+                    host_gate.resize(routes);
+                    host_down.resize(routes);
+                    if (wave_queue) wave_weights.resize(routes);
                     for (size_t i = 0; i < routes; ++i) {
-                        const int expert = indices[i];
-                        const ExpertLease& lease = lease_of(expert);
+                        const int expert = wave_queue ? wave.experts[i] : indices[i];
+                        const size_t slot = wave_queue ? lease_slot(expert) : i;
+                        const ExpertLease& lease = wave_queue ? wave.leases[i] : lease_of(expert);
+                        if (wave_queue) wave_weights[i] = weights[slot];
                         float* gate_output = gate_output_bf16
                             ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(gate_up) + i * 2 * inter)
                             : gate_up + i * 2 * inter;
                         float* down_output = down_output_bf16
-                            ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(down) + i * hidden)
-                            : down + i * hidden;
+                            ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(down) + slot * hidden)
+                            : down + slot * hidden;
                         host_gate[i] = projection(lease.gate_up, x + (i / top_k) * hidden, gate_output);
                         host_down[i] = projection(lease.down, activated + i * inter, down_output);
-                        host_down[i].output_scale = weights[i];
+                        host_down[i].output_scale = weights[slot];
                         if (native_mma) {
                             host_gate[i].input_global = gate_source->nvfp4_input_scales[expert * 2];
                             host_gate[i].input_global_second = gate_source->nvfp4_input_scales[expert * 2 + 1];
@@ -820,7 +863,7 @@ bool CudaBackend::try_nvfp4_moe(
                             cudaMemcpyHostToDevice, execution_stream), "demand MoE gate descriptors") ||
                         !mollm_cuda::report_cuda(cudaMemcpyAsync(down_jobs, host_down.data(), job_bytes,
                             cudaMemcpyHostToDevice, execution_stream), "demand MoE down descriptors") ||
-                        !mollm_cuda::report_cuda(cudaMemcpyAsync(device_route_weights, weights.data(),
+                        !mollm_cuda::report_cuda(cudaMemcpyAsync(device_route_weights, wave_queue ? wave_weights.data() : weights.data(),
                             routes * sizeof(float), cudaMemcpyHostToDevice, execution_stream),
                             "demand MoE route weights")) return fail();
                 } else
@@ -1131,6 +1174,8 @@ bool CudaBackend::try_nvfp4_moe(
                         break;
                     }
                 }
+                if (wave_queue && completed_routes + routes < total_routes)
+                    return mollm_cuda::report_cuda(cudaGetLastError(), "demand MoE batch launch");
                 if (parallel_shared) {
                     if (!mollm_cuda::report_cuda(cudaStreamWaitEvent(execution_stream,
                             impl_->moe_shared_done, 0), "shared expert join")) return fail();
@@ -1146,6 +1191,29 @@ bool CudaBackend::try_nvfp4_moe(
                 // may be recorded for replay, and the weights must stay
                 // leased until every kernel that reads them has run.
                 if (impl_->segment_mode == Impl::SegmentMode::CAPTURE) return false;
+                if (wave_queue) {
+                    if (!impl_->moe_demand_batch_done && !mollm_cuda::report_cuda(
+                            cudaEventCreateWithFlags(&impl_->moe_demand_batch_done, cudaEventDisableTiming),
+                            "demand MoE batch event")) return fail();
+                    for (;;) {
+                        if (!enqueue() || impl_->failed) return fail();
+                        if (!mollm_cuda::report_cuda(cudaEventRecord(impl_->moe_demand_batch_done,
+                                execution_stream), "demand MoE batch completion")) return fail();
+                        // The worker can finish the next read while the GPU reads this batch.
+                        // Keep its leases and descriptor staging until the event completes.
+                        ++impl_->moe_demand_batches;
+                        auto next = wave_queue->take(true);
+                        if (!mollm_cuda::report_cuda(cudaEventSynchronize(impl_->moe_demand_batch_done),
+                                "demand MoE batch retirement")) return fail();
+                        completed_routes += wave.experts.size();
+                        wave = std::move(next);
+                        if (wave.status == ExpertBatchStatus::Done && completed_routes == total_routes) break;
+                        if (wave.status != ExpertBatchStatus::Ready ||
+                            !std::all_of(wave.leases.begin(), wave.leases.end(), valid_lease)) return fail();
+                    }
+                    ++impl_->moe_demand_gpu_calls;
+                    return true;
+                }
                 enqueue();
                 if (impl_->failed) return true;  // fail() has already drained the device.
                 if (!mollm_cuda::report_cuda(cudaDeviceSynchronize(), "demand MoE lease completion"))
@@ -1198,7 +1266,7 @@ bool CudaBackend::try_nvfp4_moe(
             return true;
         }
     }
-    if (!acquire_routed_experts()) return acquisition_failed;
+    if (!acquire_routed_experts(false)) return acquisition_failed;
     if (wait_for_experts) ++impl_->moe_demand_gpu_calls;
     std::vector<mollm_cuda::Nvfp4Projection> gate_jobs(routes), down_jobs(routes);
     for (size_t i = 0; i < routes; ++i) {

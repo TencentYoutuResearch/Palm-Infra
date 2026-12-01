@@ -66,6 +66,7 @@ public:
     size_t attention_head_lane_calls() const;
     size_t attention_score_workspace_bytes() const;
     size_t attention_query_group_calls() const;
+    size_t demand_decode_batches_submitted() const;
     size_t nvfp4_activation_fused_calls() const;
     size_t nvfp4_gate_scale_cache_bytes() const;
     size_t nvfp4_input_kmajor_calls() const;

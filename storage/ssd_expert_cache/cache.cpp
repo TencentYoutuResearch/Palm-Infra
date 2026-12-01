@@ -118,6 +118,7 @@ bool MoeSsdCache::clear_resident() {
     entries_.clear();
     if (buffer_pool_) buffer_pool_->clear();
     resident_arena_.reset();
+    demand_slots_.reset();
     for (auto& source : sources_) {
         source.second.resident_device_views = false;
         source.second.resident_nvfp4_mma_layout = false;
@@ -216,6 +217,7 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
         layer_capacity_bytes_.clear();
         eviction_entries_.clear();
         entries_.clear();
+        demand_slots_.reset();
         buffer_pool_.reset();
         buffer_reserve_bytes_ = 0;
         read_alignment_ = 0;
@@ -242,7 +244,7 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
 
 bool MoeSsdCache::add_source(const MoeSsdTensorSpec& spec) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (buffer_pool_ || read_alignment_) return false;  // Layout is frozen.
+    if (demand_slots_ || buffer_pool_ || read_alignment_) return false;  // Layout is frozen.
     if ((!spec.input_scales.empty() || spec.input_scales_per_expert != 0) &&
         (spec.precision != Precision::NVFP4 || spec.num_experts <= 0 ||
          (spec.input_scales_per_expert != 1 && spec.input_scales_per_expert != 2) ||
@@ -403,7 +405,7 @@ bool MoeSsdCache::add_source(const MoeSsdTensorSpec& spec) {
 
 bool MoeSsdCache::configure_shallow_favoring(int shallow_layers) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!entries_.empty()) {
+    if (demand_slots_ || !entries_.empty()) {
         std::fprintf(stderr, "MoE SSD: cache layout must be configured before expert I/O\n");
         return false;
     }
@@ -468,7 +470,7 @@ bool MoeSsdCache::configure_shallow_favoring(int shallow_layers) {
 
 bool MoeSsdCache::set_global_capacity_pool(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!entries_.empty()) {
+    if (demand_slots_ || !entries_.empty()) {
         std::fprintf(stderr, "MoE SSD: cache policy must be configured before expert I/O\n");
         return false;
     }
@@ -565,6 +567,52 @@ const MoeSsdTensorSource* MoeSsdCache::find_source(const std::string& weight_ref
     return it == sources_.end() ? nullptr : &it->second;
 }
 
+bool MoeSsdCache::prepare_demand_slots(const std::vector<std::pair<
+    const MoeSsdTensorSource*, const MoeSsdTensorSource*>>& pairs) {
+#if defined(__linux__)
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!transport_ || !entries_.empty() || demand_slots_ || resident_arena_) return false;
+    if (transport_->direct_alignment() || lock_expert_pages_ || pairs.empty()) return true;
+    auto pool = std::make_unique<DemandSlots>();
+    size_t experts = 0;
+    std::unordered_set<const MoeSsdTensorSource*> seen;
+    for (const auto& [gate, down] : pairs) {
+        if (!valid_pair(gate, down, 0) || !seen.insert(gate).second || !seen.insert(down).second)
+            return false;
+        const std::array<uint64_t, 4> sizes{gate->spec.data_bytes, gate->spec.scales_bytes,
+                                           down->spec.data_bytes, down->spec.scales_bytes};
+        if (experts && pool->sizes != sizes) return true;
+        pool->sizes = sizes;
+        if (size_t(gate->spec.num_experts) > SIZE_MAX - experts) return false;
+        experts += gate->spec.num_experts;
+    }
+    if (seen.size() != sources_.size()) return false;
+    for (size_t j = 0; j < pool->sizes.size(); ++j) {
+        pool->offsets[j] = pool->stride;
+        if (pool->sizes[j] > SIZE_MAX - 63) return false;
+        const size_t padded = (size_t(pool->sizes[j]) + 63) & ~size_t(63);
+        if (padded > SIZE_MAX - pool->stride) return false;
+        pool->stride += padded;
+    }
+    // Rounding must not make a previously usable per-layer quota unusable.
+    for (int layer : layers_)
+        if (!global_capacity_pool_ && layer_capacity_bytes_locked(layer) < pool->stride) return true;
+    const size_t count = std::min(experts, expert_capacity_bytes() / pool->stride);
+    if (!count) return true;
+    const size_t bytes = count * pool->stride;
+    pool->returned.reserve(count);
+    void* base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return false;
+    pool->mapping.base = static_cast<uint8_t*>(base);
+    pool->mapping.capacity = bytes;
+    volatile uint8_t* pages = pool->mapping.base;
+    const size_t page = static_cast<size_t>(getpagesize());
+    for (size_t offset = 0; offset < bytes; offset += page) pages[offset] = 0;
+    demand_slots_ = std::move(pool);
+#endif
+    return true;
+}
+
 bool MoeSsdCache::load_resident(const std::vector<std::pair<
                               const MoeSsdTensorSource*,
                               const MoeSsdTensorSource*>>& pairs) {
@@ -594,7 +642,7 @@ bool MoeSsdCache::load_resident(const std::vector<std::pair<
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (total == 0 || !entries_.empty() || seen.size() != sources_.size() ||
+        if (demand_slots_ || total == 0 || !entries_.empty() || seen.size() != sources_.size() ||
             buffer_pool_ || read_alignment_)
             return false;
         capacity_bytes_ = total;
@@ -726,7 +774,9 @@ bool MoeSsdCache::load_resident(const std::vector<std::pair<
 bool MoeSsdCache::valid_pair(const MoeSsdTensorSource* gate_up,
                              const MoeSsdTensorSource* down,
                              int expert) const {
-    return gate_up && down && (!buffer_pool_ || gate_up != down) &&
+    return gate_up && down && (!demand_slots_ || demand_slots_->sizes ==
+           std::array<uint64_t, 4>{gate_up->spec.data_bytes, gate_up->spec.scales_bytes,
+                                   down->spec.data_bytes, down->spec.scales_bytes}) && (!buffer_pool_ || gate_up != down) &&
            gate_up->cache == this && down->cache == this &&
            gate_up->spec.layer == down->spec.layer &&
            gate_up->spec.num_experts == down->spec.num_experts &&
@@ -811,6 +861,7 @@ MoeSsdCache::Entry* MoeSsdCache::reserve_entry_locked(
     size_t required = 0;
     if (!expert_pair_bytes(gate_up, down, required, read_alignment_))
         return nullptr;
+    if (demand_slots_) required = demand_slots_->stride;
     const size_t layer_capacity = layer_capacity_bytes_locked(gate_up->spec.layer);
     const size_t capacity = global_capacity_pool_ ? expert_capacity_bytes() : layer_capacity;
     if (required > capacity) {
@@ -925,7 +976,20 @@ MoeSsdCache::Entry* MoeSsdCache::reserve_entry_locked(
     entry->forward_epoch = forward_epoch_;
     entry->prediction_epoch = speculative ? forward_epoch_ : 0;
     entry->prediction_confidence = speculative ? prediction_confidence : 0.0f;
-    if (resident_arena_) {
+    if (demand_slots_) {
+#if defined(__linux__)
+        if (!entry->slot) {
+            entry->slot = demand_slots_->acquire();
+            if (!entry->slot) return nullptr;
+            entry->pool = demand_slots_.get();
+            for (int j = 0; j < 4; ++j) {
+                auto& buffer = component_buffer(*entry, j);
+                buffer.length = demand_slots_->sizes[j];
+                buffer.slice = buffer.length ? entry->slot + demand_slots_->offsets[j] : nullptr;
+            }
+        }
+#endif
+    } else if (resident_arena_) {
         if (!entry->gate_up_data.resize_in_arena(gate_up->spec.data_bytes, resident_arena_) ||
             !entry->gate_up_scales.resize_in_arena(gate_up->spec.scales_bytes, resident_arena_) ||
             !entry->down_data.resize_in_arena(down->spec.data_bytes, resident_arena_) ||
@@ -1423,6 +1487,7 @@ bool MoeSsdCache::can_prefetch_pairs(const MoeSsdTensorSource* gate_up,
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t capacity = global_capacity_pool_ ? expert_capacity_bytes()
                                                    : layer_capacity_bytes_locked(gate_up->spec.layer);
+    if (demand_slots_) pair_bytes = demand_slots_->stride;
     return pair_bytes <= capacity / pairs;
 }
 
@@ -1520,6 +1585,7 @@ bool MoeSsdCache::acquire_impl(const MoeSsdTensorSource* gate_up,
     size_t required = 0;
     if (!expert_pair_bytes(gate_up, down, required, read_alignment_))
         return false;
+    if (demand_slots_) required = demand_slots_->stride;
     const size_t capacity = global_capacity_pool_ ? expert_capacity_bytes()
                                                    : layer_capacity_bytes_locked(gate_up->spec.layer);
     if (required > capacity) {
@@ -1656,6 +1722,10 @@ MoeSsdCache::Stats MoeSsdCache::stats() const {
     result.cross_layer_used = cross_layer_used_;
     result.cross_layer_rejected = cross_layer_rejected_;
     result.resident_bytes = resident_bytes_;
+    if (demand_slots_) {
+        result.slot_pool_bytes = demand_slots_->mapping.capacity;
+        result.occupied_slots = entries_.size();
+    }
     result.cross_layer_rank_attempts = cross_layer_rank_attempts_;
     result.cross_layer_rank_hits = cross_layer_rank_hits_;
     result.cross_layer_rank_confidence_sum =

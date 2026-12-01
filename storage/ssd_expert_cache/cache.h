@@ -133,6 +133,8 @@ public:
         const std::function<std::unique_ptr<MoeSsdBufferRegistration>(void*, size_t)>& factory,
         MoeSsdRegisteredPair& out);
 #endif
+    std::shared_ptr<ExpertReadyQueue> ready_queue(
+        const ExpertSource*, const ExpertSource*, const std::vector<int>&) override;
     bool borrow_resident_layer(const ExpertSource*, const ExpertSource*,
                                std::vector<ExpertLease>&) override;
     bool request_many(const ExpertSource*, const ExpertSource*,
@@ -192,6 +194,8 @@ public:
         uint64_t cross_layer_experts = 0;
         uint64_t cross_layer_used = 0;
         uint64_t cross_layer_rejected = 0;
+        size_t slot_pool_bytes = 0;
+        size_t occupied_slots = 0;
         size_t resident_bytes = 0;
         size_t reusable_buffer_bytes = 0;
         size_t buffer_reserve_bytes = 0;
@@ -222,6 +226,10 @@ public:
     // Reuses the same per-expert layouts/scales as demand-paged execution.
     bool load_resident(const std::vector<std::pair<
                        const MoeSsdTensorSource*, const MoeSsdTensorSource*>>& pairs);
+    // After registering all pairs and configuring budgets, prepare uniform
+    // Linux host slots where supported. Other layouts retain dynamic buffers.
+    bool prepare_demand_slots(const std::vector<std::pair<
+                              const MoeSsdTensorSource*, const MoeSsdTensorSource*>>& pairs);
     // Switch from isolated per-layer quotas to one shared capacity pool.
     // Call before any expert I/O.
     bool set_global_capacity_pool(bool enabled);
@@ -324,7 +332,10 @@ public:
     void reset_stats();
 
 private:
+    struct DemandSlots;
+    std::unique_ptr<DemandSlots> demand_slots_;
     struct Entry;
+    struct ReadyQueue;
     void release_lease(void*) noexcept override;
     bool acquire_impl(const MoeSsdTensorSource*, const MoeSsdTensorSource*, int,
                       Tensor&, Tensor&, Entry** pinned_entry, bool wait);

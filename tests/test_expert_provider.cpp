@@ -20,6 +20,9 @@ public:
     int released = 0;
     bool lose_readiness = false;
     bool fail_second = false;
+    bool delay_first = false;
+    bool second_consumed = false;
+    std::vector<int> delivery_order;
     float gate_weights[2][2] = {{1, 2}, {2, 1}};
     float down_weights[2] = {1, 3};
 
@@ -33,6 +36,9 @@ public:
         if (gate != &gate_source || down != &down_source || expert < 0 || expert > 1)
             return false;
         if (expert == 1 && (fail_second || (!wait && lose_readiness))) return false;
+        // Model expert 0 arriving only after the ready batch using expert 1 finishes.
+        if (delay_first && expert == 0 && !second_consumed) return false;
+        if (delay_first) delivery_order.push_back(expert);
         ++pins[expert];
         Tensor gu = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                                     2, 1, 1, 1, gate_weights[expert]);
@@ -48,19 +54,23 @@ public:
     size_t resident_count(const ExpertSource*, const ExpertSource*,
                           const std::vector<int>&) const override { return 2; }
     bool contains(const ExpertSource*, const ExpertSource*, int) const override { return true; }
-    bool is_ready(const ExpertSource*, const ExpertSource*, int) const override { return true; }
+    bool is_ready(const ExpertSource*, const ExpertSource*, int expert) const override {
+        return !delay_first || expert == 1 || second_consumed;
+    }
     bool evict(const ExpertSource*, const ExpertSource*, int) override { return false; }
 private:
     void release_lease(void* token) noexcept override {
+        if (token == &pins[1]) second_consumed = true;
         --*static_cast<int*>(token);
         ++released;
     }
 };
 
-void run_case(bool threaded, bool readiness_changed, bool read_failed) {
+void run_case(bool threaded, bool readiness_changed, bool read_failed, bool delay_first = false) {
     MemoryExperts provider;
     provider.lose_readiness = readiness_changed;
     provider.fail_second = read_failed;
+    provider.delay_first = delay_first;
     float x = 1, router_values[2] = {0, 0}, result = 0;
     Tensor input = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, 1, 1, 1, 1, &x);
     Tensor router = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
@@ -86,9 +96,12 @@ void run_case(bool threaded, bool readiness_changed, bool read_failed) {
     }
     check(provider.pins[0] == 0 && provider.pins[1] == 0,
           "success, partial batch and read failure all release their leases");
+    if (delay_first)
+        check(provider.delivery_order == std::vector<int>({1, 0}),
+              "ready expert executes before the earlier pending expert");
     if (threaded && readiness_changed && !read_failed)
-        check(provider.released == 3,
-              "partial ready batch releases its pin before sequential fallback");
+        check(provider.released == 2,
+              "readiness change preserves valid delivery and retries only the missing expert");
 }
 }  // namespace
 
@@ -97,6 +110,7 @@ int main() {
     run_case(true, false, false);
     run_case(true, true, false);
     run_case(true, true, true);
+    run_case(true, false, false, true);
     if (!failures) std::puts("All expert provider tests passed!");
     return failures ? 1 : 0;
 }

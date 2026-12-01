@@ -393,6 +393,14 @@ void MoeSsdCache::io_worker_main(int worker_index) {
                     entry->state = entry->state == Entry::State::LoadingFailed
                                        ? Entry::State::Failed
                                        : Entry::State::Ready;
+                    for (auto& waiter : entry->waiters) {
+                        if (auto queue = waiter.lock()) {
+                            --queue->loading;
+                            if (entry->is_ready()) queue->ready.push_back(entry->expert);
+                            else queue->read_failed = true;
+                        }
+                    }
+                    entry->waiters.clear();
                     if (entry->is_ready()) {
                         const uint64_t bytes = entry->bytes();
                         bytes_read_ += bytes;

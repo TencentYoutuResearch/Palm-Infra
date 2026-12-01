@@ -59,6 +59,117 @@ MoeSsdTensorSpec spec(const char* name, uint64_t offset) {
     return out;
 }
 
+// Pause actual storage workers without relying on read durations.
+class PausedReads final : public mollm::RangeTransport {
+public:
+    uint64_t size() const override { return 24; }
+    const char* kind() const override { return "test"; }
+    bool read(uint64_t offset, void* dst, size_t bytes) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !paused_; });
+        if (fail_) return false;
+        std::memset(dst, static_cast<int>(offset), bytes);
+        return true;
+    }
+    void fail_reads(bool fail = true) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fail_ = fail;
+    }
+    void pause(bool value) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        paused_ = value;
+        cv_.notify_all();
+    }
+private:
+    bool paused_ = false;
+    bool fail_ = false;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+};
+
+void test_ready_queue() {
+    auto transport = std::make_shared<PausedReads>();
+    MoeSsdCache cache;
+    check(cache.open(transport, 24, 2, false, false), "open ready queue cache");
+    check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
+          "register ready queue weights");
+    auto* g = cache.find_source("g");
+    auto* d = cache.find_source("d");
+    ExpertLease warm;
+    check(cache.borrow(g, d, 1, warm), "prime later expert");
+    warm.reset();
+    transport->pause(true);
+    check(cache.request_many(g, d, {0, 1}), "submit both experts");
+    auto queue = cache.ready_queue(g, d, {0, 1});
+    {
+        auto batch = queue->take(false);
+        check(batch.experts == std::vector<int>{1} && batch.leases.size() == 1 &&
+              !cache.evict(g, d, 1), "deliver and pin ready expert first");
+    }
+    check(cache.evict(g, d, 1), "released batch unpins expert");
+    check(queue->take(false).status == ExpertBatchStatus::Pending, "unfinished read cannot be delivered");
+    transport->pause(false);
+    check(queue->take(true).experts == std::vector<int>{0}, "deliver late I/O completion");
+    check(queue->take(true).status == ExpertBatchStatus::Done, "drained queue terminates");
+
+    check(cache.borrow(g, d, 1, warm), "prime both experts");
+    warm.reset();
+    queue = cache.ready_queue(g, d, {0, 1});
+    check(cache.evict(g, d, 1), "evict second expert after its ready notification");
+    check(queue->take(false).experts == std::vector<int>{0}, "retain other ready delivery");
+    check(queue->take(false).status == ExpertBatchStatus::Pending, "evicted ID still pending");
+    check(queue->take(true).experts == std::vector<int>{1}, "recover evicted ID exactly once");
+    check(queue->take(false).status == ExpertBatchStatus::Done, "all recovered leases delivered");
+
+    transport->pause(true);
+    transport->fail_reads();
+    check(cache.request_many(g, d, {2}), "submit read which will fail");
+    queue = cache.ready_queue(g, d, {2});
+    check(queue->take(false).status == ExpertBatchStatus::Pending, "read pending before failure");
+    transport->pause(false);
+    check(queue->take(true).status == ExpertBatchStatus::Failed, "report worker failure");
+    check(queue->take(false).status == ExpertBatchStatus::Failed, "failure stays terminal");
+}
+
+#if defined(__linux__)
+void test_demand_slots() {
+    auto transport = std::make_shared<PausedReads>();
+    MoeSsdCache cache;
+    check(cache.open(transport, 128, 1, false, false), "open one-slot cache");
+    check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
+          "register slot sources");
+    auto* g = cache.find_source("g");
+    auto* d = cache.find_source("d");
+    check(cache.prepare_demand_slots({{g, d}}), "prepare host slot");
+    auto stats = cache.stats();
+    check(stats.slot_pool_bytes == 128 && stats.occupied_slots == 0 && stats.resident_bytes == 0,
+          "pool starts prepared and empty");
+    void* address = nullptr;
+    ExpertLease lease;
+    for (int i = 0; i < 12; ++i) {
+        const int id = i % 3;
+        if (!cache.borrow(g, d, id, lease)) { check(false, "acquire slot"); return; }
+        if (!address) address = lease.gate_up.data;
+        check(lease.gate_up.data == address && lease.gate_up.ptr<uint8_t>()[0] == id * 4 &&
+              lease.down.ptr<uint8_t>()[0] == 12 + id * 4, "same slot delivers correct new data");
+        check(cache.request_many(g, d, {(id + 1) % 3}) && !cache.contains(g, d, (id + 1) % 3) &&
+              !cache.evict(g, d, id) && !cache.clear_resident(), "active lease protects whole slot");
+        lease.reset();
+        check(cache.is_ready(g, d, id), "released lease stays resident");
+        stats = cache.stats();
+        check(stats.occupied_slots == 1 && stats.resident_bytes == 128, "one occupied slot");
+        if (i % 2 == 0) check(cache.evict(g, d, id), "explicit eviction returns slot");
+    }
+    transport->fail_reads();
+    check(!cache.borrow(g, d, 0, lease), "failed load never hands out a lease");
+    transport->fail_reads(false);
+    check(cache.borrow(g, d, 0, lease) && lease.gate_up.data == address,
+          "retry reclaims failed slot");
+    lease.reset();
+    check(cache.clear_resident() && cache.stats().slot_pool_bytes == 0, "release entire arena");
+}
+#endif
+
 // Reuse, completed prefetch and readiness describe different events.
 void test_readiness_counters() {
     const std::string path = "/tmp/mollm_test_moe_ssd_readiness.bin";
@@ -196,6 +307,10 @@ void test_aligned_reads() {
 } // namespace
 
 int main() {
+    test_ready_queue();
+#if defined(__linux__)
+    test_demand_slots();
+#endif
     test_readiness_counters();
 #if defined(__APPLE__)
     test_aligned_reads();
