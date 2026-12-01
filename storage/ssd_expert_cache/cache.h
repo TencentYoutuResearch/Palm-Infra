@@ -319,8 +319,9 @@ private:
     struct Entry;
     struct ReadyQueue;
     void release_lease(void*) noexcept override;
+    void release_consumed_lease(void*, uint64_t use) noexcept override;
     bool acquire_impl(const MoeSsdTensorSource*, const MoeSsdTensorSource*, int,
-                      Tensor&, Tensor&, Entry** pinned_entry, bool wait);
+                      Tensor&, Tensor&, Entry** pinned_entry, bool wait, uint64_t* use = nullptr);
     struct ByteBuffer;
     struct BufferPool;
     struct ResidentArena;

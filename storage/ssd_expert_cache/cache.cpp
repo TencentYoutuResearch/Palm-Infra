@@ -1002,10 +1002,12 @@ MoeSsdCache::Entry* MoeSsdCache::reserve_entry_locked(
                 victim_entry->speculative &&
                 victim_entry->prediction_epoch == forward_epoch_ &&
                 victim_entry->prediction_confidence < prediction_confidence;
-            // Advisory reads must not evict a demand-loaded entry which may
-            // still be useful later in this forward pass. They may consume
-            // stale/left-layer space or replace a weaker prediction.
-            if (!stale && !left && !weaker_prediction)
+            // Keep the global victim order. A completed CPU batch may yield
+            // its active, nonretained victim until a new demand touches it.
+            const bool consumed_active = global_capacity_pool_ && victim_layer == active_layer_ &&
+                victim_entry->is_ready() && !victim_entry->retained && victim_entry->consumed_at &&
+                victim_entry->consumed_at == victim_entry->used_at;
+            if (!stale && !left && !weaker_prediction && !consumed_active)
                 return nullptr;
         }
         auto removed = remove_entry_locked(victim_entry, true);
@@ -1039,6 +1041,8 @@ MoeSsdCache::Entry* MoeSsdCache::reserve_entry_locked(
     entry->expert = expert;
     entry->used_at = ++clock_;
     entry->state = Entry::State::Loading;
+    entry->consumed_at = 0;
+    entry->raw_view = false;
     entry->pending_reads = 0;
     entry->fresh_miss = true;
     entry->speculative = speculative;
@@ -1617,7 +1621,7 @@ bool MoeSsdCache::acquire(const MoeSsdTensorSource* gate_up,
 bool MoeSsdCache::acquire_impl(const MoeSsdTensorSource* gate_up,
                               const MoeSsdTensorSource* down, int expert,
                               Tensor& gate_up_out, Tensor& down_out,
-                              Entry** pinned_entry, bool wait) {
+                              Entry** pinned_entry, bool wait, uint64_t* use) {
     if (!valid_pair(gate_up, down, expert)) {
         std::fprintf(stderr, "MoE SSD: invalid expert pair request\n");
         return false;
@@ -1739,9 +1743,12 @@ bool MoeSsdCache::acquire_impl(const MoeSsdTensorSource* gate_up,
             "{\"layer\":" + std::to_string(gate_up->spec.layer) +
             ",\"expert\":" + std::to_string(expert) + "}");
     }
+    if (use) *use = entry->used_at;
     if (pinned_entry) {
         *pinned_entry = entry;
         pin.entry = nullptr;  // Transfer the pin to the returned ExpertLease.
+    } else {
+        entry->raw_view = true;
     }
     return true;
 }

@@ -22,6 +22,8 @@ public:
     ExpertSource gate_source, down_source;
     std::array<int, 2> pins{};
     int released = 0;
+    int finished = 0;
+    bool streaming = false;
     bool lose_readiness = false;
     bool fail_second = false;
     bool delay_first = false;
@@ -72,13 +74,17 @@ public:
     bool retain_for_next_forward(const ExpertSource*, const ExpertSource*,
                                  const std::vector<int>&, bool) override { return true; }
     size_t resident_count(const ExpertSource*, const ExpertSource*,
-                          const std::vector<int>&) const override { return 2; }
+                          const std::vector<int>&) const override { return streaming ? 1 : 2; }
     bool contains(const ExpertSource*, const ExpertSource*, int) const override { return true; }
     bool is_ready(const ExpertSource*, const ExpertSource*, int expert) const override {
         return !delay_first || expert == 1 || second_consumed;
     }
     bool evict(const ExpertSource*, const ExpertSource*, int) override { return false; }
 private:
+    void release_consumed_lease(void* token, uint64_t) noexcept override {
+        ++finished;
+        release_lease(token);
+    }
     void release_lease(void* token) noexcept override {
         if (token == &pins[1]) second_consumed = true;
         --*static_cast<int*>(token);
@@ -258,11 +264,13 @@ void test_gated_residual_prediction() {
           "device target gate projects the captured residual after graph teardown");
 }
 
-void run_case(bool threaded, bool readiness_changed, bool read_failed, bool delay_first = false) {
+void run_case(bool threaded, bool readiness_changed, bool read_failed, bool delay_first = false,
+              bool streaming = false) {
     MemoryExperts provider;
     provider.lose_readiness = readiness_changed;
     provider.fail_second = read_failed;
     provider.delay_first = delay_first;
+    provider.streaming = streaming;
     float x = 1, router_values[2] = {0, 0}, result = 0;
     Tensor input = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, 1, 1, 1, 1, &x);
     Tensor router = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
@@ -281,6 +289,8 @@ void run_case(bool threaded, bool readiness_changed, bool read_failed, bool dela
                                1, 2, 2, 1, 0, 0, true, false);
     check(ok == !read_failed, "MoE propagates provider success or read failure");
     if (ok) {
+        check(provider.finished == (threaded && !streaming ? 2 : 0),
+              "only a non-streaming CPU decode batch confirms its final weight use");
         const float expected = 1.f / (1.f + std::exp(-1.f)) +
                                3.f / (1.f + std::exp(-2.f));
         check(std::fabs(result - expected) < 2e-3f,
@@ -305,6 +315,7 @@ int main() {
     run_case(true, true, false);
     run_case(true, true, true);
     run_case(true, false, false, true);
+    run_case(true, false, false, false, true);
     if (!failures) std::puts("All expert provider tests passed!");
     return failures ? 1 : 0;
 }

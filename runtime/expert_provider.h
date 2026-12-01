@@ -38,8 +38,8 @@ public:
 
     ExpertLease() = default;
     ExpertLease(ExpertProvider& owner, void* token, const Tensor& gate,
-                const Tensor& down_weight)
-        : gate_up(gate), down(down_weight), owner_(&owner), token_(token) {}
+                const Tensor& down_weight, uint64_t use = 0)
+        : gate_up(gate), down(down_weight), owner_(&owner), token_(token), use_(use) {}
     ~ExpertLease() { reset(); }
     ExpertLease(const ExpertLease&) = delete;
     ExpertLease& operator=(const ExpertLease&) = delete;
@@ -52,6 +52,7 @@ public:
             owned_payload = std::move(other.owned_payload);
             owner_ = std::exchange(other.owner_, nullptr);
             token_ = std::exchange(other.token_, nullptr);
+            use_ = other.use_;
             other.gate_up = {};
             other.down = {};
         }
@@ -59,11 +60,14 @@ public:
     }
     explicit operator bool() const { return owner_ != nullptr; }
     void reset() noexcept;
+    // Release after the last successful weight use by this route.
+    void finish_use() noexcept;
 
 private:
     friend class MoeSsdCache;
     ExpertProvider* owner_ = nullptr;
     void* token_ = nullptr;
+    uint64_t use_ = 0;
 };
 
 class ExpertProvider {
@@ -112,6 +116,9 @@ public:
 protected:
     friend class ExpertLease;
     virtual void release_lease(void* token) noexcept = 0;
+    virtual void release_consumed_lease(void* token, uint64_t /*use*/) noexcept {
+        release_lease(token);
+    }
 };
 
 // The provider must outlive the scope, as for borrowed expert leases.
@@ -129,6 +136,11 @@ public:
 private:
     ExpertProvider* provider_;
 };
+
+inline void ExpertLease::finish_use() noexcept {
+    if (owner_) std::exchange(owner_, nullptr)->release_consumed_lease(token_, use_);
+    reset();
+}
 
 inline void ExpertLease::reset() noexcept {
     if (owner_) owner_->release_lease(token_);

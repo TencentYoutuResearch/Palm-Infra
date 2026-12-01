@@ -461,6 +461,8 @@ struct MoeSsdCache::Entry {
     const MoeSsdTensorSource* down = nullptr;
     int expert = -1;
     uint64_t used_at = 0;
+    uint64_t consumed_at = 0;  // used_at captured by the last confirmed CPU lease.
+    bool raw_view = false;  // An unleased acquire cannot confirm its final use.
     State state = State::Loading;
     int pending_reads = 0;
     size_t pins = 0;  // Active ExpertLeases; pinned entries cannot be evicted.

@@ -54,10 +54,11 @@ bool MoeSsdCache::borrow(const ExpertSource* gate, const ExpertSource* down,
     lease.reset();
     Tensor gate_weight, down_weight;
     Entry* entry = nullptr;
+    uint64_t use = 0;
     if (!acquire_impl(ssd_source(gate), ssd_source(down), expert,
-                      gate_weight, down_weight, &entry, wait))
+                      gate_weight, down_weight, &entry, wait, &use))
         return false;
-    lease = ExpertLease(*this, entry, gate_weight, down_weight);
+    lease = ExpertLease(*this, entry, gate_weight, down_weight, use);
 #if defined(MOLLM_CUDA)
     const auto arena = entry->gate_up_data.arena;
     if (arena && arena->device_only) {
@@ -173,11 +174,18 @@ bool MoeSsdCache::get_or_register_borrowed_buffers(
 #endif
 
 void MoeSsdCache::release_lease(void* token) noexcept {
+    release_consumed_lease(token, 0);
+}
+
+void MoeSsdCache::release_consumed_lease(void* token, uint64_t use) noexcept {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto* entry = static_cast<Entry*>(token);
         assert(entry && entry->pins > 0);
         --entry->pins;
+        if (use && !entry->pins && !entry->raw_view && entry->used_at == use &&
+            entry->forward_epoch == forward_epoch_)
+            entry->consumed_at = use;
     }
     ready_cv_.notify_all();
 }

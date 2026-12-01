@@ -1023,6 +1023,9 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
             if (ready.status == ExpertBatchStatus::Failed) return false;
             if (ready.status != ExpertBatchStatus::Ready) break;
             process_ready_batch(ready);
+            if (!stream_expert_window && !host_moe_ffn) {
+                for (auto& lease : ready.leases) lease.finish_use();
+            }
         }
     }
 

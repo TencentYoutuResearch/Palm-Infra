@@ -211,6 +211,12 @@ with the weights and scores it selects.
   the target layer expires its remaining candidates. Starting another pass
   also invalidates outstanding hint lists. Physical reads already in flight
   complete normally.
+* **Reusing a slot in the active layer.** After a single-token CPU ready batch
+  finishes all projections, it can confirm the last use of each weight pair.
+  A hint can then reuse that slot if it comes first in the global eviction
+  order, has no borrowers, and is outside the set retained for the next pass.
+  A new request or borrow invalidates the earlier confirmation. CPU streaming
+  refills keep the active slots available for outstanding demand.
 
 The transport reports occupancy and dispatch capacity. Package offsets,
 splitting reads over QPs or storage devices, and registration of destination

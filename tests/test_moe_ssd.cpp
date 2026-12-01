@@ -175,6 +175,104 @@ void test_hint_does_not_refresh_cache() {
           "guessing a hot expert does not refresh its last demand use");
 }
 
+void test_consumed_active_victim() {
+    MoeSsdCache cache;
+    auto g1 = spec("g1", 0), d1 = spec("d1", 12);
+    g1.layer = d1.layer = 1;
+    check(cache.open(std::make_shared<PausedReads>(), 8, 1, true, false) &&
+          cache.add_source(spec("g0", 0)) && cache.add_source(spec("d0", 12)) &&
+          cache.add_source(g1) && cache.add_source(d1) && cache.set_global_capacity_pool(true),
+          "open one-slot, two-layer cache");
+    auto* gate = cache.find_source("g0");
+    auto* down = cache.find_source("d0");
+    auto* next_gate = cache.find_source("g1");
+    auto* next_down = cache.find_source("d1");
+    cache.begin_forward_pass();
+    const auto request = [&] { check(cache.request_many(gate, down, {0}), "request active expert"); };
+    const auto borrow = [&](ExpertLease& lease) {
+        check(cache.borrow(gate, down, 0, lease), "borrow active weight");
+    };
+    const auto offer = [&] {
+        check(cache.prefetch_many(next_gate, next_down, {1}, {1}), "offer next-layer hint");
+    };
+    const auto rejected = [&](const char* why) {
+        const auto before = cache.stats().cross_layer_rejected;
+        offer();
+        check(wait_until([&] { return cache.stats().cross_layer_rejected > before; }) &&
+              cache.contains(gate, down, 0), why);
+    };
+
+    ExpertLease first, second;
+    request();
+    borrow(first);
+    first.reset();
+    rejected("ordinary release leaves the active expert protected");
+    borrow(first);
+    request();
+    first.finish_use();
+    rejected("old confirmation cannot supersede a re-request");
+    borrow(first);
+    cache.begin_forward_pass();
+    request();
+    first.finish_use();
+    rejected("a lease from an earlier pass cannot retire the current route");
+    borrow(first);
+    borrow(second);
+    second.finish_use();
+    first.finish_use();
+    rejected("neither an overlapping use nor an old final release retires a newer demand");
+    borrow(first);
+    first.finish_use();
+    borrow(second);
+    second.reset();
+    rejected("re-borrow invalidates a previous confirmation");
+    borrow(first);
+    first.finish_use();
+    request();
+    rejected("new request invalidates a previously completed use");
+    cache.retain_for_next_forward(gate, down, {0}, true);
+    borrow(first);
+    first.finish_use();
+    rejected("retained active expert stays protected after consumption");
+
+    cache.retain_for_next_forward(gate, down, {}, false);
+    borrow(first);
+    ExpertLease moved = std::move(first);
+    moved.finish_use();
+    offer();
+    check(wait_until([&] { return cache.is_ready(next_gate, next_down, 1); }) &&
+          !cache.contains(gate, down, 0), "confirmed current use frees a slot for the next layer");
+
+    cache.begin_forward_pass();
+    request();
+    borrow(first);
+    Tensor raw_gate, raw_down;
+    check(cache.acquire(gate, down, 0, raw_gate, raw_down), "obtain unleased weight view");
+    first.finish_use();
+    borrow(second);
+    second.finish_use();
+    rejected("an outstanding raw view prevents active reuse, even after a later lease");
+
+    // Put a protected, older expert before a consumed one in global order.
+    MoeSsdCache pair;
+    check(pair.open(std::make_shared<PausedReads>(), 16, 1, true, false) &&
+          pair.add_source(spec("g0", 0)) && pair.add_source(spec("d0", 12)) &&
+          pair.add_source(g1) && pair.add_source(d1) && pair.set_global_capacity_pool(true),
+          "open two-slot global order fixture");
+    gate = pair.find_source("g0");
+    down = pair.find_source("d0");
+    pair.begin_forward_pass();
+    check(pair.request_many(gate, down, {0, 1}) &&
+          pair.borrow(gate, down, 0, first) && pair.borrow(gate, down, 1, second),
+          "fill slots in global eviction order");
+    first.reset();
+    second.finish_use();
+    check(pair.prefetch_many(pair.find_source("g1"), pair.find_source("d1"), {1}, {1}) &&
+          wait_until([&] { return pair.stats().cross_layer_rejected == 1; }) &&
+          pair.resident_count(gate, down, {0, 1}) == 2,
+          "a protected first choice cannot be bypassed by searching for a consumed alternative");
+}
+
 void test_active_decode_wait() {
     auto transport = std::make_shared<ActiveQueueReads>();
     MoeSsdCache cache;
@@ -478,6 +576,7 @@ void test_aligned_reads() {
 int main() {
     test_layer_hints();
     test_hint_does_not_refresh_cache();
+    test_consumed_active_victim();
     test_ready_queue();
     test_active_decode_wait();
 #if defined(__linux__)
