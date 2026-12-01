@@ -53,6 +53,16 @@ uint64_t MoeSsdCache::component_offset(const Entry& entry, uint8_t component) {
     }
 }
 
+bool MoeSsdCache::has_contiguous_pair(const Entry& entry) {
+    const auto& gate = entry.gate_up->spec;
+    const auto& down = entry.down->spec;
+    if (gate.precision != Precision::NVFP4 || down.precision != Precision::NVFP4) return false;
+    const int e = entry.expert;
+    return gate.data_file_offset(e) + gate.data_bytes == gate.scales_file_offset(e) &&
+           gate.scales_file_offset(e) + gate.scales_bytes == down.data_file_offset(e) &&
+           down.data_file_offset(e) + down.data_bytes == down.scales_file_offset(e);
+}
+
 void MoeSsdCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
                                               bool low_priority) {
     if (entries.empty()) return;
@@ -91,8 +101,9 @@ void MoeSsdCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
             // the storage assumptions of the other quantization formats.
             const bool combine =
                 is_nvfp4 && adjacent_gate && adjacent_down;
-            const uint8_t first_component = combine ? 4 : 0;
-            const uint8_t component_count = combine ? 2 : 4;
+            const bool pair = has_contiguous_pair(*entry);
+            const uint8_t first_component = pair ? IoJob::ExpertPair : combine ? 4 : 0;
+            const uint8_t component_count = pair ? 1 : combine ? 2 : 4;
             for (uint8_t component_index = 0;
                  component_index < component_count; ++component_index) {
                 const uint8_t component = first_component + component_index;
@@ -154,65 +165,57 @@ bool MoeSsdCache::read_job(const IoJob& job) {
         // No model-sized host expert copy is ever materialized.
         static thread_local std::unique_ptr<uint8_t[]> staging;
         static thread_local size_t staging_capacity = 0;
-        auto read_components = [&](Entry& entry, uint8_t first, int count) {
-            ByteBuffer& data = component_buffer(entry, first);
-            ByteBuffer* scales = count == 2 ? &component_buffer(entry, first + 1) : nullptr;
-            const size_t extra = scales ? scales->size() : 0;
-            if (extra > std::numeric_limits<size_t>::max() - data.size()) return false;
-            const size_t bytes = data.size() + extra;
-            if (!bytes) return true;
+        auto reserve_staging = [&](size_t bytes) {
             if (bytes > staging_capacity) {
                 staging.reset(new uint8_t[bytes]);
                 staging_capacity = bytes;
             }
-            const uint64_t offset = component_offset(entry, first);
-            if (scales && component_offset(entry, first + 1) == offset + data.size()) {
-                if (!read_exact(offset, staging.get(), bytes)) return false;
-            } else {
-                if (!data.empty() && !read_exact(offset, staging.get(), data.size())) return false;
-                if (extra && !read_exact(component_offset(entry, first + 1),
-                        staging.get() + data.size(), extra)) return false;
-            }
+            return staging.get();
+        };
+        auto upload = [&](Entry& entry, uint8_t first, int count, uint8_t* payload) {
+            ByteBuffer& data = component_buffer(entry, first);
+            ByteBuffer* scales = count == 2 ? &component_buffer(entry, first + 1) : nullptr;
+            const size_t extra = scales ? scales->size() : 0;
             cudaError_t status = cudaSuccess;
             const auto* tensor_source = first == 0 ? entry.gate_up : entry.down;
             if (tensor_source->resident_nvfp4_mma_layout) {
                 if (count != 2 || !scales) return false;
                 const auto& spec = tensor_source->spec;
                 const size_t block_bytes = static_cast<size_t>(spec.rows) * spec.groups_per_row;
-                mollm_cuda::Nvfp4Projection input{staging.get(), staging.get() + data.size(),
+                mollm_cuda::Nvfp4Projection input{payload, payload + data.size(),
                     nullptr, nullptr, nullptr,
                     (spec.flags & MappedFile::FLAG_NVFP4_Q8_PAIR) != 0};
                 status = mollm_cuda::launch_repack_nvfp4_mma(input, data.data(), scales->data(),
                     spec.rows, spec.cols, cudaStreamPerThread);
                 if (status == cudaSuccess)
                     status = cudaMemcpyAsync(scales->data() + block_bytes,
-                        staging.get() + data.size() + block_bytes,
+                        payload + data.size() + block_bytes,
                         static_cast<size_t>(spec.rows) * sizeof(float),
                         cudaMemcpyHostToDevice, cudaStreamPerThread);
             } else if (first == 0 && tensor_source->resident_nvfp4_gate_codes_kmajor) {
                 const auto& spec = tensor_source->spec;
                 mollm_cuda::Nvfp4Projection input{};
-                input.weight = staging.get();
+                input.weight = payload;
                 input.pair_layout = (spec.flags & MappedFile::FLAG_NVFP4_Q8_PAIR) != 0;
                 status = mollm_cuda::launch_repack_nvfp4_gate_codes(input, data.data(),
                     spec.rows, spec.cols, cudaStreamPerThread);
                 if(status==cudaSuccess&&tensor_source->resident_nvfp4_gate_scales_kmajor) {
                     const size_t block_bytes=size_t(spec.rows)*spec.groups_per_row;
                     if(count!=2||!scales||extra!=block_bytes+size_t(spec.rows)*sizeof(float))return false;
-                    input.block_scales=staging.get()+data.size();
+                    input.block_scales=payload+data.size();
                     status=mollm_cuda::launch_repack_nvfp4_gate_scales(input,scales->data(),
                         spec.rows,spec.cols,cudaStreamPerThread);
                     if(status==cudaSuccess)status=cudaMemcpyAsync(scales->data()+block_bytes,
-                        staging.get()+data.size()+block_bytes,size_t(spec.rows)*sizeof(float),
+                        payload+data.size()+block_bytes,size_t(spec.rows)*sizeof(float),
                         cudaMemcpyHostToDevice,cudaStreamPerThread);
                 } else if (status == cudaSuccess && extra)
-                    status = cudaMemcpyAsync(scales->data(), staging.get() + data.size(), extra,
+                    status = cudaMemcpyAsync(scales->data(), payload + data.size(), extra,
                         cudaMemcpyHostToDevice, cudaStreamPerThread);
             } else {
-                if (!data.empty()) status = cudaMemcpyAsync(data.data(), staging.get(),
+                if (!data.empty()) status = cudaMemcpyAsync(data.data(), payload,
                     data.size(), cudaMemcpyHostToDevice, cudaStreamPerThread);
                 if (status == cudaSuccess && extra) status = cudaMemcpyAsync(scales->data(),
-                    staging.get() + data.size(), extra, cudaMemcpyHostToDevice, cudaStreamPerThread);
+                    payload + data.size(), extra, cudaMemcpyHostToDevice, cudaStreamPerThread);
             }
             // The ready flag must not precede transfers on another worker's
             // PTDS stream, even when the pageable staging copy is asynchronous.
@@ -223,8 +226,23 @@ bool MoeSsdCache::read_job(const IoJob& job) {
             return true;
         };
         for (Entry* entry : job.entries) {
+            if (job.component == IoJob::ExpertPair) {
+                uint8_t* payload = reserve_staging(entry->bytes());
+                if (!read_exact(component_offset(*entry, 0), payload, entry->bytes()) ||
+                    !upload(*entry, 0, 2, payload) ||
+                    !upload(*entry, 2, 2, payload + entry->gate_up_data.size() +
+                                                 entry->gate_up_scales.size())) return false;
+                continue;
+            }
             const uint8_t first = job.component == 4 ? 0 : job.component == 5 ? 2 : job.component;
-            if (!read_components(*entry, first, job.component >= 4 ? 2 : 1)) return false;
+            const int count = job.component >= 4 ? 2 : 1;
+            const size_t bytes = component_buffer(*entry, first).size() +
+                (count == 2 ? component_buffer(*entry, first + 1).size() : 0);
+            if (!bytes) continue;
+            // Combined tensor jobs are queued only when its scales follow its codes.
+            uint8_t* payload = reserve_staging(bytes);
+            if (!read_exact(component_offset(*entry, first), payload, bytes) ||
+                !upload(*entry, first, count, payload)) return false;
         }
         return true;
     }
@@ -238,6 +256,36 @@ bool MoeSsdCache::read_job(const IoJob& job) {
                          std::strerror(errno));
         }
     };
+    if (job.component == IoJob::ExpertPair) {
+        Entry& entry = *job.entries.front();
+        const uint64_t offset = component_offset(entry, 0);
+#if !defined(__APPLE__)
+        ByteBuffer& gate = entry.gate_up_data;
+        if (entry.gate_up_scales.is_view) {
+            if (!read_buffer(gate, offset)) return false;
+            size_t position = gate.size();
+            for (uint8_t i = 1; i < 4; ++i) {
+                auto& part = component_buffer(entry, i);
+                part.point(gate.data() + position);
+                position += part.size();
+            }
+            lock_buffer(gate);
+            return true;
+        }
+#endif
+#if defined(__linux__)
+        if (entry.slot && entry.pool->stride == entry.bytes())
+            return read_exact(offset, entry.slot, entry.bytes());
+#endif
+        std::vector<mollm::ReadSegment> segments;
+        for (uint8_t i = 0; i < 4; ++i) {
+            auto& part = component_buffer(entry, i);
+            segments.push_back({part.data(), part.size()});
+        }
+        if (!transport_->read_segments(offset, segments)) return false;
+        for (uint8_t i = 0; i < 4; ++i) lock_buffer(component_buffer(entry, i));
+        return true;
+    }
     if (job.component == 4 || job.component == 5) {
         Entry& entry = *job.entries.front();
         auto read_tensor = [&](uint8_t data_component,
@@ -361,7 +409,8 @@ void MoeSsdCache::io_worker_main(int worker_index) {
         std::string trace_args;
         if (mollm_trace::enabled() && !job.entries.empty()) {
             const Entry& first = *job.entries.front();
-            const char* component = job.component == 4 ? "gate_tensor"
+            const char* component = job.component == IoJob::ExpertPair ? "expert_pair"
+                                  : job.component == 4 ? "gate_tensor"
                                   : job.component == 5 ? "down_tensor"
                                   : job.component == 0 ? "gate_data"
                                   : job.component == 1 ? "gate_scales"

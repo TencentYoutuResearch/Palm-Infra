@@ -262,6 +262,10 @@ python3 models/converter.py \
     --ssd-cache-mb 16384 --ssd-io-workers 8 --threads 4
 ```
 
+New packages use the `expert_pair_v2` layout. Each expert's gate/up, down, and
+quantization scales occupy one contiguous range for SSD cache misses and
+`--offload-ple` resident loading. The runtime also accepts older NVFP4 packages.
+
 Supported `config.json` model types:
 
 | `model_type` | Supported models |

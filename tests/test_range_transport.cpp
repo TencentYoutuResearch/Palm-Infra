@@ -222,6 +222,30 @@ int main() {
                 check(direct->direct_reads() == before_fp4 + 4 && direct->cached_reads() == cached_before,
                       "an NVFP4 expert costs two direct reads");
             }
+
+            // The v2 storage lays out all four components at one offset even
+            // for unaligned starts. Verify eviction and reuse of the same slot.
+            fp4_down.data_offset = fp4_gate.scales_offset + fp4_gate.scales_bytes;
+            fp4_down.scales_offset = fp4_down.data_offset + fp4_down.data_bytes;
+            const size_t pair_size = 2 * (fp4_gate.data_bytes + fp4_gate.scales_bytes);
+            fp4_gate.expert_stride = fp4_down.expert_stride = pair_size;
+            MoeSsdCache packed;
+            const bool opened = packed.open(direct, pair_size, 1) &&
+                packed.add_source(fp4_gate) && packed.add_source(fp4_down);
+            check(opened, "register packed NVFP4 expert pair");
+            const uint64_t before_pair = direct->direct_reads();
+            for (int expert : {1, 0, 1}) {
+                ExpertLease lease;
+                const auto* bytes = large.data() + fp4_gate.data_file_offset(expert);
+                check(opened && packed.borrow(packed.find_source("fg"), packed.find_source("fd"), expert, lease) &&
+                      !std::memcmp(lease.gate_up.data, bytes, fp4_gate.data_bytes) &&
+                      !std::memcmp(lease.gate_up.nvfp4_scales, bytes + fp4_gate.data_bytes, fp4_gate.scales_bytes) &&
+                      !std::memcmp(lease.down.data, bytes + pair_size / 2, fp4_down.data_bytes) &&
+                      !std::memcmp(lease.down.nvfp4_scales, bytes + pair_size / 2 + fp4_down.data_bytes,
+                                   fp4_down.scales_bytes), "recycled slot contains the complete expert");
+            }
+            check(direct->direct_reads() == before_pair + 3 && direct->cached_reads() == cached_before,
+                  "one direct device read per packed expert miss");
         }
         unlink(local.c_str());
     }

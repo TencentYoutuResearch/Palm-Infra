@@ -252,6 +252,10 @@ python3 models/converter.py \
     --ssd-cache-mb 16384 --ssd-io-workers 8 --threads 4
 ```
 
+新包采用 `expert_pair_v2` 布局。每个 expert 的 gate/up、down 及各自的量化 scales
+在包内连续，SSD 缓存缺失和 `--offload-ple` 常驻加载都能按整个 expert 读取。
+同一推理入口也可加载旧布局的 NVFP4 包。
+
 支持的 `config.json` 模型类型：
 
 | `model_type` | 支持的模型 |

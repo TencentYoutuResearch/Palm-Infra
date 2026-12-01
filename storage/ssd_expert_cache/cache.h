@@ -369,12 +369,11 @@ private:
         // excludes mutex contention and can overlap I/O completion races.
         uint64_t acquires_waited = 0;
     };
-    // A job reads one component (gate/down data or scales) for a small window
-    // of experts. Interleaved packages keep data and scales adjacent on disk,
-    // but independent component jobs expose enough parallelism to the I/O
-    // workers and let the first expert become consumable sooner.
+    // Components 0..3 read individual buffers, 4..5 read one projection
+    // with its scales, and ExpertPair loads all four from one package range.
     struct IoJob {
         std::vector<Entry*> entries;
+        static constexpr uint8_t ExpertPair = 6;
         uint8_t component = 0;
         uint64_t trace_id = 0;
         bool speculative = false;
@@ -413,6 +412,7 @@ private:
                                      const Entry* current, VictimKey current_key) const;
     static ByteBuffer& component_buffer(Entry& entry, uint8_t component);
     static const ByteBuffer& component_buffer(const Entry& entry, uint8_t component);
+    static bool has_contiguous_pair(const Entry& entry);
     static uint64_t component_offset(const Entry& entry, uint8_t component);
     void enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
                                     bool low_priority = false);

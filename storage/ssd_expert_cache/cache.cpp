@@ -994,6 +994,14 @@ MoeSsdCache::Entry* MoeSsdCache::reserve_entry_locked(
             !entry->gate_up_scales.resize_in_arena(gate_up->spec.scales_bytes, resident_arena_) ||
             !entry->down_data.resize_in_arena(down->spec.data_bytes, resident_arena_) ||
             !entry->down_scales.resize_in_arena(down->spec.scales_bytes, resident_arena_)) return nullptr;
+#if !defined(__APPLE__)
+    } else if (has_contiguous_pair(*entry)) {
+        const size_t tail = required - gate_up->spec.data_bytes;
+        entry->gate_up_data.resize(gate_up->spec.data_bytes, tail);
+        entry->gate_up_scales.resize_as_view(gate_up->spec.scales_bytes);
+        entry->down_data.resize_as_view(down->spec.data_bytes);
+        entry->down_scales.resize_as_view(down->spec.scales_bytes);
+#endif
     } else {
         const auto scales_follow_data = [&](const MoeSsdTensorSpec& spec) {
             return spec.precision == Precision::NVFP4 && spec.data_bytes && spec.scales_bytes &&

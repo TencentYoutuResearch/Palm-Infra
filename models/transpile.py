@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import struct
+import copy
 import os
 import subprocess
 import tempfile
@@ -1875,8 +1876,13 @@ class StreamedWeight:
             self._copy_ranges(output, self.scale_ranges)
             return
 
+        for ranges in self.expert_payloads():
+            self._copy_ranges(output, ranges)
+
+    def expert_payloads(self):
+        """Yield the source ranges for each expert's codes and scales in order."""
         count = self.expert_interleave_count
-        if self.data_size % count or self.scales_size % count:
+        if count <= 0 or self.data_size % count or self.scales_size % count:
             raise ValueError("expert-interleaved weight is not expert-aligned")
 
         def split_ranges(ranges: Sequence[WeightByteRange],
@@ -1914,8 +1920,7 @@ class StreamedWeight:
         data_groups = split_ranges(self.data_ranges, self.data_size // count)
         scale_groups = split_ranges(self.scale_ranges, self.scales_size // count)
         for expert in range(count):
-            self._copy_ranges(output, data_groups[expert])
-            self._copy_ranges(output, scale_groups[expert])
+            yield data_groups[expert] + scale_groups[expert]
 
 
 def _write_weight_file(path: str, data: np.ndarray,
@@ -2154,7 +2159,8 @@ def _augment_moe_expert_storage(meta: dict,
             ref = spec.get("weight")
             if ref not in weight_files and ref and not ref.startswith("./"):
                 ref = f"./{ref}"
-            if (not ref or ref not in weight_files or
+            storage_ref = layer.get("storage_weight", ref)
+            if (not ref or storage_ref not in weight_files or
                     (ref not in weight_paths and
                      (weight_headers is None or ref not in weight_headers))):
                 raise KeyError(f"MoE expert metadata references unknown weight: {spec.get('weight')}")
@@ -2164,7 +2170,7 @@ def _augment_moe_expert_storage(meta: dict,
                 if weight_headers is not None and ref in weight_headers
                 else _read_weight_header(weight_paths[ref])
             )
-            weight_offset, weight_size = weight_files[ref]
+            weight_offset, weight_size = weight_files[storage_ref]
             input_ref = spec.get("input_scales_weight")
             if input_ref:
                 if input_ref not in weight_files or weight_headers is None or input_ref not in weight_headers:
@@ -2241,6 +2247,13 @@ def _augment_moe_expert_storage(meta: dict,
             spec["expert_scales_bytes"] = scales_per_expert
             if is_interleaved:
                 spec["expert_stride"] = data_per_expert + scales_per_expert
+        if "storage_weight" in layer:
+            gate, down = layer["gate_up"], layer["down"]
+            gate_bytes = gate["expert_stride"]
+            stride = gate_bytes + down["expert_stride"]
+            down["data_offset"] = gate["data_offset"] + gate_bytes
+            down["scales_offset"] = down["data_offset"] + down["expert_data_bytes"]
+            gate["expert_stride"] = down["expert_stride"] = stride
 
 
 def save_package(output_path: str,
@@ -2299,7 +2312,33 @@ def save_package(output_path: str,
         # loader and aligned like the old heap sidecar used by its hot kernel.
         weight_entries = []  # (path-or-StreamedWeight, size, offset)
         weights_len = 0
-        streamed_weights = streamed_weights or {}
+        streamed_weights = dict(streamed_weights or {})
+        meta = dict(metadata)
+        storage = meta.get("moe_expert_storage", {})
+        paired_refs = {}
+        if isinstance(storage, dict) and storage.get("layout") == "expert_pair_v2":
+            storage = meta["moe_expert_storage"] = copy.deepcopy(storage)
+            for layer in storage["layers"]:
+                refs = [layer[key]["weight"] for key in ("gate_up", "down")]
+                weights = [streamed_weights[ref] for ref in refs]
+                count = layer["num_experts"]
+                if any(w.precision != Precision.NVFP4 or w.expert_interleave_count != count
+                       or not w.scales_size for w in weights):
+                    raise ValueError("expert_pair_v2 requires interleaved NVFP4 projections")
+                physical = f"./expert_pairs_layer_{layer['layer']}.weights"
+                if physical in streamed_weights or refs[0] == refs[1] or any(ref in paired_refs for ref in refs):
+                    raise ValueError("duplicate packed expert weight")
+                gate, down = weights
+                ranges = []
+                for gate_ranges, down_ranges in zip(gate.expert_payloads(), down.expert_payloads()):
+                    ranges.extend(gate_ranges)
+                    ranges.extend(down_ranges)
+                size = sum(r.written_size for r in ranges)
+                streamed_weights[physical] = StreamedWeight(Precision.RAW_U8, (size,), ranges)
+                layer["storage_weight"] = physical
+                for ref, w in zip(refs, weights):
+                    paired_refs[ref] = physical
+                    weight_headers[ref] = w.header()
 
         graphs = [g_prefill, g_decode]
         if g_vision is not None:
@@ -2313,6 +2352,7 @@ def save_package(output_path: str,
                 ref = node.params_str[0]
                 if ref.startswith('#') or ref == "__inline_const__":
                     continue
+                ref = paired_refs.get(ref, ref)
                 if ref in weight_files:
                     continue
                 if ref in streamed_weights:
@@ -2349,7 +2389,6 @@ def save_package(output_path: str,
                 weight_headers[ref] = header
 
         # Step 4: build metadata
-        meta = dict(metadata)
         meta["weights"] = weight_files
         if any(int(header["precision"]) == int(Precision.INT4)
                for header in weight_headers.values()):

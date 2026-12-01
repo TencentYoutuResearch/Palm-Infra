@@ -527,6 +527,13 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                 std::fprintf(stderr, "Engine: --offload-ple requires a package with PLE weights\n");
                 return false;
             }
+            const auto expert_storage = meta.find("moe_expert_storage");
+            const bool paired_experts = expert_storage != meta.end() && expert_storage->is_object() &&
+                expert_storage->value("layout", std::string()) == "expert_pair_v2";
+            if (paired_experts && !cfg_.moe_ssd_cache_bytes && !cfg_.offload_ple) {
+                std::fprintf(stderr, "Engine: packed NVFP4 experts require --ssd-cache-mb or --offload-ple\n");
+                return false;
+            }
             if (cfg_.moe_ssd_cache_bytes != 0 ||
                 (cfg_.offload_ple && meta.contains("moe_expert_storage"))) {
                 auto storage_it = meta.find("moe_expert_storage");
@@ -582,6 +589,23 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     int layer_index = layer.value("layer", -1);
                     int num_experts = layer.value(
                         "num_experts", storage_it->value("num_experts", 0));
+                    uint64_t pair_offset = 0, pair_size = 0, pair_stride = 0;
+                    uint64_t next_component = sizeof(MappedFile::Header);
+                    if (paired_experts) {
+                        auto it = package_weight_map_.find(layer.value("storage_weight", std::string()));
+                        if (it == package_weight_map_.end() || num_experts <= 0 ||
+                            it->second.second <= sizeof(MappedFile::Header)) return false;
+                        pair_offset = it->second.first;
+                        pair_size = it->second.second;
+                        MappedFile::Header h{};
+                        if (!read_exact_at(package_file.get(), ph.w_off + pair_offset, &h, sizeof(h),
+                                           "expert pair header") || h.magic != MappedFile::MAGIC ||
+                            h.precision != static_cast<uint32_t>(Precision::RAW_U8) || h.flags != 0 ||
+                            h.ndim != 1 || h.shape[0] != h.data_size || h.scales_size != 0 ||
+                            h.data_offset != sizeof(h) || h.data_size != pair_size - sizeof(h) ||
+                            h.data_size % num_experts != 0) return false;
+                        pair_stride = h.data_size / num_experts;
+                    }
                     for (const char* name : {"gate_up", "down"}) {
                         if (!layer.contains(name) || !layer[name].is_object()) {
                             fprintf(stderr,
@@ -613,6 +637,14 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                             item.value("expert_scales_bytes", uint64_t{0});
                         uint64_t expert_stride =
                             item.value("expert_stride", uint64_t{0});
+                        if (paired_experts &&
+                            (spec.precision != Precision::NVFP4 || weight_offset != pair_offset ||
+                             item.value("weight_size", uint64_t{0}) != pair_size ||
+                             expert_stride != pair_stride || data_offset != next_component ||
+                             !checked_add(data_offset, data_bytes, next_component) ||
+                             scales_offset != next_component ||
+                             !checked_add(scales_offset, scales_bytes, next_component)))
+                            return false;
                         uint64_t all_data = 0;
                         uint64_t all_scales = 0;
                         uint64_t data_span = 0;
@@ -727,6 +759,8 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                             return false;
                         ++source_count;
                     }
+                    if (paired_experts && next_component - sizeof(MappedFile::Header) != pair_stride)
+                        return false;
                 }
                 if (source_count == 0) {
                     fprintf(

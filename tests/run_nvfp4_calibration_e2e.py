@@ -65,6 +65,24 @@ def main():
             bad_paths.append(str(path))
         subprocess.run([sys.argv[1], "--nvfp4-calibration", str(valid), *bad_paths], check=True)
 
+        # A paired blob is bounds-checked against its own XMAP allocation.
+        metadata["moe_expert_storage"].update(version=2, layout="expert_pair_v2")
+        for name in ("gate_up", "down"):
+            streamed[layer[name]["weight"]].expert_interleave_count = 1
+        paired = root / "paired.mollm"
+        save_package(str(paired), pf, dc, str(root), metadata, streamed_weights=streamed)
+        payload = paired.read_bytes()
+        header = struct.unpack("<II15Q", payload[:128])
+        meta = json.loads(payload[header[2]:header[2] + header[3]])
+        pair = meta["moe_expert_storage"]["layers"][0]
+        start = header[12] + meta["weights"][pair["storage_weight"]][0]
+        bad = bytearray(payload)
+        struct.pack_into("<Q", bad, start + 56, pair["gate_up"]["expert_stride"] - 1)
+        truncated = root / "bad-pair-size.mollm"
+        truncated.write_bytes(bad)
+        subprocess.run([sys.argv[1], "--nvfp4-calibration", str(paired), str(truncated)], check=True)
+
+
 
 if __name__ == "__main__":
     main()

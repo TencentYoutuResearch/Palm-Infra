@@ -146,6 +146,40 @@ def main():
                 expert * data_per_expert:(expert + 1) * data_per_expert]
         assert payload == expected
 
+        # Codes, block scales and row scales remain byte-exact after pairing
+        # two logical projections in one physical XMAP blob.
+        g = GraphBuilder()
+        layer = {"layer": 0, "num_experts": 2}
+        streams = {}
+        expected_pairs = [bytearray(), bytearray()]
+        for key, rows, marker in (("gate_up", 8, 0x11), ("down", 4, 0x22)):
+            ref = f"./{key}.weights"
+            g.weight(ref, (2 * rows, 32), Precision.NVFP4)
+            layer[key] = {"weight": ref, "rows_per_expert": rows, "cols": 32}
+            d, s = rows * 16, rows * 6
+            raw = Path(tmp) / (key + ".bin")
+            codes = [bytes([marker + i]) * d for i in range(2)]
+            scales = [bytes([marker + 2 + i]) * s for i in range(2)]
+            raw.write_bytes(b"".join(codes + scales))
+            streams[ref] = StreamedWeight(Precision.NVFP4, (2 * rows, 32),
+                [WeightByteRange(str(raw), 0, 2*d)], [WeightByteRange(str(raw), 2*d, 2*s)],
+                group_size=16, num_groups=4*rows, expert_interleave_count=2)
+            for i in range(2):
+                expected_pairs[i].extend(codes[i] + scales[i])
+        save_package(package_path, g, g, str(weights_dir),
+                     {"moe_expert_storage": {"version": 2, "layout": "expert_pair_v2",
+                                              "num_experts": 2, "layers": [layer]}},
+                     streamed_weights=streams)
+        meta = read_package_metadata(package_path)
+        layer = meta["moe_expert_storage"]["layers"][0]
+        assert set(meta["weights"]) == {layer["storage_weight"]}
+        gate, down = layer["gate_up"], layer["down"]
+        assert gate["expert_stride"] == down["expert_stride"] == len(expected_pairs[0])
+        assert down["data_offset"] == gate["scales_offset"] + gate["expert_scales_bytes"]
+        with open(package_path, "rb") as package:
+            package.seek(read_package_weights_offset(package_path) + gate["weight_offset"] + gate["data_offset"])
+            assert package.read() == b"".join(expected_pairs)
+
     print("MoE expert storage metadata tests passed")
 
 

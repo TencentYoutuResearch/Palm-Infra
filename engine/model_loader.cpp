@@ -761,32 +761,32 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
             auto pit = package_weight_map_.find(wref);
             if (pit == package_weight_map_.end())
                 pit = package_weight_map_.find(wpath);
+            const MoeSsdTensorSource* ssd_source = nullptr;
+            if (moe_ssd_cache_) {
+                ssd_source = moe_ssd_cache_->find_source(wref);
+                if (!ssd_source)
+                    ssd_source = moe_ssd_cache_->find_source(wpath);
+            }
+            if (ssd_source) {
+                if (node.out_shape[0] != (int64_t)ssd_source->spec.rows *
+                                             ssd_source->spec.num_experts ||
+                    node.out_shape[1] != ssd_source->spec.cols) {
+                    fprintf(stderr,
+                            "Engine: MoE SSD shape mismatch for %s\n",
+                            wref.c_str());
+                    return false;
+                }
+                setup_weight(nullptr, ssd_source->spec.precision);
+                t.moe_ssd_source = ssd_source;
+                t.group_size = ssd_source->spec.group_size;
+                t.groups_per_row = ssd_source->spec.groups_per_row;
+                t.num_groups = static_cast<uint32_t>(node.out_shape[0]) *
+                               ssd_source->spec.groups_per_row;
+                // Do not set data/scales or invoke load-time packing: that
+                // would fault or duplicate every routed expert tensor.
+                continue;
+            }
             if (pit != package_weight_map_.end()) {
-                const MoeSsdTensorSource* ssd_source = nullptr;
-                if (moe_ssd_cache_) {
-                    ssd_source = moe_ssd_cache_->find_source(wref);
-                    if (!ssd_source)
-                        ssd_source = moe_ssd_cache_->find_source(wpath);
-                }
-                if (ssd_source) {
-                    if (node.out_shape[0] != (int64_t)ssd_source->spec.rows *
-                                                 ssd_source->spec.num_experts ||
-                        node.out_shape[1] != ssd_source->spec.cols) {
-                        fprintf(stderr,
-                                "Engine: MoE SSD shape mismatch for %s\n",
-                                wref.c_str());
-                        return false;
-                    }
-                    setup_weight(nullptr, ssd_source->spec.precision);
-                    t.moe_ssd_source = ssd_source;
-                    t.group_size = ssd_source->spec.group_size;
-                    t.groups_per_row = ssd_source->spec.groups_per_row;
-                    t.num_groups = static_cast<uint32_t>(node.out_shape[0]) *
-                                   ssd_source->spec.groups_per_row;
-                    // Do not set data/scales or invoke load-time packing: that
-                    // would fault or duplicate every routed expert tensor.
-                    continue;
-                }
                 const uint8_t* blob =
                     package_weights_base_ + pit->second.first;
                 MappedFile::Header weight_header;

@@ -129,7 +129,14 @@ def audit(path):
     for layer in metadata['moe_expert_storage']['layers']:
         for projection in ('gate_up', 'down'):
             entry = layer[projection]
-            expert_sizes[entry['weight']] = entry['expert_data_bytes'] + entry['expert_scales_bytes']
+            per_expert = entry['expert_data_bytes'] + entry['expert_scales_bytes']
+            expert_sizes[entry['weight']] = per_expert
+            if 'storage_weight' in layer:
+                if layer['storage_weight'] not in weights:
+                    raise ValueError('missing expert pair blob')
+                size = per_expert * layer['num_experts']
+                weights[entry['weight']] = dict(bytes=size, stored_bytes=size,
+                                                shape=entry['shape'], precision=entry['precision'])
     groups = defaultdict(lambda: dict(calls=0, bytes=0, associated_storage_bytes=0))
     details = []
     counted_names = set()
