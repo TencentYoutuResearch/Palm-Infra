@@ -228,6 +228,7 @@ private:
         Queue(std::shared_ptr<RoceTransport> wire, size_t depth)
             : wire_(std::move(wire)), depth_(std::min<size_t>(depth, 2)) {}
         size_t max_depth() const override { return depth_; }
+        bool prefers_active_decode() const override { return true; }
         ~Queue() override { while (count_) wait(); }
 
         bool submit(size_t id, uint64_t off, void* dst, size_t bytes) override {

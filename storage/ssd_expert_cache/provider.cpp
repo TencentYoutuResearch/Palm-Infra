@@ -198,7 +198,9 @@ std::vector<int> MoeSsdCache::ReadyQueue::next_ids(bool wait) {
     if (wait && ready.empty() && loading && !read_failed) {
         const auto start = std::chrono::steady_clock::now();
         mollm_trace::ScopedEvent event("ssd", "wait_ready_batch");
-        cache.ready_cv_.wait(lock, [&] { return !ready.empty() || !loading || read_failed; });
+        cache.wait_for_queue(lock, cache.ready_cv_, cache.poll_decode_ready_, generation, [&] {
+            return !ready.empty() || !loading || read_failed;
+        });
         cache.layer_stats_[gate_->layer].acquire_wait_ns +=
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();

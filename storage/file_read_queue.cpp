@@ -27,6 +27,7 @@ class FileRangeTransport::DirectReadQueue final : public RangeReadQueue {
     std::vector<FinishedRead> ready_;
     aio_context_t ctx_ = 0;
     size_t outstanding_ = 0;
+    uint64_t native_full_reads_ = 0;
 
     void destroy_context() {
         if (!ctx_) return;
@@ -47,8 +48,12 @@ public:
         ready_.reserve(depth);
     }
     bool open() { return syscall(SYS_io_setup, unsigned(slots_.size()), &ctx_) == 0; }
+    bool supports_worker_decode_poll() const override { return true; }
     ~DirectReadQueue() override {
         while (outstanding_) wait();
+        if (ctx_)
+            std::fprintf(stderr, "range transport: native AIO full reads=%llu\n",
+                         static_cast<unsigned long long>(native_full_reads_));
         destroy_context();
     }
 
@@ -80,16 +85,28 @@ public:
     }
 
     Completion wait() override {
+        static const std::atomic<bool> blocking{false};
+        return wait_for_completion(blocking);
+    }
+
+    Completion wait_for_completion(const std::atomic<bool>& poll) override {
         if (ready_.empty()) {
             io_event event{};
             long rc;
-            do { rc = syscall(SYS_io_getevents, ctx_, 1, 1, &event, nullptr); } while (rc < 0 && errno == EINTR);
+            do {
+                // min_nr=0 reaps an available completion without sleeping.
+                // Recheck the scope so pending reads can drain with a blocking
+                // wait after generation ends or the cache begins shutting down.
+                const long minimum = poll.load(std::memory_order_relaxed) ? 0 : 1;
+                rc = syscall(SYS_io_getevents, ctx_, minimum, 1L, &event, nullptr);
+            } while (rc == 0 || (rc < 0 && errno == EINTR));
             if (rc == 1) {
                 const size_t slot = event.data;
                 const auto& op = slots_[slot].op;
                 const size_t expected = std::min<uint64_t>(op.aio_nbytes, file_->size_ - op.aio_offset);
                 const size_t got = event.res > 0 ? size_t(event.res) : 0;
                 ReadResult result{event.res >= 0 && !event.res2 && got == expected, got, got};
+                if (result.ok) ++native_full_reads_;
                 if (!event.res2 && got && got < expected && got % kDirectAlignment == 0) {
                     auto rest = file_->read_direct(op.aio_offset + got,
                         reinterpret_cast<uint8_t*>(op.aio_buf) + got, op.aio_nbytes - got);

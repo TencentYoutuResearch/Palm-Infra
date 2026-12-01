@@ -17,10 +17,14 @@ parser.add_argument("--cache-mib", type=int, default=4096)
 parser.add_argument("--tokens", type=int, default=8)
 parser.add_argument("--paths", type=int, choices=[1,2], default=1)
 parser.add_argument("--workers", type=int)
+parser.add_argument("--no-expert-decode-poll", action="store_true",
+                    help="block on expert queues instead of polling during CUDA decode")
 parser.add_argument("--repeat", type=int, default=1)
 args = parser.parse_args()
 env = os.environ.copy()
 env.pop("MOLLM_ROCE_DUAL", None)
+if args.no_expert_decode_poll:
+    env["MOLLM_ROCE_DISABLE_DECODE_POLL"] = "1"
 if args.paths == 2:
     env["MOLLM_ROCE_DUAL"] = "1"
 ssh = ["ssh","-T","-o","BatchMode=yes",os.environ["ROCE_SSH_HOST"]]

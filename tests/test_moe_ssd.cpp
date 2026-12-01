@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <string>
 #include <vector>
@@ -86,6 +88,57 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
 };
+
+// Advertise the queued transport policy while letting FP16 reads use the
+// existing blocking fallback. PausedReads controls publication and failure.
+class ActiveQueueReads final : public PausedReads {
+    class Queue final : public mollm::RangeReadQueue {
+        bool prefers_active_decode() const noexcept override { return true; }
+        bool submit(size_t, uint64_t, void*, size_t) override { return false; }
+        Completion wait() override { std::abort(); }
+    };
+public:
+    std::unique_ptr<mollm::RangeReadQueue> open_read_queue(size_t) override {
+        return std::make_unique<Queue>();
+    }
+};
+
+void test_active_decode_wait() {
+    auto transport = std::make_shared<ActiveQueueReads>();
+    MoeSsdCache cache;
+    check(cache.open(transport, 24, 2, false, false, true), "open active decode cache");
+    check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
+          "register active decode sources");
+    auto* gate = cache.find_source("g");
+    auto* down = cache.find_source("d");
+
+    // Retire an inner scope, then an outer scope with a read still in flight.
+    // The blocked consumer must eventually receive the completion in both modes.
+    for (int id : {0, 1}) {
+        std::optional<ExpertDecodeScope> generation(std::in_place, &cache);
+        { ExpertDecodeScope step(&cache); }
+        check(!cache.open(transport, 24, 2, false, false, true),
+              "ending a nested decode leaves the generation scope active");
+        transport->pause(true);
+        transport->fail_reads(id == 1);
+        check(cache.request_many(gate, down, {id}), "submit during active decode");
+        auto queue = cache.ready_queue(gate, down, {id});
+        check(wait_until([&] { return transport->stats().inflight != 0; }),
+              "worker took first active decode request");
+        auto pending = std::async(std::launch::async, [&] { return queue->take(true); });
+        check(pending.wait_for(std::chrono::milliseconds(5)) == std::future_status::timeout,
+              "active decode waits for actual completion");
+        if (id == 0) generation.reset();
+        transport->pause(false);
+        auto batch = pending.get();
+        if (id == 0) {
+            check(batch.experts == std::vector<int>{0}, "parking preserves an in-flight read");
+        } else {
+            check(batch.status == ExpertBatchStatus::Failed, "failed completion releases polling consumer");
+            generation.reset();
+        }
+    }
+}
 
 void test_ready_queue() {
     auto transport = std::make_shared<PausedReads>();
@@ -352,6 +405,7 @@ void test_aligned_reads() {
 
 int main() {
     test_ready_queue();
+    test_active_decode_wait();
 #if defined(__linux__)
     test_demand_slots();
 #endif

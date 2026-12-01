@@ -133,6 +133,7 @@ void MoeSsdCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
             }
         }
     }
+    io_generation_.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Fill one cache buffer with the payload at offset. A direct-capable buffer
@@ -385,7 +386,11 @@ bool MoeSsdCache::read_job(const IoJob& job) {
 
 bool MoeSsdCache::take_io_job(IoJob& job, bool wait) {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (wait) io_cv_.wait(lock, [&] { return stop_io_ || !io_jobs_.empty() || !low_priority_io_jobs_.empty(); });
+    if (wait) {
+        wait_for_queue(lock, io_cv_, poll_decode_io_, io_generation_, [&] {
+            return stop_io_ || !io_jobs_.empty() || !low_priority_io_jobs_.empty();
+        });
+    }
     auto& jobs = io_jobs_.empty() ? low_priority_io_jobs_ : io_jobs_;
     if (jobs.empty()) return false;
     job = std::move(jobs.front());
@@ -433,6 +438,7 @@ void MoeSsdCache::complete_io_job(const IoJob& job, bool ok, int slot) {
                         --queue->loading;
                         if (entry->is_ready()) queue->ready.push_back(entry->expert);
                         else queue->read_failed = true;
+                        queue->generation.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
                 entry->waiters.clear();
@@ -501,7 +507,7 @@ void MoeSsdCache::io_worker_main(int worker_index) {
             continue;
         }
         if (!in_flight) return;  // Stopping with both queues empty.
-        const auto done = read_queue_->wait();
+        const auto done = read_queue_->wait_for_completion(poll_decode_io_);
         auto& completed = pending[done.slot];
 #if !defined(__APPLE__)
         if (done.ok) {

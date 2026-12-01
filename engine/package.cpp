@@ -544,7 +544,8 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                                     "MoE expert storage metadata\n");
                     return false;
                 }
-                auto cache = std::make_unique<MoeSsdCache>();
+                auto cache = std::make_unique<MoeSsdCache>(cfg_.device == Device::CUDA &&
+                    cfg_.moe_expert_decode_poll && cfg_.moe_ssd_io_decode_poll);
                 // Full-Metal decode uses this host cache only for short CPU
                 // prefill and for carrying expert-source metadata. Giving it
                 // the full Metal arena budget temporarily doubles residency:

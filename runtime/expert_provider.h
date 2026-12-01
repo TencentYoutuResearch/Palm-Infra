@@ -68,6 +68,10 @@ private:
 class ExpertProvider {
 public:
     virtual ~ExpertProvider() = default;
+    // Scopes may nest, e.g. an individual token step within a generation.
+    virtual void begin_active_decode() {}
+    virtual void end_active_decode() {}
+
     // Replaces any existing lease. A successful borrow pins both weight views.
     // wait=false only borrows an already-ready pair and never queues/waits for I/O.
     virtual bool borrow(const ExpertSource*, const ExpertSource*, int expert,
@@ -95,6 +99,22 @@ public:
 protected:
     friend class ExpertLease;
     virtual void release_lease(void* token) noexcept = 0;
+};
+
+// The provider must outlive the scope, as for borrowed expert leases.
+class ExpertDecodeScope {
+public:
+    explicit ExpertDecodeScope(ExpertProvider* provider = nullptr) : provider_(provider) {
+        if (provider_) provider_->begin_active_decode();
+    }
+    ~ExpertDecodeScope() {
+        if (provider_) provider_->end_active_decode();
+    }
+    ExpertDecodeScope(const ExpertDecodeScope&) = delete;
+    ExpertDecodeScope& operator=(const ExpertDecodeScope&) = delete;
+
+private:
+    ExpertProvider* provider_;
 };
 
 inline void ExpertLease::reset() noexcept {

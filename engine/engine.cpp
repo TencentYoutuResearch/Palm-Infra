@@ -1568,6 +1568,7 @@ int LLMEngine::prefill_chunk(const std::vector<int>& token_ids, int past) {
 
 int LLMEngine::decode(int token_id) {
     mollm_trace::ScopedEvent trace_decode("inference", "decode");
+    auto expert_decode = scoped_expert_decode();
     if (past_len_ >= cfg_.n_ctx) {
         fprintf(stderr,
                 "decode: context full (past=%d >= n_ctx=%d). Use /reset.\n",
@@ -1675,6 +1676,7 @@ bool LLMEngine::speculative_decode(int token_id,
         cfg_.mtp_draft_tokens, cfg_.n_ctx - past_len_ - 1,
         std::max(0, max_output_tokens - 1)});
     mollm_trace::ScopedEvent trace_mtp("inference", "mtp_speculative_step");
+    auto expert_decode = scoped_expert_decode();
     using MtpClock = std::chrono::steady_clock;
     const auto step_start = MtpClock::now();
     ++mtp_stats_.steps;
@@ -1986,6 +1988,7 @@ bool LLMEngine::speculative_decode(int token_id,
 
 Tensor LLMEngine::decode_hidden(int token_id) {
     mollm_trace::ScopedEvent trace_decode("inference", "decode_hidden");
+    auto expert_decode = scoped_expert_decode();
     if (past_len_ >= cfg_.n_ctx) {
         fprintf(stderr,
                 "decode_hidden: context full (past=%d >= n_ctx=%d). "

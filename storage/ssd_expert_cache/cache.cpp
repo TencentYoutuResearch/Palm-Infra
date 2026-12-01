@@ -102,10 +102,31 @@ size_t saturating_multiply(size_t value, size_t count) {
 
 }  // namespace
 
-MoeSsdCache::MoeSsdCache() = default;
+MoeSsdCache::MoeSsdCache(bool poll_file_worker) : poll_file_worker_(poll_file_worker) {}
 
 MoeSsdCache::~MoeSsdCache() {
     stop_io_workers();
+}
+
+void MoeSsdCache::begin_active_decode() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (++active_decodes_ != 1 || fully_resident_ || !read_queue_) return;
+        const bool poll_ready = read_queue_->prefers_active_decode();
+        if (!poll_ready && !(poll_file_worker_ && read_queue_->supports_worker_decode_poll())) return;
+        poll_decode_io_.store(true, std::memory_order_relaxed);
+        poll_decode_ready_.store(poll_ready, std::memory_order_relaxed);
+    }
+    io_cv_.notify_one();
+    if (poll_decode_ready_.load(std::memory_order_relaxed)) ready_cv_.notify_all();
+}
+
+void MoeSsdCache::end_active_decode() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--active_decodes_ == 0) {
+        poll_decode_io_.store(false, std::memory_order_relaxed);
+        poll_decode_ready_.store(false, std::memory_order_relaxed);
+    }
 }
 
 bool MoeSsdCache::clear_resident() {
@@ -142,6 +163,8 @@ void MoeSsdCache::stop_io_workers() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_io_ = true;
+        poll_decode_io_.store(false, std::memory_order_relaxed);
+        poll_decode_ready_.store(false, std::memory_order_relaxed);
     }
     io_cv_.notify_all();
     cross_layer_cv_.notify_all();
@@ -182,6 +205,7 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
     // requests. Do not invalidate any already-issued expert leases.
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (active_decodes_) return false;
         for (const auto& entry : entries_)
             if (entry->pins != 0) return false;
     }
@@ -240,6 +264,8 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
     if (read_queue_)
         std::fprintf(stderr, "MoE SSD: %s read queue, one submitter, depth=%zu\n",
                      transport_->direct_alignment() ? "direct" : "range", std::min(size_t(io_workers), read_queue_->max_depth()));
+    if (read_queue_ && read_queue_->supports_worker_decode_poll())
+        std::fprintf(stderr, "MoE SSD: decode polling: %s\n", poll_file_worker_ ? "I/O worker only" : "disabled");
     io_workers_.reserve(static_cast<size_t>(worker_threads));
     for (int i = 0; i < worker_threads; i++) {
         io_workers_.emplace_back(&MoeSsdCache::io_worker_main, this, i);

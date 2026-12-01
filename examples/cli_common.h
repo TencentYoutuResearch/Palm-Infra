@@ -59,6 +59,8 @@ struct CliCommonOptions {
     // bench output format: "kv" (default, machine-parseable) or "human"
     // (aligned summary blocks). Ignored by chat.
     std::string output_format = "kv";
+    bool expert_decode_poll = true;
+    bool ssd_io_decode_poll = false;
 };
 
 struct GenerationResult {

@@ -164,6 +164,7 @@ private:
         Queue(std::shared_ptr<ExpertRegions> src, std::unique_ptr<mollm::RangeReadQueue> wire, size_t depth)
             : src_(std::move(src)), wire_(std::move(wire)), slots_(std::min(depth, wire_->max_depth())) {}
         size_t max_depth() const override { return slots_.size(); }
+        bool prefers_active_decode() const override { return wire_->prefers_active_decode(); }
         ~Queue() override { while (outstanding_) wait(); }
         bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) override {
             uint64_t packed;
@@ -246,6 +247,7 @@ int main(int argc, char** argv) try {
     opts.num_threads = 8;
     opts.n_ctx = 32768;
     opts.ssd_cache_mb = cache_mib;
+    opts.expert_decode_poll = std::getenv("MOLLM_ROCE_DISABLE_DECODE_POLL") == nullptr;
     opts.ssd_io_workers = workers;
     opts.ssd_cross_layer_prefetch = false;
     opts.weight_loading = WeightLoadingMode::MMAP;

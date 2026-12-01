@@ -34,6 +34,8 @@ int main() {
         if(!mollm_bench::apply_prompt_prefix(ids,prefix,error)||ids!=std::vector<int>({41,17}))return 1;
     }
     CliCommonOptions defaults;
+    if (!make_engine_config(defaults).moe_expert_decode_poll) return 1;
+    if (make_engine_config(defaults).moe_ssd_io_decode_poll) return 1;
     if(defaults.cuda_prefill_logical_batch||make_engine_config(defaults).cuda_prefill_logical_batch)return 1;
     if (defaults.cuda_prefill_reclaim || make_engine_config(defaults).cuda_prefill_reclaim) return 1;
     defaults.cuda_prefill_reclaim = true;
@@ -103,7 +105,7 @@ int main() {
     if (!parse({"bench", "--package", "fixture.mollm", "--mtp-companion"}, 0, false)) return 1;
     if (!parse({"bench", "--package", "fixture.mollm", "--mtp-companion", ""}, 0, false)) return 1;
     std::vector<std::string> args{"bench", "--package", "fixture.mollm",
-        "--mtp-companion", "/local/draft", "--mtp-draft-tokens", "3", "--print-token-ids"};
+        "--mtp-companion", "/local/draft", "--mtp-draft-tokens", "3", "--print-token-ids", "--no-expert-decode-poll"};
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     CliCommonOptions options;
@@ -111,6 +113,13 @@ int main() {
     if (!parse_common_args(argv.size(), argv.data(), options, error)) return 1;
     if (!options.print_token_ids) return 1;
     const EngineConfig config = make_engine_config(options);
+    if (config.moe_expert_decode_poll) return 1;
     if (config.mtp_companion_dir != "/local/draft" || config.mtp_draft_tokens != 3) return 1;
+    std::vector<std::string> poll_args{"bench", "--package", "fixture.mollm", "--ssd-io-decode-poll"};
+    argv.clear();
+    for (auto& arg : poll_args) argv.push_back(arg.data());
+    CliCommonOptions poll_options;
+    if (!parse_common_args(argv.size(), argv.data(), poll_options, error)) return 1;
+    if (!make_engine_config(poll_options).moe_ssd_io_decode_poll) return 1;
     return 0;
 }

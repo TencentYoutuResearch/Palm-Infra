@@ -194,5 +194,13 @@ If the kernel cannot create the AIO context the cache uses blocking direct-read
 workers. The benchmark reports completed direct bytes and transport active time
 (the union of intervals with outstanding reads) for each phase.
 
+With CUDA, `--ssd-io-decode-poll` keeps the native AIO worker runnable during
+decode. It polls the submission queue between reads and checks for completed
+reads while I/O is outstanding. The foreground continues to block while
+waiting for experts. This can use one logical CPU during decode. At the end of
+the request, the worker drains outstanding reads and sleeps. The default
+local policy uses blocking waits. `--no-expert-decode-poll` disables decode
+polling for all expert queues.
+
 On macOS the file transport requests uncached access with `F_NOCACHE` and
 serves reads with the existing worker pool.

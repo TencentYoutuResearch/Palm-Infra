@@ -40,3 +40,5 @@ MOLLM_CHECK_EXPERT_EDGES=1 MOLLM_ROCE_STREAM_PROBE=1 python3 "$src/run.py" \
     "$work" "$pkg" "$remote_pkg" cuda "Give me a short story" \
     --paths 2 --workers 2 --cache-mib 4096 --tokens 64 --repeat 3
 ```
+
+For CUDA with a striped RoCE read queue, decode keeps the submitter runnable and polls for ready experts. The two threads can each occupy one logical CPU during decode. The submitter returns to blocking waits after generation. Pass `--no-expert-decode-poll` to `run.py` to use blocking waits throughout.

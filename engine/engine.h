@@ -147,6 +147,11 @@ struct EngineConfig {
     // CPU vision attention is quadratic in the number of image patches.
     // Resize ordinary high-resolution photos to a practical default budget.
     int image_max_pixels = kDefaultImageMaxPixels;
+    // CUDA decode may poll the expert ready queue and I/O submitter for
+    // transports that prefer active waiting (currently dual-QP RoCE).
+    bool moe_expert_decode_poll = true;
+    // Opt in to worker-only polling for the Linux direct-AIO queue during CUDA decode.
+    bool moe_ssd_io_decode_poll = false;
 };
 
 struct VisionEmbedding {
@@ -288,6 +293,13 @@ public:
     /// intermediate buffers (which won't be reset by a subsequent
     /// execute_graph call since there's no next chunk).
     void release_prefill_buffers();
+
+    /// Keep expert I/O active across token calls in a single generation.
+    /// Finish the scope before destroying the engine or loading another model.
+    [[nodiscard]] ExpertDecodeScope scoped_expert_decode() {
+        return ExpertDecodeScope(cfg_.device == Device::CUDA && cfg_.moe_expert_decode_poll
+                                ? moe_ssd_cache_.get() : nullptr);
+    }
 
     /// Park worker threads (drop idle CPU). Auto-resumes on next prefill/decode.
     void park_workers() { thread_pool_.park(); }

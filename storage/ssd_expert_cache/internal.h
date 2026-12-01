@@ -2,6 +2,7 @@
 
 #include "storage/ssd_expert_cache/cache.h"
 #include "runtime/cuda_host_memory_budget.h"
+#include "runtime/threading.h"
 
 #include <array>
 #include <cstdint>
@@ -418,9 +419,30 @@ struct MoeSsdCache::ReadyQueue final : ExpertReadyQueue {
     std::vector<int> next_ids(bool wait) override;
     MoeSsdCache& cache;
     std::vector<int> ready;
+    std::atomic<uint64_t> generation{0};
     size_t loading = 0;
     bool read_failed = false;  // Protected by cache.mutex_.
 };
+
+// Producers update the queue and its generation under mutex_. Waiters poll
+// only the signal outside the lock, then retest the authoritative predicate.
+template<typename Predicate>
+void MoeSsdCache::wait_for_queue(std::unique_lock<std::mutex>& lock, std::condition_variable& cv,
+                                 const std::atomic<bool>& poll, const std::atomic<uint64_t>& generation,
+                                 Predicate ready) {
+    while (!ready()) {
+        if (poll.load(std::memory_order_relaxed)) {
+            const auto seen = generation.load(std::memory_order_relaxed);
+            lock.unlock();
+            while (generation.load(std::memory_order_relaxed) == seen &&
+                   poll.load(std::memory_order_relaxed))
+                worker_relax();
+            lock.lock();
+        } else {
+            cv.wait(lock, [&]{ return ready() || poll.load(std::memory_order_relaxed); });
+        }
+    }
+}
 
 struct MoeSsdCache::Entry {
     // The pool outlives all entries, including during cache teardown.

@@ -4,6 +4,7 @@
 #include "runtime/expert_provider.h"
 #include "storage/range_transport.h"
 
+#include <atomic>
 #include <cstddef>
 #include <condition_variable>
 #include <cstdint>
@@ -121,6 +122,8 @@ bool schedule_moe_hash_cross_layer_prefetch(
 
 class MoeSsdCache : public ExpertProvider {
 public:
+    void begin_active_decode() override;
+    void end_active_decode() override;
     bool borrow(const ExpertSource*, const ExpertSource*, int, ExpertLease&,
                 bool wait = true) override;
 #if defined(__APPLE__)
@@ -208,7 +211,7 @@ public:
         std::vector<LayerStats> layers;
     };
 
-    MoeSsdCache();
+    explicit MoeSsdCache(bool poll_file_worker = false);
     ~MoeSsdCache();
     MoeSsdCache(const MoeSsdCache&) = delete;
     MoeSsdCache& operator=(const MoeSsdCache&) = delete;
@@ -430,6 +433,10 @@ private:
     static void bind_pair_views(Entry& entry);
 #endif
     bool take_io_job(IoJob& job, bool wait);
+    template<typename Predicate>
+    void wait_for_queue(std::unique_lock<std::mutex>& lock, std::condition_variable& cv,
+                        const std::atomic<bool>& poll, const std::atomic<uint64_t>& generation,
+                        Predicate ready);
     void complete_io_job(const IoJob& job, bool ok, int slot = -1);
     void io_worker_main(int worker_index);
     void cross_layer_worker_main();
@@ -476,6 +483,11 @@ private:
     std::condition_variable io_cv_;
     std::condition_variable cross_layer_cv_;
     std::condition_variable ready_cv_;
+    size_t active_decodes_ = 0; // Protected by mutex_.
+    const bool poll_file_worker_;
+    std::atomic<bool> poll_decode_io_{false};
+    std::atomic<bool> poll_decode_ready_{false};
+    std::atomic<uint64_t> io_generation_{0};
     bool stop_io_ = false;
     bool lock_expert_pages_ = false;
     bool fully_resident_ = false;

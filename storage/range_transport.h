@@ -76,8 +76,16 @@ public:
     virtual ~RangeReadQueue() = default;
     // A backend may support fewer slots than requested when opening the queue.
     virtual size_t max_depth() const { return SIZE_MAX; }
+    // Hint for latency-sensitive decode: keep the submitter and ready consumer
+    // runnable between reads. Other traffic can use ordinary blocking waits.
+    virtual bool prefers_active_decode() const { return false; }
+    // Optional decode policy for a worker that can poll its device completions.
+    virtual bool supports_worker_decode_poll() const { return false; }
     virtual bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) = 0;
     virtual Completion wait() = 0;
+    // Reap an outstanding read. A polling worker returns to ordinary waits
+    // when its scope ends, including while the device is still working.
+    virtual Completion wait_for_completion(const std::atomic<bool>&) { return wait(); }
 };
 
 class RangeTransport {

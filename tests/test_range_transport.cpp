@@ -2,6 +2,7 @@
 #include "storage/range_transport.h"
 #include "storage/ssd_expert_cache/cache.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -165,6 +166,8 @@ int main() {
                   direct->read(8 * unit, aligned, unit - 1) && direct->direct_reads() == before,
                   "any misalignment falls back to the page cache");
             if (auto queue = direct->open_read_queue(2)) {
+                check(queue->supports_worker_decode_poll() && !queue->prefers_active_decode(),
+                      "native AIO offers worker polling and keeps the ready consumer blocking");
                 const auto baseline = direct->stats();
                 const bool a = queue->submit(0, 0, aligned, unit);
                 const bool b = queue->submit(1, last, aligned + unit, unit);
@@ -174,8 +177,10 @@ int main() {
                 check(busy.inflight == 2 && busy.inflight_bytes == 2 * unit && busy.active_ns > 0,
                       "overlapping reads are visible to a phase snapshot");
                 unsigned seen = 0;
+                std::atomic<bool> poll{true};
                 for (int i = 0; i < int(a) + int(b); ++i) {
-                    const auto done = queue->wait();
+                    const auto done = queue->wait_for_completion(poll);
+                    poll.store(false);
                     check(done.ok && done.slot < 2, "both direct reads complete");
                     if (done.slot < 2) seen |= 1u << done.slot;
                 }
@@ -289,7 +294,8 @@ int main() {
                 const auto baseline = direct->stats();
                 check(truncate(local.c_str(), 0) == 0, "truncate fixture to test an unexpected EOF");
                 const bool submitted = queue->submit(0, 0, block, sizeof(block));
-                check(submitted && !queue->wait().ok, "unexpected EOF produces a failed completion");
+                const std::atomic<bool> poll{true};
+                check(submitted && !queue->wait_for_completion(poll).ok, "polled AIO reports unexpected EOF");
                 check(direct->stats().since(baseline).failures == 1 && !direct->stats().inflight,
                       "failed completion retires the slot and the transport gauge");
                 auto* g = packed.find_source("fg");

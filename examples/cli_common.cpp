@@ -161,6 +161,10 @@ bool parse_common_args(int argc, char** argv, CliCommonOptions& opts,
                 error = "invalid value for --ssd-cache-mb";
                 return false;
             }
+        } else if (arg == "--no-expert-decode-poll") {
+            opts.expert_decode_poll = false;
+        } else if (arg == "--ssd-io-decode-poll") {
+            opts.ssd_io_decode_poll = true;
         } else if (arg == "--ssd-io-workers") {
             if (!require_value(argc, argv, i, "--ssd-io-workers", value, error)) return false;
             if (!parse_int(value, opts.ssd_io_workers) || opts.ssd_io_workers < 1) {
@@ -394,6 +398,8 @@ void print_common_usage(const char* program_name, const char* extra_usage) {
     std::printf("  --cuda-prefill-reclaim  Opt-in CUDA resident+PLE temporary reclamation; without logical batching: ctx<=4096, chunk<=1024; requires MOLLM_CUDA_HOST_HEADROOM_MB>=24576\n");
     std::printf("  --cuda-prefill-logical-batch  Experimental Qwen3.8 batching; independent --n-ctx, chunk 0..2048 (0 defaults to 2048); short prompts/tail chunks are not padded; requires reclaim and bounded pool; decode segments are suspended during prefill\n");
     std::printf("  --ssd-cache-mb <int>    CPU MoE SSD cache; pins dense weights by default\n");
+    std::printf("  --no-expert-decode-poll  Block on expert queues during CUDA decode (default: poll for dual-QP RoCE)\n");
+    std::printf("  --ssd-io-decode-poll    Poll the Linux direct-AIO worker during CUDA decode\n");
     std::printf("  --ssd-io-workers <int>  SSD I/O concurrency: AIO depth or pread workers (default: 8)\n");
     std::printf("  --ssd-cross-layer-prefetch  Next-layer gate prefetch (default with global cache)\n");
     std::printf("  --no-ssd-cross-layer-prefetch  Disable next-layer gate prefetch\n");
@@ -456,6 +462,8 @@ EngineConfig make_engine_config(const CliCommonOptions& opts) {
     cfg.cuda_prefill_logical_batch = opts.cuda_prefill_logical_batch;
     cfg.moe_ssd_cache_bytes = static_cast<size_t>(opts.ssd_cache_mb) * 1024 * 1024;
     cfg.moe_ssd_io_workers = opts.ssd_io_workers;
+    cfg.moe_expert_decode_poll = opts.expert_decode_poll;
+    cfg.moe_ssd_io_decode_poll = opts.ssd_io_decode_poll;
     cfg.moe_ssd_cross_layer_prefetch = opts.ssd_global_cache &&
                                          opts.ssd_cross_layer_prefetch;
     cfg.moe_ssd_shallow_cache_layers = opts.ssd_shallow_cache_layers;
@@ -584,6 +592,7 @@ bool generate_tokens(LLMEngine& engine, const Tokenizer& tokenizer,
             engine.park_workers();
             return true;
         }
+        auto expert_decode = max_new_tokens > 1 ? engine.scoped_expert_decode() : ExpertDecodeScope{};
         auto decode_start = std::chrono::steady_clock::now();
         while ((int)result.token_ids.size() < max_new_tokens) {
             std::vector<int> decoded;
@@ -666,6 +675,7 @@ bool generate_tokens(LLMEngine& engine, const Tokenizer& tokenizer,
         return true;
     }
 
+    auto expert_decode = max_new_tokens > 1 ? engine.scoped_expert_decode() : ExpertDecodeScope{};
     auto decode_start = std::chrono::steady_clock::now();
     while ((int)result.token_ids.size() < max_new_tokens) {
         next = engine.decode(next);
