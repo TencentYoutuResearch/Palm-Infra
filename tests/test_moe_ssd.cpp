@@ -1818,7 +1818,7 @@ int main() {
     // current left-layer entry and evict stale residency instead.
     {
         auto run_pressure_case = [&](size_t capacity, bool expect_left_eviction,
-                                     const char* label) {
+                                     const char* label, bool refill = false) {
             MoeSsdCache cache;
             check(cache.open(path, capacity, 2), label);
             auto gate0 = spec("pressure_gate0", 0);
@@ -1858,12 +1858,29 @@ int main() {
                           cache.acquire(g2, d2, 1, gu, dw),
                       "fill roomy pressure-adaptive cache");
             }
+            std::vector<ExpertLease> leases;
+            if (refill) {
+                // Block the cold route member until its one-expert retry.
+                for (int id = 0; id < (capacity >= 48 ? 2 : 1); ++id) {
+                    for (auto [gate, down] : {std::pair{g0, d0}, std::pair{g1, d1}, std::pair{g2, d2}}) {
+                        check(cache.borrow(gate, down, id, leases.emplace_back()),
+                              "pin occupied slots before the route");
+                    }
+                }
+                check(cache.request_many(g1, d1, {0, 1, 2}), "record a wider route in the prior epoch");
+            }
             cache.begin_forward_pass();
             check(cache.request_many(g0, d0, {0}) &&
                       cache.acquire(g0, d0, 0, gu, dw),
                   "mark current early-layer route");
-            check(cache.request_many(g1, d1, {0, 2}) &&
-                      cache.acquire(g1, d1, 0, gu, dw) &&
+            if (refill) check(cache.request_many(g1, d1, {0}), "start with one known route member");
+            check(cache.request_many(g1, d1, {0, 2}), "submit complete middle-layer route");
+            if (refill) {
+                check(!cache.contains(g1, d1, 2), "full cache defers the missing route member");
+                leases.clear();
+                check(cache.request_many(g1, d1, {2}), "submit only the deferred expert");
+            }
+            check(cache.acquire(g1, d1, 0, gu, dw) &&
                       cache.acquire(g1, d1, 2, gu, dw),
                   "admit changed middle-layer route");
             check(cache.contains(g0, d0, 0) != expect_left_eviction,
@@ -1877,6 +1894,8 @@ int main() {
         };
         run_pressure_case(24, true, "open tight pressure-adaptive cache");
         run_pressure_case(48, false, "open roomy pressure-adaptive cache");
+        run_pressure_case(24, true, "one-expert retry preserves this epoch's full width", true);
+        run_pressure_case(48, false, "a new epoch drops the previous wider route", true);
     }
 
     // Protect all resident members of a route before allocating its misses.

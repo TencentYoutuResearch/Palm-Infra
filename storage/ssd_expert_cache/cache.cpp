@@ -1411,6 +1411,7 @@ bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTe
         const uint64_t previous_route = layout.routed_epoch;
         layout.routed_epoch = forward_epoch_;
         score_prediction_locked(layer, experts);
+        size_t requested_width = 0;
         bool all_hot = !experts.empty();
         std::vector<Entry*> demanded_loading_entries;
 
@@ -1419,6 +1420,7 @@ bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTe
         for (int expert : experts) {
             if (expert < 0 || expert >= gate_up->spec.num_experts || seen[expert]) continue;
             seen[expert] = 1;
+            ++requested_width;
             auto* entry = find_entry_locked(gate_up, down, expert);
             if (entry && entry->state == Entry::State::Failed && remove_entry_locked(entry, false))
                 entry = nullptr;
@@ -1453,7 +1455,9 @@ bool MoeSsdCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTe
                 ++job;
             }
         }
-        layer_route_widths_[layer] = static_cast<size_t>(std::count(seen.begin(), seen.end(), uint8_t{1}));
+        // A streaming refill submits one missing member of the already-routed layer.
+        auto& route_width = layer_route_widths_[layer];
+        route_width = previous_route == forward_epoch_ ? std::max(route_width, requested_width) : requested_width;
         queued_entries.reserve(missing.size());
         for (int expert : missing) {
             auto* entry = reserve_entry_locked(gate_up, down, expert);
