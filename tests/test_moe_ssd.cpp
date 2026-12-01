@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 #include <sys/mman.h>
 #endif
 #if defined(MOLLM_CUDA)
@@ -60,16 +60,16 @@ MoeSsdTensorSpec spec(const char* name, uint64_t offset) {
 }
 
 // Pause actual storage workers without relying on read durations.
-class PausedReads final : public mollm::RangeTransport {
+class PausedReads : public mollm::RangeTransport {
 public:
     uint64_t size() const override { return 24; }
     const char* kind() const override { return "test"; }
-    bool read(uint64_t offset, void* dst, size_t bytes) override {
+    ReadResult do_read(uint64_t offset, void* dst, size_t bytes) override {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] { return !paused_; });
-        if (fail_) return false;
+        if (fail_) return {false, 0};
         std::memset(dst, static_cast<int>(offset), bytes);
-        return true;
+        return {true, bytes};
     }
     void fail_reads(bool fail = true) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -108,9 +108,18 @@ void test_ready_queue() {
     }
     check(cache.evict(g, d, 1), "released batch unpins expert");
     check(queue->take(false).status == ExpertBatchStatus::Pending, "unfinished read cannot be delivered");
+    check(wait_until([&] { return transport->stats().inflight > 0; }), "storage worker entered transport");
+    cache.reset_stats();
+    const auto blocked = cache.stats().transport;
+    check(blocked.inflight > 0 && blocked.inflight_bytes > 0 && blocked.completed == 0,
+          "window reset preserves live reads and outstanding byte gauges");
     transport->pause(false);
     check(queue->take(true).experts == std::vector<int>{0}, "deliver late I/O completion");
     check(queue->take(true).status == ExpertBatchStatus::Done, "drained queue terminates");
+
+    const auto drained = cache.stats().transport;
+    check(drained.inflight == 0 && drained.inflight_bytes == 0 && drained.completed > 0 &&
+          drained.transferred_bytes == 8, "read crossing a boundary counts in its completion window");
 
     check(cache.borrow(g, d, 1, warm), "prime both experts");
     warm.reset();
@@ -132,14 +141,43 @@ void test_ready_queue() {
 }
 
 #if defined(__linux__)
+class RegisteredReads final : public PausedReads {
+public:
+    bool fail_registration = false;
+    int registrations = 0;
+    int releases = 0;
+    bool register_destination(void* base, size_t bytes,
+                              std::unique_ptr<mollm::DestinationRegistration>& token) override {
+        if (fail_registration) return false;
+        struct Token final : mollm::DestinationRegistration {
+            Token(RegisteredReads& owner, void* base) : owner(owner), base(base) {}
+            ~Token() override {
+                unsigned char resident = 0;
+                check(mincore(base, 1, &resident) == 0, "release registration before unmapping pool");
+                ++owner.releases;
+            }
+            RegisteredReads& owner;
+            void* base;
+        };
+        check(bytes == 128, "register the whole test pool");
+        token = std::make_unique<Token>(*this, base);
+        ++registrations;
+        return true;
+    }
+};
+
 void test_demand_slots() {
-    auto transport = std::make_shared<PausedReads>();
+    auto transport = std::make_shared<RegisteredReads>();
     MoeSsdCache cache;
     check(cache.open(transport, 128, 1, false, false), "open one-slot cache");
     check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
           "register slot sources");
     auto* g = cache.find_source("g");
     auto* d = cache.find_source("d");
+    transport->fail_registration = true;
+    check(!cache.prepare_demand_slots({{g, d}}) && cache.stats().slot_pool_bytes == 0,
+          "failed registration leaves no published pool");
+    transport->fail_registration = false;
     check(cache.prepare_demand_slots({{g, d}}), "prepare host slot");
     auto stats = cache.stats();
     check(stats.slot_pool_bytes == 128 && stats.occupied_slots == 0 && stats.resident_bytes == 0,
@@ -166,7 +204,13 @@ void test_demand_slots() {
     check(cache.borrow(g, d, 0, lease) && lease.gate_up.data == address,
           "retry reclaims failed slot");
     lease.reset();
-    check(cache.clear_resident() && cache.stats().slot_pool_bytes == 0, "release entire arena");
+    check(transport->registrations == 1 && transport->releases == 0,
+          "eviction, failure and retry reuse the pool registration");
+    check(cache.clear_resident() && transport->releases == 1 && cache.stats().slot_pool_bytes == 0,
+          "release entire arena and registration");
+    check(cache.prepare_demand_slots({{g, d}}), "register replacement pool");
+    check(cache.open(std::make_shared<PausedReads>(), 128, 1, false, false) &&
+          transport->releases == 2, "reopen releases registration on previous source");
 }
 #endif
 

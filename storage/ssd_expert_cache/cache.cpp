@@ -149,6 +149,7 @@ void MoeSsdCache::stop_io_workers() {
         if (worker.joinable()) worker.join();
     }
     io_workers_.clear();
+    read_queue_.reset();
     if (cross_layer_worker_.joinable()) cross_layer_worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     io_jobs_.clear();
@@ -159,7 +160,7 @@ void MoeSsdCache::stop_io_workers() {
 
 bool MoeSsdCache::open(const std::string& package_path, size_t capacity_bytes,
                        int io_workers, bool enable_cross_layer_worker,
-                       bool lock_expert_pages) {
+                       bool lock_expert_pages, bool paired_demand) {
     if (capacity_bytes == 0 || io_workers < 1) {
         std::fprintf(stderr, "MoE SSD: cache capacity and I/O worker count must be non-zero\n");
         return false;
@@ -171,12 +172,12 @@ bool MoeSsdCache::open(const std::string& package_path, size_t capacity_bytes,
     const auto mode = direct && std::strcmp(direct, "1") == 0 ? mollm::FileReadMode::Direct
                                                               : mollm::FileReadMode::Default;
     return open(mollm::FileRangeTransport::open(package_path, mode), capacity_bytes, io_workers,
-                enable_cross_layer_worker, lock_expert_pages);
+                enable_cross_layer_worker, lock_expert_pages, paired_demand);
 }
 
 bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t capacity_bytes,
                        int io_workers, bool enable_cross_layer_worker,
-                       bool lock_expert_pages) {
+                       bool lock_expert_pages, bool paired_demand) {
     // Like initial registration, reopening requires the caller to stop new
     // requests. Do not invalidate any already-issued expert leases.
     {
@@ -192,7 +193,6 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
     stop_io_workers();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        transport_ = std::move(transport);
         io_workers_count_ = io_workers;
         next_trace_id_ = 1;
         capacity_bytes_ = capacity_bytes;
@@ -218,6 +218,8 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
         eviction_entries_.clear();
         entries_.clear();
         demand_slots_.reset();
+        transport_ = std::move(transport);
+        transport_baseline_ = transport_->stats();
         buffer_pool_.reset();
         buffer_reserve_bytes_ = 0;
         read_alignment_ = 0;
@@ -232,8 +234,13 @@ bool MoeSsdCache::open(std::shared_ptr<mollm::RangeTransport> transport, size_t 
         layer_stats_.clear();
         last_evicted_epoch_.clear();
     }
-    io_workers_.reserve((size_t)io_workers);
-    for (int i = 0; i < io_workers; i++) {
+    if (paired_demand && transport_->direct_alignment())
+        read_queue_ = transport_->open_read_queue(static_cast<size_t>(io_workers));
+    const int worker_threads = read_queue_ ? 1 : io_workers;
+    if (read_queue_)
+        std::fprintf(stderr, "MoE SSD: direct read queue, one submitter, depth=%d\n", io_workers);
+    io_workers_.reserve(static_cast<size_t>(worker_threads));
+    for (int i = 0; i < worker_threads; i++) {
         io_workers_.emplace_back(&MoeSsdCache::io_worker_main, this, i);
     }
     if (enable_cross_layer_worker) {
@@ -608,6 +615,7 @@ bool MoeSsdCache::prepare_demand_slots(const std::vector<std::pair<
     volatile uint8_t* pages = pool->mapping.base;
     const size_t page = static_cast<size_t>(getpagesize());
     for (size_t offset = 0; offset < bytes; offset += page) pages[offset] = 0;
+    if (!transport_->register_destination(base, bytes, pool->registration)) return false;
     demand_slots_ = std::move(pool);
 #endif
     return true;
@@ -1706,6 +1714,11 @@ bool MoeSsdCache::acquire_impl(const MoeSsdTensorSource* gate_up,
 MoeSsdCache::Stats MoeSsdCache::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     Stats result;
+    if (transport_) {
+        result.transport = transport_->stats().since(transport_baseline_);
+        result.transport_window_s = std::chrono::duration<double>(
+            result.transport.at - transport_baseline_.at).count();
+    }
     result.buffer_reserve_bytes = buffer_reserve_bytes_;
 #if defined(__APPLE__)
     if (buffer_pool_) {
@@ -1765,6 +1778,7 @@ MoeSsdCache::Stats MoeSsdCache::stats() const {
 
 void MoeSsdCache::reset_stats() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (transport_) transport_baseline_ = transport_->stats();
 #if defined(__APPLE__)
     if (buffer_pool_) buffer_pool_->reuses = 0;
 #endif

@@ -166,6 +166,8 @@ public:
     };
 
     struct Stats {
+        mollm::TransportStats transport;
+        double transport_window_s = 0;
         // Reuse acquires after the first consumption of a loaded entry.
         uint64_t hits = 0;
         // Demand-triggered load admissions; excludes speculative loads.
@@ -211,15 +213,16 @@ public:
     MoeSsdCache(const MoeSsdCache&) = delete;
     MoeSsdCache& operator=(const MoeSsdCache&) = delete;
 
-    // Serve expert payloads from the package file at this path.
+    // For paired demand reads, a capable transport uses io_workers as the queue depth.
+    // Other layouts use the blocking worker pool.
     bool open(const std::string& package_path, size_t capacity_bytes,
               int io_workers = 8, bool enable_cross_layer_worker = false,
-              bool lock_expert_pages = false);
+              bool lock_expert_pages = false, bool paired_demand = false);
     // Serve them from any transport that exposes the package's byte range;
     // the offsets in each MoeSsdTensorSpec address that range.
     bool open(std::shared_ptr<mollm::RangeTransport> transport, size_t capacity_bytes,
               int io_workers = 8, bool enable_cross_layer_worker = false,
-              bool lock_expert_pages = false);
+              bool lock_expert_pages = false, bool paired_demand = false);
     bool add_source(const MoeSsdTensorSpec& spec);
     // Startup-only resident mode. Size the pool for every registered expert,
     // eagerly read and lock all pairs, and fail if any page cannot be locked.
@@ -332,6 +335,8 @@ public:
     void reset_stats();
 
 private:
+    // Slot registrations may refer to their transport during teardown.
+    std::shared_ptr<mollm::RangeTransport> transport_;
     struct DemandSlots;
     std::unique_ptr<DemandSlots> demand_slots_;
     struct Entry;
@@ -376,6 +381,7 @@ private:
         static constexpr uint8_t ExpertPair = 6;
         uint8_t component = 0;
         uint64_t trace_id = 0;
+        uint64_t read_start_ns = 0;
         bool speculative = false;
     };
 
@@ -419,6 +425,12 @@ private:
     bool read_job(const IoJob& job);
     bool read_exact(uint64_t offset, void* dst, size_t bytes) const;
     bool read_buffer(ByteBuffer& dst, uint64_t offset);
+    void lock_read_buffer(ByteBuffer& buffer);
+#if !defined(__APPLE__)
+    static void bind_pair_views(Entry& entry);
+#endif
+    bool take_io_job(IoJob& job, bool wait);
+    void complete_io_job(const IoJob& job, bool ok, int slot = -1);
     void io_worker_main(int worker_index);
     void cross_layer_worker_main();
     void stop_io_workers();
@@ -426,8 +438,9 @@ private:
                        const uint8_t* data,
                        const uint8_t* scales) const;
 
-    std::shared_ptr<mollm::RangeTransport> transport_;
+    mollm::TransportStats transport_baseline_;
     uint64_t transport_size() const { return transport_ ? transport_->size() : 0; }
+    std::unique_ptr<mollm::RangeReadQueue> read_queue_;
     int io_workers_count_ = 0;
     uint64_t next_trace_id_ = 1;
     // Declared before entries so their buffers return before pool destruction.

@@ -126,6 +126,26 @@ void print_kv_ssd_phase(const char* phase, const MoeSsdCache::Stats& stats,
     auto mb_per_token = [&](uint64_t bytes) {
         return divisor > 0.0 ? bytes / 1e6 / divisor : 0.0;
     };
+    const auto& io = stats.transport;
+    std::printf("transport_%s_completed=%llu\n", phase, (unsigned long long)io.completed);
+    std::printf("transport_%s_failures=%llu\n", phase, (unsigned long long)io.failures);
+    std::printf("transport_%s_transferred_bytes=%llu\n", phase, (unsigned long long)io.transferred_bytes);
+    std::printf("transport_%s_direct_file_bytes=%llu\n", phase, (unsigned long long)io.direct_file_bytes);
+    std::printf("transport_%s_buffered_file_bytes=%llu\n", phase, (unsigned long long)io.buffered_file_bytes);
+    std::printf("transport_%s_window_s=%.6f\n", phase, stats.transport_window_s);
+    std::printf("transport_%s_active_ns=%llu\n", phase, (unsigned long long)io.active_ns);
+    std::printf("transport_%s_active_GB_s=%.4f\n", phase,
+                io.active_ns ? double(io.transferred_bytes) / io.active_ns : 0.0);
+    std::printf("transport_%s_inflight=%llu\n", phase, (unsigned long long)io.inflight);
+    std::printf("transport_%s_inflight_bytes=%llu\n", phase, (unsigned long long)io.inflight_bytes);
+    constexpr const char* sizes[] = {"le64kib", "64kib_to_1mib", "1mib_to_4mib", "gt4mib"};
+    for (size_t i = 0; i < io.latency.size(); ++i) {
+        const auto& sample = io.latency[i];
+        std::printf("transport_%s_%s_samples=%llu\n", phase, sizes[i], (unsigned long long)sample.samples);
+        if (sample.samples)
+            std::printf("transport_%s_%s_mean_us=%.3f\n", phase, sizes[i],
+                        sample.total_ns / (1e3 * sample.samples));
+    }
     std::printf("moe_ssd_%s_hits=%llu\n", phase,
                 static_cast<unsigned long long>(stats.hits));
     std::printf("moe_ssd_%s_misses=%llu\n", phase,
@@ -169,6 +189,22 @@ void print_human_ssd_phase(const MoeSsdCache::Stats& stats, int tokens,
     auto mb_per_token = [&](uint64_t bytes) {
         return divisor > 0.0 ? bytes / 1e6 / divisor : 0.0;
     };
+    const auto& io = stats.transport;
+    human_row("direct_file_mb", io.direct_file_bytes / 1e6, "MB");
+    human_row("buffered_file_mb", io.buffered_file_bytes / 1e6, "MB");
+    if (io.active_ns)
+        human_row("active_read_rate", double(io.transferred_bytes) / io.active_ns, "GB/s while reads outstanding");
+    if (stats.transport_window_s > 0)
+        human_row("transport_rate", io.transferred_bytes / (1e6 * stats.transport_window_s), "MB/s over phase");
+    uint64_t samples = 0, total_ns = 0;
+    for (const auto& bucket : io.latency) {
+        samples += bucket.samples;
+        total_ns += bucket.total_ns;
+    }
+    if (samples) {
+        human_row_int("read_samples", static_cast<long long>(samples), "");
+        human_row("read_mean_us", total_ns / (1e3 * samples), "us");
+    }
     human_row_int("ssd_hits", static_cast<long long>(stats.hits), "");
     human_row_int("ssd_misses", static_cast<long long>(stats.misses), "");
     human_row("ssd_load_mb", stats.bytes_read / 1e6, "logical MB");

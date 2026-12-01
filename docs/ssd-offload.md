@@ -183,3 +183,16 @@ Open the resulting JSON in [Perfetto](https://ui.perfetto.dev/).
 
 Future work includes cache-aware prefetch admission and issuing routed-expert
 reads during attention, before the MoE layer begins.
+
+
+### Local paired-expert reads
+
+On Linux, `MOLLM_SSD_DIRECT_IO=1` with an `expert_pair_v2` demand cache uses one
+native AIO submitter. `--ssd-io-workers` sets its maximum outstanding reads.
+Each completion publishes that expert to the shared CPU/CUDA ready queue.
+If the kernel cannot create the AIO context the cache uses blocking direct-read
+workers. The benchmark reports completed direct bytes and transport active time
+(the union of intervals with outstanding reads) for each phase.
+
+On macOS the file transport requests uncached access with `F_NOCACHE` and
+serves reads with the existing worker pool.

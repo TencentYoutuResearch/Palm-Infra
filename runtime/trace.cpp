@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mollm_trace {
@@ -18,6 +19,7 @@ struct Event {
     uint64_t ts_ns = 0;
     uint64_t dur_ns = 0;
     uint64_t flow_id = 0;
+    int lane = -1;
     bool flow_start = false;
     bool is_flow = false;
     std::string category;
@@ -67,7 +69,7 @@ public:
 
     void record(const char* category, const char* name, uint64_t start_ns,
                 uint64_t end_ns, const std::string& args_json,
-                const char* color_name) {
+                const char* color_name, int lane) {
         if (!enabled() || !category || !name || end_ns < start_ns) return;
         active_writers_.fetch_add(1, std::memory_order_acq_rel);
         if (!enabled()) {
@@ -75,6 +77,7 @@ public:
             return;
         }
         Event event;
+        event.lane = lane;
         event.ts_ns = start_ns;
         event.dur_ns = end_ns - start_ns;
         event.category = category;
@@ -86,7 +89,7 @@ public:
     }
 
     void record_flow(const char* category, const char* name, uint64_t timestamp_ns,
-                     uint64_t flow_id, bool start, const std::string& args_json) {
+                     uint64_t flow_id, bool start, const std::string& args_json, int lane) {
         if (!enabled() || !category || !name || flow_id == 0) return;
         active_writers_.fetch_add(1, std::memory_order_acq_rel);
         if (!enabled()) {
@@ -94,6 +97,7 @@ public:
             return;
         }
         Event event;
+        event.lane = lane;
         event.ts_ns = timestamp_ns;
         event.flow_id = flow_id;
         event.flow_start = start;
@@ -114,10 +118,24 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             path = path_;
+            std::unordered_set<uint64_t> thread_ids;
+            for (const auto& buffer : buffers_) thread_ids.insert(buffer->tid);
+            uint64_t next_lane_tid = 1;
             for (const auto& buffer : buffers_) {
+                std::unordered_map<int, uint64_t> lanes;
                 if (!buffer->name.empty()) thread_names.emplace_back(buffer->tid, buffer->name);
                 for (const Event& event : buffer->events) {
-                    events.emplace_back(buffer->tid, event);
+                    uint64_t tid = buffer->tid;
+                    if (event.lane >= 0) {
+                        auto [it, fresh] = lanes.try_emplace(event.lane, 0);
+                        if (fresh) {
+                            while (thread_ids.count(next_lane_tid)) ++next_lane_tid;
+                            it->second = next_lane_tid++;
+                            thread_names.emplace_back(it->second, buffer->name + " slot " + std::to_string(event.lane));
+                        }
+                        tid = it->second;
+                    }
+                    events.emplace_back(tid, event);
                 }
             }
         }
@@ -252,12 +270,12 @@ uint64_t now_ns() { return recorder().now_ns(); }
 void set_thread_name(const char* name) { recorder().set_thread_name(name); }
 void record_duration(const char* category, const char* name,
                      uint64_t start_ns, uint64_t end_ns,
-                     const std::string& args_json, const char* color_name) {
-    recorder().record(category, name, start_ns, end_ns, args_json, color_name);
+                     const std::string& args_json, const char* color_name, int lane) {
+    recorder().record(category, name, start_ns, end_ns, args_json, color_name, lane);
 }
 void record_flow(const char* category, const char* name, uint64_t timestamp_ns,
-                 uint64_t flow_id, bool start, const std::string& args_json) {
-    recorder().record_flow(category, name, timestamp_ns, flow_id, start, args_json);
+                 uint64_t flow_id, bool start, const std::string& args_json, int lane) {
+    recorder().record_flow(category, name, timestamp_ns, flow_id, start, args_json, lane);
 }
 bool write() { return recorder().write(); }
 

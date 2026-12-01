@@ -15,6 +15,7 @@ find_package(Threads REQUIRED)
 # options
 # ---------------------------------------------------------------------------
 
+option(MOLLM_ROCE "Build the libibverbs single-QP range reader" OFF)
 option(MOLLM_BUILD_TESTS "Build tests" ON)
 option(MOLLM_BUILD_EXAMPLE "Build example CLI" ON)
 option(MOLLM_ARM_NATIVE "Build ARM64 kernels with -mcpu=native for local benchmarking" OFF)
@@ -74,6 +75,7 @@ set(SOURCES
     runtime/trace.cpp
     # storage
     storage/mapped_file.cpp
+    storage/file_read_queue.cpp
     storage/range_transport.cpp
     storage/byte_ranges.cpp
     storage/ssd_expert_cache/provider.cpp
@@ -189,6 +191,11 @@ set(PUBLIC_GRAPH_HEADERS
 )
 
 add_library(mollm_lib STATIC ${SOURCES})
+if(MOLLM_ROCE)
+    list(APPEND PUBLIC_STORAGE_HEADERS storage/roce_range_transport.h)
+    target_sources(mollm_lib PRIVATE storage/roce_range_transport.cpp)
+    target_link_libraries(mollm_lib PUBLIC ibverbs)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Native GGUF ordered reductions round the product before the addition.
     # Keep the scalar kernel and its strict reference on the same contract;

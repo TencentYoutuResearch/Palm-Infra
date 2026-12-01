@@ -360,6 +360,13 @@ struct MoeSsdCache::ByteBuffer {
         return bytes == 0 || slice != nullptr;
     }
     // True when a read can go straight from the device into this buffer.
+    struct DirectRange { uint64_t offset; size_t bytes; };
+    DirectRange direct_range(uint64_t offset) {
+        payload_offset = offset % direct_alignment;
+        const size_t count = payload_offset + length + trailing;
+        return {offset - payload_offset,
+                (count + direct_alignment - 1) / direct_alignment * direct_alignment};
+    }
     bool direct() const { return direct_alignment && !arena && storage; }
     bool lock() {
         if (locked || length == 0 || is_view) return true;
@@ -388,6 +395,7 @@ struct MoeSsdCache::ByteBuffer {
 // Entry lifetime and slot allocation are serialized by the cache mutex.
 struct MoeSsdCache::DemandSlots {
     ResidentArena mapping;
+    std::unique_ptr<mollm::DestinationRegistration> registration;
     size_t stride = 0;
     std::array<uint64_t, 4> sizes{};
     std::array<size_t, 4> offsets{};

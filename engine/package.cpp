@@ -561,12 +561,19 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                 else if (cfg_.metal_ssd_full)
                     host_cache_bytes = std::min(host_cache_bytes,
                                                 kMetalCpuPrefillCacheBytes);
-                if (!cache->open(path, host_cache_bytes,
-                                 cfg_.moe_ssd_io_workers,
-                                 !cfg_.offload_ple && cfg_.moe_ssd_global_cache &&
-                                     cfg_.moe_ssd_cross_layer_prefetch,
-                                 cfg_.lock_moe_ssd_cache))
+                const bool prefetch = !cfg_.offload_ple && cfg_.moe_ssd_global_cache &&
+                                      cfg_.moe_ssd_cross_layer_prefetch;
+                if (cfg_.moe_expert_transport && cfg_.moe_expert_transport->size() != file_size) {
+                    std::fprintf(stderr, "Engine: expert transport size differs from package\n");
                     return false;
+                }
+                const bool paired_demand = paired_experts && !cfg_.offload_ple;
+                const bool opened = cfg_.moe_expert_transport
+                    ? cache->open(cfg_.moe_expert_transport, host_cache_bytes, cfg_.moe_ssd_io_workers,
+                                  prefetch, cfg_.lock_moe_ssd_cache, paired_demand)
+                    : cache->open(path, host_cache_bytes, cfg_.moe_ssd_io_workers,
+                                  prefetch, cfg_.lock_moe_ssd_cache, paired_demand);
+                if (!opened) return false;
                 if (cfg_.metal_ssd_full &&
                     host_cache_bytes < cfg_.moe_ssd_cache_bytes) {
                     std::fprintf(

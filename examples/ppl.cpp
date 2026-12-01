@@ -75,7 +75,7 @@ void print_usage(const char* argv0) {
     std::printf("  --cuda-prefill-reclaim  CUDA resident+PLE temporary reclamation; ctx<=4096, chunk<=1024, requires MOLLM_CUDA_HOST_HEADROOM_MB>=24576\n");
     std::printf("  --cuda-prefill-logical-batch  Experimental Qwen3.8 batching; requires reclaim, context independent of chunk<=2048\n");
     std::printf("  --ssd-cache-mb <int>  CPU MoE SSD cache capacity\n");
-    std::printf("  --ssd-io-workers <int>  Dedicated SSD pread workers (default: 8)\n");
+    std::printf("  --ssd-io-workers <int>  SSD I/O concurrency: AIO depth or pread workers (default: 8)\n");
     std::printf("  --metal-ssd-full      Experimental full-Metal SSD decode\n");
     std::printf("  --trace <path.json>     Write Chrome Trace / Perfetto timing data\n");
     std::printf("  --dump-token-loss <path.csv>  Write position,target,CE rows\n");

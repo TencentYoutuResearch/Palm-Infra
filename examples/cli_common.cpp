@@ -394,7 +394,7 @@ void print_common_usage(const char* program_name, const char* extra_usage) {
     std::printf("  --cuda-prefill-reclaim  Opt-in CUDA resident+PLE temporary reclamation; without logical batching: ctx<=4096, chunk<=1024; requires MOLLM_CUDA_HOST_HEADROOM_MB>=24576\n");
     std::printf("  --cuda-prefill-logical-batch  Experimental Qwen3.8 batching; independent --n-ctx, chunk 0..2048 (0 defaults to 2048); short prompts/tail chunks are not padded; requires reclaim and bounded pool; decode segments are suspended during prefill\n");
     std::printf("  --ssd-cache-mb <int>    CPU MoE SSD cache; pins dense weights by default\n");
-    std::printf("  --ssd-io-workers <int>  Dedicated SSD pread workers (default: 8)\n");
+    std::printf("  --ssd-io-workers <int>  SSD I/O concurrency: AIO depth or pread workers (default: 8)\n");
     std::printf("  --ssd-cross-layer-prefetch  Next-layer gate prefetch (default with global cache)\n");
     std::printf("  --no-ssd-cross-layer-prefetch  Disable next-layer gate prefetch\n");
     std::printf("  --ssd-shallow-cache-layers <int>  Favor the first N MoE layers in the RAM cache\n");

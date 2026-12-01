@@ -9,10 +9,14 @@
 // evict, what to fetch ahead of need) does not depend on the transport, and a
 // reader that needs no cache can call it directly.
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -33,6 +37,47 @@ struct ReadSegment {
     size_t bytes = 0;
 };
 
+// Successful sampled calls grouped by requested size (<=64 KiB, <=1 MiB,
+// <=4 MiB, and larger). Service time includes submission through observed completion.
+struct ReadLatency {
+    uint64_t samples = 0;
+    uint64_t total_ns = 0;
+};
+
+struct TransportStats {
+    std::chrono::steady_clock::time_point at{};
+    uint64_t completed = 0;          // Includes failed calls.
+    uint64_t failures = 0;
+    uint64_t transferred_bytes = 0; // Includes partial transfers on failure.
+    uint64_t direct_file_bytes = 0; // Bytes returned by O_DIRECT reads.
+    uint64_t buffered_file_bytes = 0; // Bytes returned by the ordinary file descriptor.
+    uint64_t active_ns = 0; // Union of intervals with at least one transport read outstanding.
+    uint64_t inflight = 0;
+    uint64_t inflight_bytes = 0;    // Requested length of outstanding calls.
+    std::array<ReadLatency, 4> latency{};
+
+    // Counters since an earlier snapshot of this source. Gauges and timestamp
+    // retain their current values. Calls are accounted for on completion.
+    TransportStats since(const TransportStats& earlier) const;
+};
+
+// A pool holds this token until its last read completes, and destroys it
+// before releasing the destination memory or its transport.
+struct DestinationRegistration {
+    virtual ~DestinationRegistration() = default;
+};
+
+// Single-owner queue. A successful submit borrows dst and its slot until wait()
+// returns that slot. A rejected submission borrows neither. Drain before releasing
+// destination memory. Only call wait() with at least one outstanding request.
+class RangeReadQueue {
+public:
+    struct Completion { size_t slot; bool ok; };
+    virtual ~RangeReadQueue() = default;
+    virtual bool submit(size_t slot, uint64_t offset, void* dst, size_t bytes) = 0;
+    virtual Completion wait() = 0;
+};
+
 class RangeTransport {
 public:
     virtual ~RangeTransport() = default;
@@ -43,11 +88,25 @@ public:
     // Fill dst with the bytes at [offset, offset + bytes). Blocks until all
     // of them arrived; false on any error, in which case dst is unspecified.
     // Safe to call from several threads at once.
-    virtual bool read(uint64_t offset, void* dst, size_t bytes) = 0;
+    bool read(uint64_t offset, void* dst, size_t bytes);
 
     // One contiguous range starting at offset, delivered into consecutive
     // segments. The default issues one read per segment.
-    virtual bool read_segments(uint64_t offset, const std::vector<ReadSegment>& segments);
+    bool read_segments(uint64_t offset, const std::vector<ReadSegment>& segments);
+
+    // Optionally prepare a stable writable mapping for repeated reads into any
+    // subrange. A backend that needs no preparation succeeds with an empty token.
+    virtual bool register_destination(void*, size_t,
+                                      std::unique_ptr<DestinationRegistration>& token) {
+        token.reset();
+        return true;
+    }
+
+    // Optional queued reads into direct-aligned destinations; slots are [0, depth).
+    virtual std::unique_ptr<RangeReadQueue> open_read_queue(size_t) { return {}; }
+    TransportStats stats() const;
+    // One in N calls is timed on average (default 16). Zero disables timing.
+    void set_latency_sample_period(uint32_t period);
 
     virtual TransportProfile profile() const { return {}; }
 
@@ -60,6 +119,27 @@ public:
 
     // Short name for diagnostics, such as "file" or "memory".
     virtual const char* kind() const = 0;
+
+protected:
+    struct ReadResult {
+        bool ok;
+        uint64_t bytes;
+        uint64_t direct_file_bytes = 0;
+        uint64_t buffered_file_bytes = 0;
+    };
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point begin_read(uint64_t bytes);
+    bool finish_read(uint64_t bytes, Clock::time_point sample_start, ReadResult result);
+    virtual ReadResult do_read(uint64_t offset, void* dst, size_t bytes) = 0;
+    virtual ReadResult do_read_segments(uint64_t offset, const std::vector<ReadSegment>& segments);
+
+private:
+    template<class F> bool measure(uint64_t bytes, F&& read);
+    mutable std::mutex stats_mutex_;
+    TransportStats stats_;
+    Clock::time_point active_since_{};
+    uint32_t sample_period_ = 16;
+    std::minstd_rand sampler_;
 };
 
 // How a file transport treats the operating system's file cache.
@@ -74,17 +154,16 @@ enum class FileReadMode {
 };
 
 // A local file read with pread.
-class FileRangeTransport final : public RangeTransport {
+class FileRangeTransport final : public RangeTransport, public std::enable_shared_from_this<FileRangeTransport> {
 public:
     // Null when the file cannot be opened in the requested mode; the reason
     // is printed. Some filesystems (tmpfs, for one) refuse Direct.
     static std::shared_ptr<FileRangeTransport> open(const std::string& path,
                                                     FileReadMode mode = FileReadMode::Default);
     ~FileRangeTransport() override;
+    std::unique_ptr<RangeReadQueue> open_read_queue(size_t depth) override;
 
     uint64_t size() const override { return size_; }
-    bool read(uint64_t offset, void* dst, size_t bytes) override;
-    bool read_segments(uint64_t offset, const std::vector<ReadSegment>& segments) override;
     size_t direct_alignment() const override { return direct_fd_ >= 0 ? kDirectAlignment : 0; }
     const char* kind() const override { return direct_fd_ >= 0 ? "file-direct" : "file"; }
 
@@ -93,11 +172,14 @@ public:
     uint64_t cached_reads() const { return cached_reads_.load(std::memory_order_relaxed); }
 
 private:
+    class DirectReadQueue;
     // Satisfies the logical block size of every device in use; also the page size.
     static constexpr size_t kDirectAlignment = 4096;
     FileRangeTransport(int fd, int direct_fd, uint64_t size)
         : fd_(fd), direct_fd_(direct_fd), size_(size) {}
-    bool read_direct(uint64_t offset, void* dst, size_t bytes);
+    ReadResult do_read(uint64_t offset, void* dst, size_t bytes) override;
+    ReadResult do_read_segments(uint64_t offset, const std::vector<ReadSegment>& segments) override;
+    ReadResult read_direct(uint64_t offset, void* dst, size_t bytes);
     int fd_ = -1;
     int direct_fd_ = -1;
     uint64_t size_ = 0;
@@ -113,10 +195,10 @@ public:
         : data_(static_cast<const uint8_t*>(data)), size_(size), owner_(std::move(owner)) {}
 
     uint64_t size() const override { return size_; }
-    bool read(uint64_t offset, void* dst, size_t bytes) override;
     const char* kind() const override { return "memory"; }
 
 private:
+    ReadResult do_read(uint64_t offset, void* dst, size_t bytes) override;
     const uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
     std::shared_ptr<void> owner_;

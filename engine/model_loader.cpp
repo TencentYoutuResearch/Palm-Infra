@@ -1385,6 +1385,11 @@ bool LLMEngine::load(const EngineConfig& cfg) {
 
 bool LLMEngine::load_impl(const EngineConfig& cfg) {
     cfg_ = cfg;
+    if (cfg_.moe_expert_transport &&
+        ((!cfg_.moe_ssd_cache_bytes && !cfg_.offload_ple) || cfg_.metal_ssd_full)) {
+        std::fprintf(stderr, "Engine: an expert transport requires host expert offload\n");
+        return false;
+    }
     if (!cfg_.qsa_companion_dir.empty() &&
         (cfg_.device != Device::CUDA || cfg_.n_ctx < 1 || cfg_.n_ctx > mollm_qsa::max_context ||
          cfg_.static_padded)) {

@@ -142,17 +142,36 @@ bool MoeSsdCache::read_buffer(ByteBuffer& dst, uint64_t offset) {
 #if !defined(__APPLE__)
     if (dst.is_view) return dst.data() != nullptr;  // Filled with the buffer it points into.
     if (dst.direct()) {
-        const size_t alignment = dst.direct_alignment;
-        const size_t head = static_cast<size_t>(offset % alignment);
-        const size_t count = (head + dst.size() + dst.trailing + alignment - 1) / alignment * alignment;
-        if (count > dst.allocated) return false;
-        dst.payload_offset = head;
-        return transport_ && transport_->read(offset - head, dst.storage.get(), count);
+        const auto range = dst.direct_range(offset);
+        return range.bytes <= dst.allocated && transport_ &&
+               transport_->read(range.offset, dst.storage.get(), range.bytes);
     }
     if (dst.trailing) return read_exact(offset, dst.storage.get(), dst.size() + dst.trailing);
 #endif
     return read_exact(offset, dst.data(), dst.size());
 }
+
+void MoeSsdCache::lock_read_buffer(ByteBuffer& buffer) {
+    if (!lock_expert_pages_ || buffer.lock()) return;
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+        std::fprintf(stderr,
+                     "MoE SSD: warning: could not lock expert cache pages: %s\n",
+                     std::strerror(errno));
+    }
+}
+
+#if !defined(__APPLE__)
+void MoeSsdCache::bind_pair_views(Entry& entry) {
+    auto& gate = entry.gate_up_data;
+    size_t position = gate.size();
+    for (uint8_t i = 1; i < 4; ++i) {
+        auto& part = component_buffer(entry, i);
+        part.point(gate.data() + position);
+        position += part.size();
+    }
+}
+#endif
 
 bool MoeSsdCache::read_job(const IoJob& job) {
     if (job.entries.empty()) return false;
@@ -247,15 +266,6 @@ bool MoeSsdCache::read_job(const IoJob& job) {
         return true;
     }
 #endif
-    auto lock_buffer = [&](ByteBuffer& buffer) {
-        if (!lock_expert_pages_ || buffer.lock()) return;
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true)) {
-            std::fprintf(stderr,
-                         "MoE SSD: warning: could not lock expert cache pages: %s\n",
-                         std::strerror(errno));
-        }
-    };
     if (job.component == IoJob::ExpertPair) {
         Entry& entry = *job.entries.front();
         const uint64_t offset = component_offset(entry, 0);
@@ -263,13 +273,8 @@ bool MoeSsdCache::read_job(const IoJob& job) {
         ByteBuffer& gate = entry.gate_up_data;
         if (entry.gate_up_scales.is_view) {
             if (!read_buffer(gate, offset)) return false;
-            size_t position = gate.size();
-            for (uint8_t i = 1; i < 4; ++i) {
-                auto& part = component_buffer(entry, i);
-                part.point(gate.data() + position);
-                position += part.size();
-            }
-            lock_buffer(gate);
+            bind_pair_views(entry);
+            lock_read_buffer(gate);
             return true;
         }
 #endif
@@ -283,7 +288,7 @@ bool MoeSsdCache::read_job(const IoJob& job) {
             segments.push_back({part.data(), part.size()});
         }
         if (!transport_->read_segments(offset, segments)) return false;
-        for (uint8_t i = 0; i < 4; ++i) lock_buffer(component_buffer(entry, i));
+        for (uint8_t i = 0; i < 4; ++i) lock_read_buffer(component_buffer(entry, i));
         return true;
     }
     if (job.component == 4 || job.component == 5) {
@@ -317,8 +322,8 @@ bool MoeSsdCache::read_job(const IoJob& job) {
                         {scales.data(), scales.size()}}))
                     return false;
             }
-            lock_buffer(data);
-            lock_buffer(scales);
+            lock_read_buffer(data);
+            lock_read_buffer(scales);
             return true;
         };
         return job.component == 4 ? read_tensor(0, 1)
@@ -346,7 +351,7 @@ bool MoeSsdCache::read_job(const IoJob& job) {
         } else
 #endif
         if (!read_buffer(dst, offset)) return false;
-        lock_buffer(dst);
+        lock_read_buffer(dst);
         return true;
     }
 #if !defined(__APPLE__)
@@ -355,7 +360,7 @@ bool MoeSsdCache::read_job(const IoJob& job) {
             ByteBuffer& dst = component_buffer(*job.entries[i], job.component);
             if (dst.size() != bytes_per_entry || !read_buffer(dst, offset + i * bytes_per_entry))
                 return false;
-            lock_buffer(dst);
+            lock_read_buffer(dst);
         }
         return true;
     }
@@ -374,8 +379,75 @@ bool MoeSsdCache::read_job(const IoJob& job) {
     if (!transport_->read_segments(offset, segments))
         return false;
     for (Entry* entry : job.entries)
-        lock_buffer(component_buffer(*entry, job.component));
+        lock_read_buffer(component_buffer(*entry, job.component));
     return true;
+}
+
+bool MoeSsdCache::take_io_job(IoJob& job, bool wait) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (wait) io_cv_.wait(lock, [&] { return stop_io_ || !io_jobs_.empty() || !low_priority_io_jobs_.empty(); });
+    auto& jobs = io_jobs_.empty() ? low_priority_io_jobs_ : io_jobs_;
+    if (jobs.empty()) return false;
+    job = std::move(jobs.front());
+    jobs.pop_front();
+    return true;
+}
+
+void MoeSsdCache::complete_io_job(const IoJob& job, bool ok, int slot) {
+    std::string trace_args;
+    if (mollm_trace::enabled() && !job.entries.empty()) {
+        const Entry& first = *job.entries.front();
+        const char* component = job.component == IoJob::ExpertPair ? "expert_pair"
+                              : job.component == 4 ? "gate_tensor"
+                              : job.component == 5 ? "down_tensor"
+                              : job.component == 0 ? "gate_data"
+                              : job.component == 1 ? "gate_scales"
+                              : job.component == 2 ? "down_data" : "down_scales";
+        trace_args = "{\"layer\":" + std::to_string(first.gate_up->spec.layer) +
+                     ",\"first_expert\":" + std::to_string(first.expert) +
+                     ",\"experts\":" + std::to_string(job.entries.size()) +
+                     ",\"component\":\"" + component + "\""
+                     ",\"kind\":\"" + (job.speculative ? "prefetch" : "route") + "\"}";
+    }
+    if (job.read_start_ns) {
+        const char* name = job.speculative ? "pread.prefetch" : "pread.route";
+        mollm_trace::record_duration("ssd.io", name, job.read_start_ns, mollm_trace::now_ns(),
+                                     trace_args, job.speculative ? "yellow" : "good", slot);
+    }
+    if (job.trace_id != 0) {
+        mollm_trace::record_flow("ssd.io", "queued_read", mollm_trace::now_ns(),
+                                 job.trace_id, false, trace_args, slot);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (Entry* entry : job.entries) {
+            if (entry->pending_reads > 0) --entry->pending_reads;
+            if (!ok && entry->state == Entry::State::Loading)
+                entry->state = Entry::State::LoadingFailed;
+            if (entry->pending_reads == 0) {
+                entry->state = entry->state == Entry::State::LoadingFailed
+                                   ? Entry::State::Failed
+                                   : Entry::State::Ready;
+                for (auto& waiter : entry->waiters) {
+                    if (auto queue = waiter.lock()) {
+                        --queue->loading;
+                        if (entry->is_ready()) queue->ready.push_back(entry->expert);
+                        else queue->read_failed = true;
+                    }
+                }
+                entry->waiters.clear();
+                if (entry->is_ready()) {
+                    const uint64_t bytes = entry->bytes();
+                    bytes_read_ += bytes;
+                    if (entry->load_origin_speculative)
+                        prefetch_load_bytes_ += bytes;
+                    else
+                        demand_load_bytes_ += bytes;
+                }
+            }
+        }
+    }
+    ready_cv_.notify_all();
 }
 
 void MoeSsdCache::io_worker_main(int worker_index) {
@@ -386,82 +458,52 @@ void MoeSsdCache::io_worker_main(int worker_index) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
     if (mollm_trace::enabled()) {
-        const std::string name = "ssd-io-" + std::to_string(worker_index);
+        const std::string name = read_queue_ ? "ssd-aio" : "ssd-io-" + std::to_string(worker_index);
         mollm_trace::set_thread_name(name.c_str());
     }
+    // An ordinary worker owns one blocking job. A queued backend uses one
+    // thread for submission and completion and one stable job slot per read.
+    const size_t depth = read_queue_ ? size_t(io_workers_count_) : 0;
+    std::vector<IoJob> pending(depth);
+    std::vector<size_t> available;
+    for (size_t i = 0; i < depth; ++i) available.push_back(i);
     for (;;) {
+        const bool in_flight = available.size() < depth;
         IoJob job;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            io_cv_.wait(lock, [&] {
-                return stop_io_ || !io_jobs_.empty() ||
-                       !low_priority_io_jobs_.empty();
-            });
-            if (stop_io_ && io_jobs_.empty() && low_priority_io_jobs_.empty()) return;
-            if (!io_jobs_.empty()) {
-                job = std::move(io_jobs_.front());
-                io_jobs_.pop_front();
-            } else {
-                job = std::move(low_priority_io_jobs_.front());
-                low_priority_io_jobs_.pop_front();
-            }
-        }
-        std::string trace_args;
-        if (mollm_trace::enabled() && !job.entries.empty()) {
-            const Entry& first = *job.entries.front();
-            const char* component = job.component == IoJob::ExpertPair ? "expert_pair"
-                                  : job.component == 4 ? "gate_tensor"
-                                  : job.component == 5 ? "down_tensor"
-                                  : job.component == 0 ? "gate_data"
-                                  : job.component == 1 ? "gate_scales"
-                                  : job.component == 2 ? "down_data" : "down_scales";
-            trace_args = "{\"layer\":" + std::to_string(first.gate_up->spec.layer) +
-                         ",\"first_expert\":" + std::to_string(first.expert) +
-                         ",\"experts\":" + std::to_string(job.entries.size()) +
-                         ",\"component\":\"" + component + "\""
-                         ",\"kind\":\"" + (job.speculative ? "prefetch" : "route") + "\"}";
-        }
-        bool ok = false;
-        {
-            mollm_trace::ScopedEvent trace_event(
-                "ssd.io", job.speculative ? "pread.prefetch" : "pread.route", trace_args,
-                job.speculative ? "yellow" : "good");
-            ok = read_job(job);
-        }
-        if (job.trace_id != 0) {
-            mollm_trace::record_flow("ssd.io", "queued_read", mollm_trace::now_ns(),
-                                     job.trace_id, false, trace_args);
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (Entry* entry : job.entries) {
-                if (entry->pending_reads > 0) --entry->pending_reads;
-                if (!ok && entry->state == Entry::State::Loading)
-                    entry->state = Entry::State::LoadingFailed;
-                if (entry->pending_reads == 0) {
-                    entry->state = entry->state == Entry::State::LoadingFailed
-                                       ? Entry::State::Failed
-                                       : Entry::State::Ready;
-                    for (auto& waiter : entry->waiters) {
-                        if (auto queue = waiter.lock()) {
-                            --queue->loading;
-                            if (entry->is_ready()) queue->ready.push_back(entry->expert);
-                            else queue->read_failed = true;
-                        }
-                    }
-                    entry->waiters.clear();
-                    if (entry->is_ready()) {
-                        const uint64_t bytes = entry->bytes();
-                        bytes_read_ += bytes;
-                        if (entry->load_origin_speculative)
-                            prefetch_load_bytes_ += bytes;
-                        else
-                            demand_load_bytes_ += bytes;
+        if ((!read_queue_ || !available.empty()) && take_io_job(job, !in_flight)) {
+            job.read_start_ns = mollm_trace::now_ns();
+#if !defined(__APPLE__)
+            if (read_queue_ && job.component == IoJob::ExpertPair && job.entries.size() == 1) {
+                auto& entry = *job.entries.front();
+                auto& gate = entry.gate_up_data;
+                if (gate.direct() && entry.gate_up_scales.is_view) {
+                    const auto range = gate.direct_range(component_offset(entry, 0));
+                    const size_t slot = available.back();
+                    if (range.bytes <= gate.allocated &&
+                        read_queue_->submit(slot, range.offset, gate.storage.get(), range.bytes)) {
+                        pending[slot] = std::move(job);
+                        available.pop_back();
+                        continue;
                     }
                 }
             }
+#endif
+            const bool ok = read_job(job);
+            complete_io_job(job, ok);
+            continue;
         }
-        ready_cv_.notify_all();
+        if (!in_flight) return;  // Stopping with both queues empty.
+        const auto done = read_queue_->wait();
+        auto& completed = pending[done.slot];
+#if !defined(__APPLE__)
+        if (done.ok) {
+            Entry& entry = *completed.entries.front();
+            bind_pair_views(entry);
+            lock_read_buffer(entry.gate_up_data);
+        }
+#endif
+        complete_io_job(completed, done.ok, static_cast<int>(done.slot));
+        available.push_back(done.slot);
     }
 }
 

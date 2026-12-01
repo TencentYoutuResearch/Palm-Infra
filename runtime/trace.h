@@ -12,12 +12,13 @@ void start(const std::string& path);
 bool enabled();
 uint64_t now_ns();
 void set_thread_name(const char* name);
+// Concurrent operations on one submitter can specify a logical display lane.
 void record_duration(const char* category, const char* name,
                      uint64_t start_ns, uint64_t end_ns,
                      const std::string& args_json = {},
-                     const char* color_name = nullptr);
+                     const char* color_name = nullptr, int lane = -1);
 void record_flow(const char* category, const char* name, uint64_t timestamp_ns,
-                 uint64_t flow_id, bool start, const std::string& args_json = {});
+                 uint64_t flow_id, bool start, const std::string& args_json = {}, int lane = -1);
 bool write();
 
 class ScopedEvent {

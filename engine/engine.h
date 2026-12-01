@@ -89,6 +89,8 @@ struct EngineConfig {
     // packages carrying `moe_expert_storage` metadata.
     size_t moe_ssd_cache_bytes = 0;
     int moe_ssd_io_workers = 8;
+    // Optional expert source using the same absolute offsets as the local package.
+    std::shared_ptr<mollm::RangeTransport> moe_expert_transport;
     // Decode-only next-layer gate prefetch. Enabled with the shared SSD pool.
     bool moe_ssd_cross_layer_prefetch = true;
     // Number of early MoE layers to prioritize in the SSD expert cache.

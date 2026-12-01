@@ -111,7 +111,12 @@ int main() {
         check_reads(*file, object, "file transport reads");
         uint8_t byte = 0;
         check(!file->read(object.size(), &byte, 1), "file read past the end fails");
+        const auto before_partial = file->stats();
         check(!file->read_segments(object.size() - 1, {{&byte, 1}, {&byte, 1}}), "file segments past the end fail");
+        const auto partial = file->stats().since(before_partial);
+        check(partial.completed == 1 && partial.failures == 1 && partial.transferred_bytes == 1 &&
+              partial.buffered_file_bytes == 1 && partial.direct_file_bytes == 0,
+              "failed buffered readv counts the prefix actually returned");
     }
     check(mollm::FileRangeTransport::open(path + ".missing") == nullptr, "missing file is rejected");
     if (file) check(file->direct_alignment() == 0, "default file transport has no direct path");
@@ -142,6 +147,7 @@ int main() {
             check(direct->read(8 * unit, aligned, 16 * unit) && direct->direct_reads() == 1 &&
                   !std::memcmp(aligned, large.data() + 8 * unit, 16 * unit), "aligned read takes the direct path");
             // An aligned read may run past the end by less than one unit.
+            const auto before_tail = direct->stats();
             const size_t last = large.size() / unit * unit;
             std::memset(aligned, 0xee, 2 * unit);
             check(direct->read(last, aligned, unit) && direct->direct_reads() == 2 &&
@@ -150,10 +156,42 @@ int main() {
             check(direct->read(last - unit, aligned, 2 * unit) &&
                   !std::memcmp(aligned, large.data() + last - unit, large.size() - last + unit),
                   "aligned read ending past the end");
+            const auto tail = direct->stats().since(before_tail);
+            check(tail.completed == 2 && tail.direct_file_bytes == unit + 2 * (large.size() - last) &&
+                  tail.transferred_bytes == tail.direct_file_bytes && tail.buffered_file_bytes == 0,
+                  "O_DIRECT short final blocks count only bytes returned");
             const uint64_t before = direct->direct_reads();
             check(direct->read(8 * unit, aligned + 1, unit) && direct->read(8 * unit + 1, aligned, unit) &&
                   direct->read(8 * unit, aligned, unit - 1) && direct->direct_reads() == before,
                   "any misalignment falls back to the page cache");
+            if (auto queue = direct->open_read_queue(2)) {
+                const auto baseline = direct->stats();
+                const bool a = queue->submit(0, 0, aligned, unit);
+                const bool b = queue->submit(1, last, aligned + unit, unit);
+                check(a && b && !queue->submit(0, unit, aligned, unit) &&
+                      !queue->submit(2, unit, aligned, unit), "AIO slots stay owned until reaped");
+                const auto busy = direct->stats().since(baseline);
+                check(busy.inflight == 2 && busy.inflight_bytes == 2 * unit && busy.active_ns > 0,
+                      "overlapping reads are visible to a phase snapshot");
+                unsigned seen = 0;
+                for (int i = 0; i < int(a) + int(b); ++i) {
+                    const auto done = queue->wait();
+                    check(done.ok && done.slot < 2, "both direct reads complete");
+                    if (done.slot < 2) seen |= 1u << done.slot;
+                }
+                const auto finished = direct->stats().since(baseline);
+                check(seen == 3 && !std::memcmp(aligned, large.data(), unit) &&
+                      !std::memcmp(aligned + unit, large.data() + last, large.size() - last),
+                      "AIO delivers a full block and the short EOF block to the right slots");
+                check(!finished.inflight && finished.completed == 2 && finished.failures == 0 &&
+                      finished.direct_file_bytes == unit + large.size() - last &&
+                      finished.buffered_file_bytes == 0 && finished.active_ns >= busy.active_ns,
+                      "AIO counts physical bytes and overlapping active time");
+                check(queue->submit(0, unit, aligned, unit), "completed slot can be reused");
+                queue.reset();
+                check(!std::memcmp(aligned, large.data() + unit, unit) && !direct->stats().inflight,
+                      "destroying the queue drains an accepted read");
+            }
             std::free(raw);
 
             // An expert cache on a direct transport reads every payload from
@@ -230,7 +268,7 @@ int main() {
             const size_t pair_size = 2 * (fp4_gate.data_bytes + fp4_gate.scales_bytes);
             fp4_gate.expert_stride = fp4_down.expert_stride = pair_size;
             MoeSsdCache packed;
-            const bool opened = packed.open(direct, pair_size, 1) &&
+            const bool opened = packed.open(direct, pair_size, 2, false, false, true) &&
                 packed.add_source(fp4_gate) && packed.add_source(fp4_down);
             check(opened, "register packed NVFP4 expert pair");
             const uint64_t before_pair = direct->direct_reads();
@@ -246,6 +284,22 @@ int main() {
             }
             check(direct->direct_reads() == before_pair + 3 && direct->cached_reads() == cached_before,
                   "one direct device read per packed expert miss");
+            if (auto queue = direct->open_read_queue(1)) {
+                alignas(4096) uint8_t block[4096];
+                const auto baseline = direct->stats();
+                check(truncate(local.c_str(), 0) == 0, "truncate fixture to test an unexpected EOF");
+                const bool submitted = queue->submit(0, 0, block, sizeof(block));
+                check(submitted && !queue->wait().ok, "unexpected EOF produces a failed completion");
+                check(direct->stats().since(baseline).failures == 1 && !direct->stats().inflight,
+                      "failed completion retires the slot and the transport gauge");
+                auto* g = packed.find_source("fg");
+                auto* d = packed.find_source("fd");
+                const bool admitted = opened && packed.request_many(g, d, {2});
+                check(admitted && packed.ready_queue(g, d, {2})->take(true).status == ExpertBatchStatus::Failed,
+                      "a failed queued read wakes the expert consumer");
+
+            }
+
         }
         unlink(local.c_str());
     }
@@ -253,6 +307,20 @@ int main() {
     mollm::MemoryRangeTransport memory(object.data(), object.size());
     check(!std::strcmp(memory.kind(), "memory"), "memory transport kind");
     check_reads(memory, object, "memory transport reads");
+    memory.set_latency_sample_period(1);
+    const auto baseline = memory.stats();
+    uint8_t parts[2];
+    check(memory.read_segments(0, {{parts, 1}, {parts + 1, 1}}), "metered segmented read");
+    std::vector<uint8_t> large_read(object.size());
+    check(memory.read(0, large_read.data(), large_read.size()), "metered multi-block read");
+    memory.set_latency_sample_period(0);
+    check(memory.read(0, parts, 1), "read with latency sampling disabled");
+    const auto measured = memory.stats().since(baseline);
+    check(measured.completed == 3 && measured.transferred_bytes == object.size() + 3 &&
+          !measured.direct_file_bytes && !measured.buffered_file_bytes && measured.inflight == 0 &&
+          measured.inflight_bytes == 0 && measured.latency[0].samples == 1 &&
+          measured.latency[1].samples == 1 && measured.at >= baseline.at,
+          "segment counts, size buckets and byte totals are independent of sampling");
     uint8_t byte = 0;
     check(!memory.read(object.size(), &byte, 1) && !memory.read(UINT64_MAX, &byte, 1) &&
           !memory.read(1, &byte, SIZE_MAX), "memory read past the end fails");
@@ -291,6 +359,9 @@ int main() {
                                24, 1, false, false) &&
               from_memory.add_source(spec("g", 0)) && from_memory.add_source(spec("d", 12)) &&
               borrow_all(from_memory, package), "cache served from memory");
+        from_memory.reset_stats();
+        check(borrow_all(from_memory, package) && from_memory.stats().transport.completed == 0,
+              "cache hits produce no transport traffic after a phase reset");
         // A source that reaches past the transport's object is rejected.
         check(!from_memory.add_source(spec("past", 24)), "source beyond the transport is rejected");
     }
