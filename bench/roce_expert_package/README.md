@@ -1,0 +1,30 @@
+# Full-package RoCE expert benchmark
+
+The Spark client and EPYC server use identical copies of an `expert_pair_v2` model. Verify the package digest when deploying a replica. The server maps all paired expert weights from its local file and registers their pages in one read-only MR. During connection setup it sends the package offsets, lengths and MR offsets for each layer. A single RC QP serves CPU or CUDA inference. Several prompts can reuse the same registration and connection.
+
+## Reproduce the Spark / EPYC run
+
+Run these commands at the repository root. The harness uses Ethernet MTU 9000, Spark device `rocep1s0f0` at 10.200.0.1 (port 1, GID 5), and EPYC device `rocep65s0f0` at 10.200.0.2 (port 1, GID 3). Set `ROCE_SSH_HOST` to the SSH destination for the EPYC control connection. Both hosts need libibverbs development headers. The runner uses NUMA node 4 for the server thread and sets the server process's memlock limit using sudo prlimit.
+
+```sh
+src=bench/roce_expert_package
+work=$(mktemp -d)
+cmake -S . -B build_cuda -DMOLLM_CUDA=ON -DMOLLM_ROCE=ON
+sh "$src/build.sh" "$work"
+remote=$(ssh "$ROCE_SSH_HOST" 'mktemp -d /tmp/mollm-full-model-XXXXXXXX')
+echo "$remote" > "$work/remote"
+scp third_party/nlohmann/json.hpp "$src/expert_model.h" "$src/probe_link.h" "$src/serve.cpp" "$ROCE_SSH_HOST:$remote/"
+ssh "$ROCE_SSH_HOST" "cd '$remote' && g++ -std=c++17 -O2 serve.cpp -libverbs -o serve"
+python3 "$src/run.py" "$work" "$pkg" "$remote_pkg" cuda "What is 37 plus 58?" "写一句描写冬日清晨的中文短句。"
+```
+
+Set `pkg` and `remote_pkg` to the two model file paths. To compare tokens with local O_DIRECT inference, run the following commands. The validation client also reads back the first and last 4 KiB of every registered layer interval.
+
+```sh
+python3 "$src/check_local.py" "$pkg" "$work/results"
+python3 "$src/validate.py" "$work" "$pkg" "$remote_pkg" "$work/results"
+```
+
+## Recorded validation
+
+The 123,744,957,700-byte package had SHA-256 `15a7cb1ae80e308ab019c075a73c239ef7432391aa4820ebb0b558c8aeb2d1b7` on both hosts. The server registered 68,325,396,480 bytes for the 68,325,212,160 bytes of weights across 48 layers and 24,576 experts. Both prompts generated eight tokens on each compute backend, with one RDMA READ per decode miss. Each session verified all 96 region edges. An initial connection hit a transport retry timeout and the jumbo probe saw transient packet loss before the successful runs. [Remote results](results/validation.csv) · [Local references](results/local-references.csv)
