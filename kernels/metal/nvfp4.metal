@@ -282,3 +282,15 @@ kernel void matmul_nvfp4_unaligned_f32(device const float* x [[buffer(0)]],
         out[t*p.c_row_stride+row]=value*as_type<float>(bits);
     }
 }
+
+// Classify immutable resident down scales once; the host reads these flags
+// after command completion and keeps the steady-state reduction unchanged.
+kernel void nvfp4_validate_scale_class(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+ device uint* flags [[buffer(5)]],constant uint2& shape [[buffer(7)]],
+ uint expert [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+ const uint lane=tid&31,sg=tid>>5;const ulong count=ulong(shape.x)*shape.y;
+ uint invalid=0;for(ulong i=tid;i<count;i+=128){uint code=table.scales[expert][i];invalid|=uint(uchar(code-8u)>118u);}
+ invalid=simd_or(invalid);threadgroup uint partial[4];if(!lane)partial[sg]=invalid;
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ if(!tid)flags[expert]=(partial[0]|partial[1]|partial[2]|partial[3])?2u:1u;
+}

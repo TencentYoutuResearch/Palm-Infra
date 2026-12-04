@@ -1,6 +1,5 @@
 #include "kernels/cpu/matmul/matmul.h"
 #include "runtime/threading.h"
-#include "core/fp8.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,26 +19,6 @@ bool close(float lhs, float rhs, float relative_tolerance = 1e-5f) {
 }  // namespace
 
 int main() {
-    for(int code=0;code<256;++code) {
-        uint8_t byte=uint8_t(code);float value=decode_fp8_e4m3fn(byte);
-        bool expected=std::isfinite(value) && value>=0x1p-6f;
-        if(mollm::e4m3fn_all_positive_normal(&byte,1)!=expected)return 1;
-    }
-    for(size_t count:{size_t(1),size_t(15),size_t(16),size_t(17),size_t(63),size_t(64),size_t(65),size_t(65536)}) {
-        std::vector<uint8_t> storage(count+2,0xff);auto* codes=storage.data()+1;
-        for(size_t i=0;i<count;++i)codes[i]=uint8_t(8+i%119);
-        if(!mollm::e4m3fn_all_positive_normal(codes,count))return 1;
-        for(uint8_t invalid:{uint8_t(0),uint8_t(7),uint8_t(127),uint8_t(128),uint8_t(129),uint8_t(255)})
-        for(size_t pos:{size_t(0),count/2,count-1}) {
-            uint8_t saved=codes[pos];codes[pos]=invalid;
-            if(mollm::e4m3fn_all_positive_normal(codes,count))return 1;
-            codes[pos]=saved;
-        }
-    }
-    uint8_t normal=0x38;
-    if(mollm::e4m3fn_all_positive_normal(nullptr,1) ||
-       mollm::e4m3fn_all_positive_normal(&normal,0))return 1;
-
     constexpr int M = 2;
     constexpr int N = 11;
     constexpr int K = 16;

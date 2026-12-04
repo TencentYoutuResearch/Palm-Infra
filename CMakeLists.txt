@@ -154,7 +154,6 @@ set(PUBLIC_CORE_HEADERS
     core/tensor.h
     core/qsa_limits.h
     core/fp16.h
-    core/fp8.h
     core/rwkv_params.h
     core/gdn_params.h
     core/attention_params.h
@@ -1750,6 +1749,9 @@ if(MOLLM_BUILD_TESTS)
         add_mollm_test(test_metal_routing tests/test_metal_routing.mm)
         set_tests_properties(test_metal_routing PROPERTIES SKIP_RETURN_CODE 77)
         set_source_files_properties(tests/test_metal_routing.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        add_mollm_test(test_metal_nvfp4_scales tests/test_metal_nvfp4_scales.mm)
+        set_tests_properties(test_metal_nvfp4_scales PROPERTIES SKIP_RETURN_CODE 77)
+        set_source_files_properties(tests/test_metal_nvfp4_scales.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         add_mollm_test(test_metal_ops tests/test_metal_ops.cpp)
         set_tests_properties(test_metal_ops PROPERTIES SKIP_RETURN_CODE 77)
 

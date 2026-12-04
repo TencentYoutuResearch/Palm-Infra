@@ -5,7 +5,6 @@
 #include "backends/metal/pipeline_cache.h"
 #include "kernels/metal/metal_common.h"
 #include "runtime/expert_provider.h"
-#include "core/fp8.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include <array>
 #include <algorithm>
@@ -19,9 +18,11 @@ struct MetalMoeOps::Nvfp4ResidentLayer {
     std::vector<ExpertLease> leases;
     id<MTLBuffer> gate_args=nil,down_args=nil,reduce_args=nil,reduce_scales=nil;
     bool reduce_scales_attempted=false,reduce_scales_checked=false,reduce_scales_normal=false;
+    bool down_validation_attempted=false;
+    id<MTLCommandBuffer> down_validation_command=nil;
     std::vector<id<MTLResource>> resources;
     bool gate_packed=false,down_packed=false,gate_adaptive_supported=true;
-    NSUInteger gate_scale_class_offset=0;
+    NSUInteger scale_class_offset=0;
     bool fused_reduce=std::getenv("MOLLM_METAL_NVFP4_UNFUSED_REDUCE")==nullptr;
 };
 
@@ -38,15 +39,15 @@ std::shared_ptr<MetalMoeOps::Nvfp4ResidentLayer> MetalMoeOps::nvfp4_resident_lay
     if(!arguments)return {};
     std::unordered_set<void*> resource_handles;
     for(int projection=0;projection<2;++projection) {
-        const size_t property_bytes=projection?0:size_t(experts)*sizeof(uint32_t);
+        const size_t property_bytes=size_t(experts)*sizeof(uint32_t);
         id<MTLBuffer> table=[device_ newBufferWithLength:arguments.encodedLength+property_bytes options:MTLResourceStorageModeShared];
         if(!table)return {};
-        if(!projection) {
-            layer->gate_scale_class_offset=arguments.encodedLength;
-            // GPU-owned classification: 0=unknown, 1=positive normal, 2=other.
-            std::memset(static_cast<uint8_t*>(table.contents)+arguments.encodedLength,0,property_bytes);
-            if(commands_->schedule_profile)commands_->schedule_stats["moe.resident_gate_scale_class_bytes"].calls+=property_bytes;
-        }
+        layer->scale_class_offset=arguments.encodedLength;
+        // GPU-owned classification: 0=unknown, 1=positive normal, 2=other.
+        std::memset(static_cast<uint8_t*>(table.contents)+arguments.encodedLength,0,property_bytes);
+        if(commands_->schedule_profile)
+            commands_->schedule_stats[projection?"moe.resident_down_scale_class_bytes":
+                "moe.resident_gate_scale_class_bytes"].calls+=property_bytes;
         [arguments setArgumentBuffer:table offset:0];
         bool& pair=projection?layer->down_packed:layer->gate_packed;
         for(int e=0;e<experts;++e) {
@@ -76,18 +77,16 @@ std::shared_ptr<MetalMoeOps::Nvfp4ResidentLayer> MetalMoeOps::nvfp4_resident_lay
 
 bool MetalMoeOps::nvfp4_reduce_scales_normal(Nvfp4ResidentLayer& layer) {
     if(layer.reduce_scales_checked)return layer.reduce_scales_normal;
-    layer.reduce_scales_checked=true;
-    MetalCommandContext::ScheduleScope timing(commands_,"moe.validate_reduce_scales");
+    // Shared-memory flags become CPU-readable only after their command has
+    // completed. An unknown or failed validation never admits the normal path.
+    if(!layer.down_validation_command ||
+       layer.down_validation_command.status!=MTLCommandBufferStatusCompleted)return false;
+    const auto* flags=reinterpret_cast<const uint32_t*>(
+        static_cast<const uint8_t*>(layer.down_args.contents)+layer.scale_class_offset);
     bool normal=!layer.leases.empty();
-    for(const auto& lease:layer.leases) {
-        const auto& t=lease.down;const size_t count=size_t(t.shape[0])*(t.shape[1]/16);
-        if(!mollm::e4m3fn_all_positive_normal(t.nvfp4_scales,count)){normal=false;break;}
-    }
-    layer.reduce_scales_normal=normal;
-    if(commands_->schedule_profile) {
-        commands_->schedule_stats["moe.resident_reduce_scale_bytes"];
-        if(normal)++commands_->schedule_stats["moe.resident_reduce_normal_layers"].calls;
-    }
+    for(size_t e=0;e<layer.leases.size();++e)normal&=flags[e]==1u;
+    layer.reduce_scales_checked=true;layer.reduce_scales_normal=normal;
+    layer.down_validation_command=nil;
     return normal;
 }
 
@@ -221,7 +220,9 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
            dw.shape[0]!=hidden || dw.shape[1]!=inter)return false;
         id<MTLComputePipelineState> reduce_pipeline=nil;
         id<MTLBuffer> reduce_arguments=nil;
-        if(tokens==1 && resident->fused_reduce && inter<1024 && hidden>=128 && top<=16) {
+        if(tokens==1 && resident->fused_reduce && inter<1024 && hidden>=128 && top<=16 &&
+           (resident->reduce_scales_checked || (resident->down_validation_command &&
+            resident->down_validation_command.status==MTLCommandBufferStatusCompleted))) {
             bool normal=nvfp4_reduce_scales_normal(*resident);
             auto candidate=pipelines_->pipeline(normal?"nvfp4_selected_reduce_normal_scales_bf16":
                 "nvfp4_selected_reduce_f16_scales_bf16");
@@ -236,6 +237,22 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         auto resident_encoder=commands_->ensure_encoder();
         [resident_encoder useResources:resident->resources.data()
             count:resident->resources.size() usage:MTLResourceUsageRead];
+        if(!resident->down_validation_attempted && resident->fused_reduce &&
+           inter<1024 && hidden>=128 && top<=16) {
+            resident->down_validation_attempted=true;
+            auto validation=pipelines_->pipeline("nvfp4_validate_scale_class");
+            if(validation && validation.maxTotalThreadsPerThreadgroup>=128) {
+                [resident_encoder setComputePipelineState:validation];
+                [resident_encoder setBuffer:resident->down_args offset:0 atIndex:0];
+                [resident_encoder setBuffer:resident->down_args offset:resident->scale_class_offset atIndex:5];
+                const uint32_t shape[]={uint32_t(hidden),uint32_t(inter/16)};
+                [resident_encoder setBytes:shape length:sizeof(shape) atIndex:7];
+                [resident_encoder dispatchThreadgroups:MTLSizeMake(experts,1,1)
+                    threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                [resident_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                resident->down_validation_command=commands_->cmd;
+            }
+        }
         launch("moe_sort_routes",{&ids,&weights},&p,sizeof(p),tokens);
         const int selections=top*tokens;
         Tensor mid=temporary(inter,selections),routes=temporary(selections,1,Precision::INT32);
@@ -260,7 +277,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
             if(!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup){dispatch_failed_=true;return;}
             [enc setComputePipelineState:pipeline];
             if(use_adaptive) {
-                [enc setBuffer:table offset:resident->gate_scale_class_offset atIndex:5];
+                [enc setBuffer:table offset:resident->scale_class_offset atIndex:5];
                 if(commands_->schedule_profile)++commands_->schedule_stats["moe.resident_gate_adaptive"].calls;
             }
             [enc setBuffer:table offset:0 atIndex:0];

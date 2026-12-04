@@ -4,6 +4,38 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## GPU validation of resident reduction scales
+
+Resident NVFP4 down scales are classified once on the GPU, one workgroup per
+expert. The host reads the small Shared-buffer flag array only after the
+recorded command buffer completes. Until then, the existing general projection
+and reduction remain available without a new wait. Validated positive-normal
+layers keep the previous branch-free fused reduction. Other layers retain the
+FP16 scale cache: a direct raw-scale reduction prototype matched output bits,
+but measured approximately 4% slower and was discarded. No new runtime switch
+or model-name condition is introduced.
+
+This removes the CPU full-layer scale scan and its now-unused header, public
+install entry and CPU-only validation tests. The GPU classifier has 160 oracle
+cases covering all 256 codes, short/tail/65536-byte spans, a single invalid
+byte at several positions including the last expert's last byte, repeated
+classification and offset canaries. Existing resident tests cover cold and
+completed-validation paths, both layouts, normal/mixed scales, coherent global
+scale edits, exact fused/unfused results and allocation lifetime.
+
+M5 Pro model-first-use pp32/tg16 ABBA/BAAB decode-phase medians were
+**280.370 → 233.230 ms** and **269.735 → 234.640 ms**. An independent
+scheduling profile attributed 32.538 ms to the old 40-layer CPU validation;
+that scan is gone, while both paths recorded 600 fused reductions. Cold
+prefill varied substantially with process/page/compiler state, so these data
+establish no total startup or TTFT improvement. Warm pp32/tg64 medians moved
+69.090 → 68.855 and 68.940 → 68.935 tok/s; there is no steady-state throughput
+gain claim. The 8 cold and 24 warm token sequences agree within each protocol,
+and 105/467-target loss CSVs are byte-identical. All 106 tests pass, including
+the package-install test after removal of the obsolete header's install entry.
+Matched binaries/libraries, raw logs and summaries are under
+`bench-results/metal-nvfp4-gpu-scale-validation/` in the workspace.
+
 ## Read-only E4M3FN decode bits
 
 The shared Metal E4M3FN decoder reads canonical FP32 bit patterns from a
