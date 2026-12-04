@@ -4,6 +4,29 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Balanced staging owners for narrow W4 tiles
+
+The M64 W4 tensor kernel reuses one G128 scale across four K32 slices only
+when the staging owners already fill the workgroup. Narrow N8 tiles instead
+use the existing flattened slice-staging loop, spreading work across more
+threads. This is one compile-time condition on tile work, not a model or
+runtime tuning switch. Tensor dimensions, half staging, K32 accumulation and
+output storage are unchanged; no new pipeline or helper is introduced.
+
+The retained path matches the previous GPU output bits on 252 shape/stride/
+offset/canary cases with nonbinary inputs, and separately passes the existing
+independent decoded-weight double oracle using binary inputs. Twelve timed
+shape cases include N256. On M5 Pro, G128 narrow primitive latency improved
+substantially: M32/K8192 G128 latency was 64.455 → 48.354 microseconds
+for N4 and 72.095 → 59.549 microseconds for N256. G32 primitive results were
+mixed. The resident G32 validation
+package measured pp32/tg64 prefill **272.570 → 274.455 tok/s (+0.69%)** in
+ABBA and **272.775 → 274.205 tok/s (+0.52%)** in BAAB. No decode gain is
+claimed. All 24 generated sequences match. All 105 CTests pass, and the
+105/467-target loss CSVs are byte-identical to the preceding implementation.
+Raw logs and matched libraries/
+binaries are in `bench-results/metal-w4-n8-stage-owners/`.
+
 ## SIMD stable route buckets
 
 The small resident-batch bucket kernel now assigns one 32-lane SIMD group to

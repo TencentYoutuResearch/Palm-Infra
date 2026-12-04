@@ -604,8 +604,9 @@ inline void gemm_tensor_w4_m64(
         const bool full_g128 =
             FC_W4_A16_G128 ||
             (gs == 128 && loop_k + 4 * NK <= K);
-        if (full_g128) {
-          // Narrow tiles have fewer scale/weight staging owners.
+        // Reuse one scale across slices only when their staging owners
+        // already fill the workgroup; otherwise distribute the slices.
+        if (full_g128 && A_WORK >= NUM_THREADS) {
           if (tiitg < A_WORK) {
             const int nl =
                 (int)tiitg / (NK / UNROLL);
