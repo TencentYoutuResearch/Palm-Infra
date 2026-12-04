@@ -588,9 +588,10 @@ int main() {
     }
 
     // ---- Decode ShortConv + GDN fusion: compare against the two-op path ----
-    // Cover both Qwen3.5 head layouts: one and two value heads per key head.
-    for (int repeat : {1, 2}) for (bool sigmoid_gate : {false, true}) {
-        const int H = 2, VH = H*repeat, K = 128, Vd = 128, ks = 4;
+    // Cover fixed/dynamic K and small/wide value-head threadgroups.
+    for (int K : {64, 128})
+    for (int repeat : {1, 2, 4, 8}) for (bool sigmoid_gate : {false, true}) {
+        const int H = 2, VH = H*repeat, Vd = 128, ks = 4;
         const int qkv_dim = H*K;
         const int qkv_total = 2*qkv_dim + VH*Vd;
         const int zdim = VH*Vd;
@@ -644,7 +645,7 @@ int main() {
 
         char label[96];
         snprintf(label, sizeof(label),
-                 "GDN_CONV_DECODE repeat=%d sigmoid=%d output/state parity", repeat, int(sigmoid_gate));
+                 "GDN_CONV_DECODE K%d repeat=%d sigmoid=%d output/state parity", K, repeat, int(sigmoid_gate));
         const bool ok_out =
             close((const float*)Ofused.data, (const float*)Oref.data,
                   zdim, 4e-3f, 4e-3f);

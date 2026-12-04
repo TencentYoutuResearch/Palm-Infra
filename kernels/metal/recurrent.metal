@@ -408,6 +408,33 @@ inline float gdn_softplus(float x) {
     return log(1.0f + exp(x));
 }
 
+constant bool FC_GDN_CACHE_K128 [[function_constant(12)]];
+constant bool FC_GDN_HAS_CACHE_K128 = is_function_constant_defined(FC_GDN_CACHE_K128);
+
+// Cache decayed state only in the fixed-K specialization. Each column keeps
+// the established sequential dot order and updates its independent state.
+template<int CachedK>
+__attribute__((always_inline)) inline float gdn_state_column(device float* state_h, threadgroup const float* sk,
+    threadgroup const float* sq, int K, int V, int dv,
+    float gexp, float beta, float vv, float scale) {
+    float decayed[CachedK ? CachedK : 1];
+    float kv = 0.0f, attn_decay = 0.0f, qk = 0.0f;
+    #pragma unroll
+    for (int dk = 0; dk < (CachedK ? CachedK : K); ++dk) {
+        const float r = state_h[dk*V + dv] * gexp;
+        if (CachedK) decayed[dk] = r;
+        kv += r * sk[dk];
+        attn_decay += r * sq[dk];
+        qk += sk[dk] * sq[dk];
+    }
+    const float delta = (vv - kv) * beta;
+    #pragma unroll
+    for (int dk = 0; dk < (CachedK ? CachedK : K); ++dk)
+        state_h[dk*V + dv] =
+            (CachedK ? decayed[dk] : state_h[dk*V + dv] * gexp) + sk[dk] * delta;
+    return (attn_decay + delta*qk) * scale;
+}
+
 // Decode-only ShortConv + GDN fusion. A threadgroup owns one key head and all
 // value heads that share it (one for 0.8B, two for 4B). This ownership is
 // important: q/k convolution state is shared by those value heads and must be
@@ -545,18 +572,9 @@ kernel void gdn_conv_decode_f32(
     device float* state_h =
         STATE + p.state_offset + (uint)(vh*K*V);
 
-    float kv = 0.0f, attn_decay = 0.0f, qk = 0.0f;
-    for (int dk = 0; dk < K; ++dk) {
-        const float r = state_h[dk*V + dv] * gexp;
-        kv += r * sk[dk];
-        attn_decay += r * sq[dk];
-        qk += sk[dk] * sq[dk];
-    }
-    const float delta = (vv - kv) * beta;
-    for (int dk = 0; dk < K; ++dk)
-        state_h[dk*V + dv] =
-            state_h[dk*V + dv] * gexp + sk[dk] * delta;
-    const float attn = (attn_decay + delta*qk) * p.scale;
+    const float attn = (FC_GDN_HAS_CACHE_K128 ? FC_GDN_CACHE_K128 : false)
+        ? gdn_state_column<128>(state_h,sk,sq,K,V,dv,gexp,beta,vv,p.scale)
+        : gdn_state_column<0>(state_h,sk,sq,K,V,dv,gexp,beta,vv,p.scale);
 
     const float part = simd_sum(attn*attn);
     const uint vsg = (uint)dv >> 5;

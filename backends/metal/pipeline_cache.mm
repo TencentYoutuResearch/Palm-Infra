@@ -51,6 +51,26 @@ id<MTLComputePipelineState> MetalPipelineCache::pipeline(const char* name) {
     return state;
 }
 
+id<MTLComputePipelineState> MetalPipelineCache::gdn_conv_decode(bool cache_k128) {
+    const std::string key = cache_k128 ? "gdn_conv_decode:k128" : "gdn_conv_decode:generic";
+    auto found = impl_->specialized.find(key);
+    if (found != impl_->specialized.end()) return found->second;
+    MTLFunctionConstantValues* constants = [[MTLFunctionConstantValues alloc] init];
+    [constants setConstantValue:&cache_k128 type:MTLDataTypeBool atIndex:12];
+    NSError* error = nil;
+    auto function = [impl_->library newFunctionWithName:@"gdn_conv_decode_f32"
+        constantValues:constants error:&error];
+    id<MTLComputePipelineState> state = function
+        ? [impl_->device newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!state) {
+        std::fprintf(stderr,"MetalBackend: GDN K128 specialization unavailable: %s\n",
+            error ? error.localizedDescription.UTF8String : "?");
+        if (cache_k128) state = gdn_conv_decode(false);
+    }
+    impl_->specialized[key] = state;
+    return state;
+}
+
 id<MTLComputePipelineState> MetalPipelineCache::fa2(
         int dk, int dv, int nsg, int query_tile) {
     char key_buffer[64];

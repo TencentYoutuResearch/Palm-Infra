@@ -276,7 +276,10 @@ bool MetalRecurrentOps::dispatch(
             (NSUInteger)(2*p.k_dim) + 2*qk_nsg +
             (NSUInteger)repeat*v_nsg;
         id<MTLComputePipelineState> ps =
-            pipelines_->pipeline("gdn_conv_decode_f32");
+            pipelines_->gdn_conv_decode(p.k_dim == 128);
+        if (ps && threads > ps.maxTotalThreadsPerThreadgroup)
+            ps = pipelines_->gdn_conv_decode(false);
+        if (!ps || threads > ps.maxTotalThreadsPerThreadgroup) return false;
         [enc setComputePipelineState:ps];
         [enc setBuffer:buffer_of(&QKV) offset:0 atIndex:0];
         [enc setBuffer:buffer_of(&Aa)  offset:0 atIndex:1];

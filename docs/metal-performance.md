@@ -30,6 +30,39 @@ normalization modes, non-unit scaling, signed zeros and NaN/Inf inputs.
 All 105 CTests pass. Raw logs, captured binaries/libraries and SHA-256 checksums
 are in the local workspace's `bench-results/metal-route-simd/` directory.
 
+## GDN decode state reuse
+
+The generic fused ShortConv/Gated DeltaNet decode kernel specializes K=128
+through a Metal function constant. Its two sequential state loops are fully
+unrolled; each thread retains its column's decayed state for the update pass.
+This removes the second state read and decay multiplication while preserving
+the q/k dot order, state update, attention identity and output gate. Other K
+values use the original dynamic loop through the same helper. No model-name
+condition, expanded persistent buffer or environment switch is introduced.
+The pipeline cache explicitly specializes both the enabled and fallback cases.
+If the specialized pipeline cannot support the requested threadgroup size,
+dispatch selects the dynamic pipeline before encoding any work. All 105
+CTests pass, including K64/128 and repeat1/2/4/8 coverage for both output gates.
+
+Direct GPU checks compare output, GDN state and ShortConv state against the
+captured implementation after one step and after 700 further steps, with one
+or two value heads per key head and 2/16 key heads. All bits match. On the
+local M5 Pro, the representative H16/repeat2 primitive falls from roughly
+22.2 to 7.8 microseconds. Fully unrolling without state reuse measured about
+10.2 microseconds; specifying an unroll count failed to preserve this code
+generation and was replaced by full unrolling. Those intermediate variants
+remain outside the repository under `bench-results/metal-gdn-state-cache/`.
+
+Paired M5 Pro whole-model checks used pp32/tg64, threads4, ctx2048,
+temperature0, warmup1 and repeat3 per process, with resident non-PLE NVFP4
+weights and BF16 PLE offload. ABBA decode medians were 54.885 → 57.960 tok/s
+(+5.60%); BAAB medians were 55.075 → 58.005 tok/s (+5.32%). All 24 token
+sequences match, as do the 105/467-target loss CSVs byte for byte. Prefill
+changes varied between rounds and are not claimed as a gain from this
+decode-only specialization. These are local comparisons, separate from the
+strict llama.cpp benchmark protocol. Raw logs and matched host/shader pairs
+are in `bench-results/metal-gdn-state-cache/`.
+
 ## Narrow W4A16 prefill projections
 
 The M64 tensor GEMM shares one compile-time-width implementation for its
