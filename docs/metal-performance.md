@@ -4,6 +4,26 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## GDN prefill buffer-view offsets
+
+GDN prefill treats QKV as dim-major storage, but its bound-buffer offset is
+already measured in elements. The row-parallel, K-parallel and serial paths
+now address `offset + channel * sequence + token`. Previously they multiplied
+the view offset by sequence as well: a four-element view offset with six
+tokens started at element 24 instead of element 4, changing output and state.
+The zero-offset path retains its original addresses and arithmetic.
+
+The native operator regression first reproduces failure on all three original
+paths, then checks bit-identical output/state between a nonzero-offset QKV view
+and the original allocation. Each baseline also retains an independent CPU
+reference check; view padding remains untouched. No kernel, dispatch alternative
+or environment switch is introduced by this correction. It was discovered
+while validating a combined GDN preparation prototype; that optimization is
+not part of this fix. All 105 CTests pass; the existing 105/467-target loss
+CSVs for the zero-offset resident package are byte-identical to the preceding
+implementation. Local before/after failure and validation logs are in
+`bench-results/metal-gdn-combined-prepare/offset-*`.
+
 ## Balanced staging owners for narrow W4 tiles
 
 The M64 W4 tensor kernel reuses one G128 scale across four K32 slices only

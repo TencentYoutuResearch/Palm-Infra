@@ -692,8 +692,8 @@ int main() {
 
     // ---- GATED_DELTANET_PREFILL (seq>1): recurrence over tokens ----
     // Layout: qkv [qkv_total, seq] (dim-major); a/b/z/out [seq, dim] (seq-major).
-    {
-        int H = 4, VH = 4, K = 128, Vd = 128, S = 6;
+    for(int path=0;path<3;++path) {
+        int H = 4, VH = 4, K = path==0?128:64, Vd = path==2?320:128, S = 6;
         float l2eps = 1e-6f, rmseps = 1e-6f, scale = 1.0f/std::sqrt((float)K);
         int qkv_dim = H*K, qkv_total = 2*H*K + VH*Vd, zdim = VH*Vd;
         Tensor QKV = make_dev(mb, Precision::FP32, qkv_total, S);   // [qkv_total, seq]
@@ -759,8 +759,24 @@ int main() {
         }
         bool ok_out = close((const float*)O.data, ref.data(), (int)((size_t)zdim*S), 5e-3f, 5e-3f);
         bool ok_st  = close((const float*)ST.data, rst.data(), (int)st.size(), 5e-3f, 5e-3f);
-        CHECK(ok_out && ok_st,
-              "GDN_PREFILL H=4 K=128 V=128 S=6 strided A/B");
+        CHECK(ok_out && ok_st,"GDN_PREFILL row/K-parallel/serial paths with strided A/B");
+        std::vector<float> base_out((float*)O.data,(float*)O.data+ref.size());
+        std::vector<float> base_state((float*)ST.data,(float*)ST.data+st.size());
+        Tensor backing=make_dev(mb,Precision::FP32,int(qkv.size()+32),1);
+        std::fill_n((float*)backing.data,qkv.size()+32,12345.f);
+        Tensor view=backing;view.data=(float*)backing.data+4;
+        view.device.offset+=4*sizeof(float);
+        std::copy(QKV.shape,QKV.shape+4,view.shape);view.compute_strides();
+        std::memcpy(view.data,qkv.data(),qkv.size()*sizeof(float));
+        std::memcpy(ST.data,st.data(),st.size()*sizeof(float));
+        ins[0]=&view;
+        metal_op(mb,OpType::GATED_DELTANET_PREFILL,ins,O,i32,f32);
+        CHECK(std::memcmp(O.data,base_out.data(),base_out.size()*sizeof(float))==0 &&
+              std::memcmp(ST.data,base_state.data(),base_state.size()*sizeof(float))==0,
+              "GDN_PREFILL QKV element offset preserves output/state bits on all paths");
+        CHECK(std::all_of((float*)backing.data,(float*)backing.data+4,[](float x){return x==12345.f;}) &&
+              std::all_of((float*)backing.data+4+qkv.size(),(float*)backing.data+qkv.size()+32,
+                  [](float x){return x==12345.f;}),"GDN_PREFILL QKV view canaries remain intact");
     }
 
     // ---- SWIGLU: silu(gate)*up over merged [2I, S] (dim0=2I inner) ----

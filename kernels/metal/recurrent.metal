@@ -751,12 +751,13 @@ kernel void gdn_prefill_f32(
             O[p.out_offset + (uint)(t*zdim) + (uint)((int)vh*V) + dv] = 0.0f;
             continue;
         }
-        // Stage q,k for token t: qkv[(base+d)*seq + t]  (dim-major layout).
-        uint qb = p.qkv_offset + (uint)(kh * K);
-        uint kb = p.qkv_offset + (uint)qkv_dim + (uint)(kh * K);
+        // Dim-major channels are strided by S; the buffer view offset is
+        // already in elements and must remain outside that multiplication.
+        uint qb = (uint)(kh * K);
+        uint kb = (uint)qkv_dim + (uint)(kh * K);
         for (int d = (int)dv; d < K; d += (int)nthreads) {
-            sq[d] = QKV[(qb + (uint)d) * (uint)S + (uint)t];
-            sk[d] = QKV[(kb + (uint)d) * (uint)S + (uint)t];
+            sq[d] = QKV[p.qkv_offset + (qb + (uint)d) * (uint)S + (uint)t];
+            sk[d] = QKV[p.qkv_offset + (kb + (uint)d) * (uint)S + (uint)t];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float qss=0.0f,kss=0.0f;
@@ -789,7 +790,7 @@ kernel void gdn_prefill_f32(
         float sp = gdn_softplus(a_h + DTB[p.dtb_offset + vh]);
         float g_exp = exp(neg_exp_A * sp);
         float beta = 1.0f/(1.0f+exp(-b_h));
-        float vv = QKV[(p.qkv_offset + (uint)(2*qkv_dim) + (uint)((int)vh*V) + dv) * (uint)S + (uint)t];
+        float vv = QKV[p.qkv_offset + ((uint)(2*qkv_dim) + (uint)((int)vh*V) + dv) * (uint)S + (uint)t];
 
         // Read old state once for the three reductions; write only the final
         // state in pass 2.
@@ -880,11 +881,11 @@ kernel void gdn_prefill_kparallel_f32(
             continue;
         }
 
-        const uint qb = p.qkv_offset + (uint)(kh*K);
-        const uint kb = p.qkv_offset + (uint)qkv_dim + (uint)(kh*K);
+        const uint qb = (uint)(kh*K);
+        const uint kb = (uint)qkv_dim + (uint)(kh*K);
         for (int d = (int)tid; d < K; d += (int)nthreads) {
-            sq[d] = QKV[(qb + (uint)d)*(uint)S + (uint)t];
-            sk[d] = QKV[(kb + (uint)d)*(uint)S + (uint)t];
+            sq[d] = QKV[p.qkv_offset + (qb + (uint)d)*(uint)S + (uint)t];
+            sk[d] = QKV[p.qkv_offset + (kb + (uint)d)*(uint)S + (uint)t];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -941,7 +942,7 @@ kernel void gdn_prefill_kparallel_f32(
 
         if (split == 0 && dv < V) {
             const float vv =
-                QKV[(p.qkv_offset + (uint)(2*qkv_dim) +
+                QKV[p.qkv_offset + ((uint)(2*qkv_dim) +
                      (uint)((int)vh*V + dv)) * (uint)S + (uint)t];
             float kv_total = 0.0f, attn_total = 0.0f;
             #pragma unroll
@@ -1003,13 +1004,13 @@ kernel void gdn_prepare_qk_f32(
     const int kh = (int)group / S;
     const int t = (int)group - kh*S;
     if (kh >= p.num_heads) return;
-    const uint qb = p.qkv_offset + (uint)(kh*K);
+    const uint qb = (uint)(kh*K);
     const uint kb =
-        p.qkv_offset + (uint)(p.num_heads*K + kh*K);
+        (uint)(p.num_heads*K + kh*K);
     float qss = 0.0f, kss = 0.0f;
     for (int d = (int)tid; d < K; d += (int)nthreads) {
-        const float q = QKV[(qb + (uint)d)*(uint)S + (uint)t];
-        const float k = QKV[(kb + (uint)d)*(uint)S + (uint)t];
+        const float q = QKV[p.qkv_offset + (qb + (uint)d)*(uint)S + (uint)t];
+        const float k = QKV[p.qkv_offset + (kb + (uint)d)*(uint)S + (uint)t];
         QN[((kh*S + t)*K) + d] = q;
         KN[((kh*S + t)*K) + d] = k;
         qss += q*q;
@@ -1106,7 +1107,7 @@ kernel void gdn_recurrence_rows_f32(
         }
         sk = simd_sum(sk);
         const float vv =
-            QKV[(p.qkv_offset + (uint)(2*qkv_dim + vh*V + dv)) *
+            QKV[p.qkv_offset + (uint)(2*qkv_dim + vh*V + dv) *
                 (uint)S + (uint)t];
         const float delta = (vv - sk) * BETA[gate_idx];
         float y = 0.0f;
