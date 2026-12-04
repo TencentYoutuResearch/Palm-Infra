@@ -4,6 +4,36 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Compact paired E2M1 lookup for selected vector dots
+
+Selected NVFP4 vector dots decode the two nibbles of each byte with one
+32-bit lookup into a 1 KiB read-only table. Its two FP16 bit patterns convert
+exactly to FP32, including signed zero; this introduces no extra quantization.
+The ordered eight-term dot, per-block scale application, SIMD reduction and
+row/global scaling stay unchanged. Short scalar dots and the fused reduction
+continue to use the existing 16-value decoder. The optimization belongs to the
+generic selected-NVFP4 backend path, with no model-name check, new kernel entry,
+weight cache or environment switch.
+
+On M5 Pro, pp32/tg64, threads4, ctx2048, warmup1/repeat3, ABBA and BAAB measured
+prefill **331.955 → 341.750 tok/s (+2.95%)** and
+**331.515 → 342.050 (+3.18%)**. Decode changed
+68.970 → 69.425 (+0.66%) and 68.860 → 69.090 (+0.33%); these are small local
+gains. All 24 generated sequences match. Direct GPU validation checks all
+256 byte values / 512 FP32 output bits, including negative zero. Rotating
+48-layer gate/up measured 44.565 → 42.586 microseconds; vector-down moved
+22.463 → 22.596 (+0.6% latency), so no per-shape universal improvement is
+claimed. Checks include normal/general-scale output parity, an invalid final
+scale and duplicate sorted experts. All 106 CTests pass, and both
+105/467-target loss CSVs are byte-identical.
+
+The larger 2 KiB FP32-pair table was rejected after model prefill regressed
+1.1–1.2%, despite better primitive timing. Explicit dot/row loop unroll trials
+were also discarded. No such trial path remains in production. Matched
+binaries/libraries, test sources, raw logs and hashes are stored under
+`bench-results/metal-nvfp4-half-pair-lut/`; rejected sources and logs remain
+in `metal-nvfp4-pair-lut/` and `metal-nvfp4-dot-unroll/`, without their binaries.
+
 ## GPU validation of resident reduction scales
 
 Resident NVFP4 down scales are classified once on the GPU, one workgroup per
