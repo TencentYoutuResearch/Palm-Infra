@@ -4,7 +4,7 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
-## Incremental addressing in NVFP4 down/reduce
+## Incremental addressing in NVFP4 projections
 
 The shared native down/reduce kernel computes each SIMD lane's weight and scale
 start once. Advancing by 32 K values then advances 64 bytes in four-row packing
@@ -28,6 +28,31 @@ Native storage/provider tests additionally cover K48 tails, both layouts,
 normal/raw and FP16 fallback scales, and exact fused/unfused GPU parity.
 Local artifacts are in `bench-results/metal-nvfp4-pointer-stride/`;
 `final/` and `final-model-*` identify the retained implementation.
+
+The four-row selected projection now also computes a shared starting address
+for its row tile, the row stride, and the 256-K slice stride before the dot
+loop. Scale addresses use an integer base, so inactive output rows never form
+an out-of-range scale pointer. Pair-packed and row-major storage retain their
+original loads, dot order and normal/full E4M3 decoding. This replaces the old
+inner address expression in the existing kernel, without adding another
+pipeline or dispatch condition. Both gate/up and prefill vector down projections
+use it.
+
+At the next checkpoint, pp32/tg64 ABBA and BAAB measured median decode
+**63.135 → 63.670 tok/s (+0.85%)** and
+**63.140 → 63.720 tok/s (+0.92%)**. Prefill medians were
+**243.910 → 271.885 tok/s (+11.47%)** and
+**243.785 → 272.190 tok/s (+11.65%)**. These prefill results apply to pp32,
+which uses the selected vector projection; larger prefill chunks can use
+other kernels. All 24 generated sequences match; fixed-target loss CSVs for
+105 and 467 targets are byte-identical. All 105 CTests pass, including both
+weight layouts, non-256-multiple K, normal/fallback scales and fused/unfused
+GPU parity. Gate/up primitive comparisons with real scales also preserve
+output bits, invalid-scale fallback and duplicate-expert behavior. A rotating
+N2048/K512 vector-down comparison measured 27.950 → 25.142 microseconds
+(-10.05% latency), also with identical output bits.
+Local raw evidence and matched binaries/libraries are in
+`bench-results/metal-nvfp4-gate-address/`.
 
 ## Adjacent multiply/activation fusion
 

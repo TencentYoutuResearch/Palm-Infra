@@ -148,18 +148,22 @@ inline void nvfp4_selected_impl(constant Nvfp4ExpertWeights& table,device const 
         return;
     }
     float sums[4]={0,0,0,0};
-    for(int k=int(lane)*8;k<p.K;k+=256) {
+    // Four rows share a starting K address; advance by one 256-value slice.
+    ulong at=p.pair_packed?((ulong(first/4)*groups+lane/2)*32+(lane%2)*4):ulong(first)*(p.K/2)+lane*4;
+    const uint row_step=p.pair_packed?8:p.K/2;
+    const uint k_step=p.pair_packed?512:128;
+    const uint scale_base=first*groups+lane/2;
+    for(int k=int(lane)*8,g=0;k<p.K;k+=256,at+=k_step,g+=16) {
         float4 a=*((device const float4*)(x+k));
         float4 b=*((device const float4*)(x+k+4));
         for(int r=0;r<4;++r) {
             int row=first+r;if(row>=p.N)continue;
-            ulong at=p.pair_packed?((ulong(row/4)*groups+k/16)*32+(row%4)*8+(k%16)/2):ulong(row)*(p.K/2)+k/2;
-            uchar4 bytes=*((device const uchar4*)(w+at));float dot=0;
+            uchar4 bytes=*((device const uchar4*)(w+at+r*row_step));float dot=0;
             for(int j=0;j<8;++j) {
                 uchar code=(bytes[j/2]>>((j&1)*4))&15;
                 dot+=(j<4?a[j]:b[j-4])*decode_e2m1(code);
             }
-            sums[r]+=dot*(NormalScales?as_type<float>(0x3c000000u+(uint(scales[row*groups+k/16])<<20)):decode_e4m3(scales[row*groups+k/16]));
+            sums[r]+=dot*(NormalScales?as_type<float>(0x3c000000u+(uint(scales[scale_base+r*groups+g])<<20)):decode_e4m3(scales[scale_base+r*groups+g]));
         }
     }
     for(int r=0;r<4;++r) {
