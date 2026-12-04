@@ -233,6 +233,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 endif()
 add_library(mollm::mollm ALIAS mollm_lib)
 set_target_properties(mollm_lib PROPERTIES EXPORT_NAME mollm)
+target_compile_features(mollm_lib PUBLIC cxx_std_17)
 target_include_directories(mollm_lib PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann>
