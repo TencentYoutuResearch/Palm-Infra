@@ -83,6 +83,16 @@ check(ops.count(OpType.MOE) == 2,
 check(ops.count(OpType.TILE) == 1,
       "embedding is widened into four residual streams once")
 
+bf16_cfg = config()
+bf16_cfg['text_config'].update(ple_layer_ids=[2], export_ple_bf16=True)
+bf16_graph = build_graph('.', bf16_cfg, seq_len=1, n_ctx=64)
+lookup = next(n for n in bf16_graph._nodes if n.op_type == OpType.PLE_LOOKUP)
+table = bf16_graph._nodes[lookup.inputs[2]]
+check(lookup.params_i32[8] == 1 and table.out_prec == Precision.RAW_U8,
+      'BF16 lookup is explicitly tagged without changing tensor storage types')
+check(table.out_shape[0] == 16 and lookup.out_shape[0] == 32,
+      'BF16 table shape counts bytes while lookup output counts float elements')
+
 try:
     build_graph("/tmp/qwen4-test", config(), seq_len=1, n_ctx=65)
 except ValueError as exc:

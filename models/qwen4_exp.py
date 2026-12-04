@@ -14,6 +14,7 @@ import math
 import json
 import tempfile
 import copy
+import struct
 from pathlib import Path
 
 from transpile import GraphBuilder, Precision, save_package
@@ -101,7 +102,7 @@ def _add_ple(g: GraphBuilder, residual: int, token_ids: int,
                       (ngram_size,), prec=Precision.INT32)
     table = _weight(
         g, weights_dir, f"{prefix}_ple_embedding_ngram_embedding_weight",
-        (row_dim, table_rows), Precision.RAW_U8)
+        (row_dim * (2 if tc.get("export_ple_bf16") else 1), table_rows), Precision.RAW_U8)
     table_scale = _weight(
         g, weights_dir,
         f"{prefix}_ple_embedding_ngram_embedding_weight_scale",
@@ -118,7 +119,8 @@ def _add_ple(g: GraphBuilder, residual: int, token_ids: int,
         token_ids, history, table, table_scale, vocab_sizes, head_offsets,
         embedding_dim, ngram_size, heads_per_ngram,
         int(tc["eos_token_id"]), int(tc["vocab_size"]),
-        ple_layer_index, int(tc.get("seed", 1234)))
+        ple_layer_index, int(tc.get("seed", 1234)),
+        table_bf16=bool(tc.get("export_ple_bf16")))
 
     key_proj = _weight(g, weights_dir, f"{prefix}_key_proj_weight",
                        (wide, embedding_dim))
@@ -477,11 +479,12 @@ def build_mtp_graph(weights_dir: str, cfg: dict, seq_len: int = 8,
 def build_streamed_weights(model_dir: str | Path, cfg: dict,
                            num_layers: int | None = None, *,
                            _index=None, _expert_precision="nvfp4",
-                           _dense_precision="w4", _include_shared_weights=True):
+                           _dense_precision="w4", _include_shared_weights=True,
+                           _quant_dir=None, _nvfp4_method="max"):
     """Map a Qwen4-Exp checkpoint into graph-native streamed weights."""
     model_dir = Path(model_dir)
     index = _index if _index is not None else SafeTensorIndex(model_dir)
-    if _expert_precision not in ("nvfp4", "fp16") or _dense_precision not in ("w4", "fp16"):
+    if _expert_precision not in ("nvfp4", "fp16", "bf16_nvfp4") or _dense_precision not in ("w4", "fp16"):
         raise ValueError("unsupported streamed export precision")
     tc = cfg["text_config"] if "text_config" in cfg else cfg
     layers = int(tc["num_hidden_layers"]) if num_layers is None else num_layers
@@ -591,18 +594,26 @@ def build_streamed_weights(model_dir: str | Path, cfg: dict,
                   f"{mlp_out}_shared_expert_{projection}_weight")
         dense(f"{mlp}.shared_expert_gate.weight",
               f"{mlp_out}_shared_expert_gate_weight")
+        if _expert_precision == "bf16_nvfp4":
+            from nvfp4_quantize import stream_fused_experts
+            for projection in ("gate_up", "down"):
+                print(f"Quantizing layer {layer} {projection} ({_nvfp4_method})", flush=True)
+                put(f"{mlp_out}_experts_{projection}_proj", stream_fused_experts(
+                    index, f"{mlp}.experts.{projection}_proj", _quant_dir,
+                    split_gate_up=projection == "gate_up", method=_nvfp4_method))
         expert_prefixes = [
             f"{mlp}.experts.{expert}" for expert in range(experts)]
         aggregate_experts = aggregate_nvfp4_experts if _expert_precision == "nvfp4" else aggregate_fp16_experts
-        put(f"{mlp_out}_experts_gate_up_proj",
-            aggregate_experts(index, [
-                [f"{prefix}.gate_proj.weight",
-                 f"{prefix}.up_proj.weight"]
-                for prefix in expert_prefixes]))
-        put(f"{mlp_out}_experts_down_proj",
-            aggregate_experts(index, [
-                [f"{prefix}.down_proj.weight"]
-                for prefix in expert_prefixes]))
+        if _expert_precision != "bf16_nvfp4":
+            put(f"{mlp_out}_experts_gate_up_proj",
+                aggregate_experts(index, [
+                    [f"{prefix}.gate_proj.weight",
+                     f"{prefix}.up_proj.weight"]
+                    for prefix in expert_prefixes]))
+            put(f"{mlp_out}_experts_down_proj",
+                aggregate_experts(index, [
+                    [f"{prefix}.down_proj.weight"]
+                    for prefix in expert_prefixes]))
         # Preserve the original activation calibration for an optional native
         # W4A4 backend. Current W4/FP32-activation inference remains unchanged.
         input_scale_names = [f"{prefix}.{projection}.input_scale"
@@ -629,11 +640,25 @@ def build_streamed_weights(model_dir: str | Path, cfg: dict,
             shard_names = [
                 f"{ple}.ple_embedding.ngram_embedding.shard_{shard}.weight"
                 for shard in range(int(tc["split_ngram_parts"]))]
-            put(f"{ple_out}_ple_embedding_ngram_embedding_weight",
-                raw_u8_streamed_weight(
-                    index, shard_names, (row_dim, table_rows)))
-            fp32(f"{ple}.ple_embedding.ngram_embedding.weight_scale",
-                 f"{ple_out}_ple_embedding_ngram_embedding_weight_scale")
+            if tc.get("export_ple_bf16"):
+                from transpile import StreamedWeight, WeightByteRange
+                tensors = [index.tensor(name) for name in shard_names]
+                if any(t.dtype != "BF16" or len(t.shape) != 2 or t.shape[1] != row_dim for t in tensors):
+                    raise ValueError("PLE requires BF16 row shards")
+                if sum(t.nbytes for t in tensors) != row_dim * table_rows * 2:
+                    raise ValueError("PLE BF16 table size mismatch")
+                put(f"{ple_out}_ple_embedding_ngram_embedding_weight", StreamedWeight(
+                    Precision.RAW_U8, (row_dim * 2, table_rows), [t.source for t in tensors]))
+                scale_file = Path(_quant_dir) / f"ple_{layer}_scale"
+                scale_file.write_bytes(struct.pack('<f', 1.0))
+                put(f"{ple_out}_ple_embedding_ngram_embedding_weight_scale", StreamedWeight(
+                    Precision.FP32, (1,), [WeightByteRange(str(scale_file), 0, 4)]))
+            else:
+                put(f"{ple_out}_ple_embedding_ngram_embedding_weight",
+                    raw_u8_streamed_weight(
+                        index, shard_names, (row_dim, table_rows)))
+                fp32(f"{ple}.ple_embedding.ngram_embedding.weight_scale",
+                     f"{ple_out}_ple_embedding_ngram_embedding_weight_scale")
             for field in ("ngram_heads_vocab_sizes", "ngram_heads_offsets"):
                 put(f"{ple_out}_ple_embedding_{field}",
                     integer_streamed_weight(
@@ -710,16 +735,25 @@ def build_mtp_streamed_weights(model_dir: str | Path, cfg: dict, *, enable_qsa: 
 def convert_qwen4_exp(model_dir: str, output_path: str,
                       num_layers: int | None = None,
                       prefill_seq_len: int = 256, n_ctx: int = 2048,
-                      quant: str = "w4g32"):
+                      quant: str = "w4g32", nvfp4_method: str = "max"):
+    with tempfile.TemporaryDirectory(prefix="mollm_qwen4_quant_") as quant_dir:
+        return _convert_qwen4(model_dir, output_path, num_layers, prefill_seq_len,
+                              n_ctx, quant, quant_dir, nvfp4_method)
+
+
+def _convert_qwen4(model_dir, output_path, num_layers, prefill_seq_len,
+                   n_ctx, quant, quant_dir, nvfp4_method):
     """Convert native NVFP4 experts with offline W4G32 dense weights."""
     if quant.lower() != "w4g32":
         raise ValueError("Qwen4-Exp uses W4G32 dense weights")
     model_path = Path(model_dir)
     cfg = json.loads((model_path / "config.json").read_text())
-    if cfg.get("model_type") != "qwen4_exp":
+    if cfg.get("model_type") not in ("qwen4_exp", "qwen4_moe"):
         raise ValueError("checkpoint is not Qwen4-Exp")
     cfg = dict(cfg)
     tc = dict(cfg["text_config"])
+    bf16_source = cfg.get("model_type") == "qwen4_moe"
+    tc["export_ple_bf16"] = bf16_source
     total_layers = int(tc["num_hidden_layers"])
     if num_layers is None:
         num_layers = total_layers
@@ -733,7 +767,15 @@ def convert_qwen4_exp(model_dir: str, output_path: str,
         if layer <= num_layers]
     cfg["text_config"] = tc
 
-    streamed = build_streamed_weights(model_path, cfg, num_layers)
+    streamed = build_streamed_weights(model_path, cfg, num_layers,
+        _expert_precision="bf16_nvfp4" if bf16_source else "nvfp4",
+        _dense_precision="fp16" if bf16_source else "w4", _quant_dir=quant_dir,
+        _nvfp4_method=nvfp4_method)
+    if bf16_source:
+        from nvfp4_quantize import quantize_dense_cpp
+        for name, weight in list(streamed.items()):
+            if weight.precision == Precision.FP16 and name != _ref("embed_tokens"):
+                streamed[name] = quantize_dense_cpp(weight, Path(quant_dir) / Path(name).name)
     tc["export_nvfp4_activation_calibration"] = any(
         name.endswith("_input_scales.weights") for name in streamed)
     prefill = build_graph(".", cfg, prefill_seq_len, n_ctx, True)
@@ -773,7 +815,8 @@ def convert_qwen4_exp(model_dir: str, output_path: str,
         "vocab_size": int(tc["vocab_size"]),
         "num_experts": int(tc["num_experts"]),
         "num_experts_per_tok": int(tc["num_experts_per_tok"]),
-        "quantization": "native-nvfp4+dense-w4g32+lm-head-w8pc",
+        "quantization": (f"nvfp4-{nvfp4_method}+ple-bf16+dense-w4g32+lm-head-w8pc"
+                         if bf16_source else "native-nvfp4+dense-w4g32+lm-head-w8pc"),
         "moe_expert_storage": {
             "version": 2,
             "layout": "expert_pair_v2",
@@ -782,10 +825,11 @@ def convert_qwen4_exp(model_dir: str, output_path: str,
         },
     }
     with tempfile.TemporaryDirectory(prefix="mollm_qwen4_exp_") as empty:
+        tokenizer_dir = model_path / "tokenizer-compat" if bf16_source and (model_path / "tokenizer-compat").is_dir() else model_path
         save_package(
             output_path, prefill, decode, empty, metadata,
-            tokenizer_path=str(model_path / "tokenizer.json"),
-            jinja_path=str(model_path / "chat_template.jinja"),
+            tokenizer_path=str(tokenizer_dir / "tokenizer.json"),
+            jinja_path=str(tokenizer_dir / "chat_template.jinja"),
             streamed_weights=streamed)
 
 
@@ -798,7 +842,8 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, default=None)
     parser.add_argument("--prefill-seq-len", type=int, default=256)
     parser.add_argument("--n-ctx", type=int, default=2048)
+    parser.add_argument("--nvfp4-method", choices=("max", "mse"), default="max")
     args = parser.parse_args()
     convert_qwen4_exp(
         args.model_dir, args.output, args.layers,
-        args.prefill_seq_len, args.n_ctx)
+        args.prefill_seq_len, args.n_ctx, nvfp4_method=args.nvfp4_method)

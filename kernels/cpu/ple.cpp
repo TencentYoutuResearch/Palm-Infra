@@ -220,7 +220,7 @@ bool kernel_ple_lookup(const Tensor& token_ids, Tensor& history,
                        int eos_token_id, int unigram_vocab_size,
                        int ple_layer_index, uint64_t seed,
                        int n_real_tokens,
-                       ThreadPool*) {
+                       ThreadPool*, bool table_bf16) {
     const int num_heads = (ngram_size - 1) * heads_per_ngram;
     if (token_ids.prec != Precision::INT32 ||
         history.prec != Precision::INT32 ||
@@ -234,7 +234,8 @@ bool kernel_ple_lookup(const Tensor& token_ids, Tensor& history,
         !output.data || history.nelements() != ngram_size ||
         head_vocab_sizes.nelements() != num_heads ||
         head_offsets.nelements() != num_heads || table.shape[0] <= 0 ||
-        output.shape[0] != table.shape[0] * num_heads ||
+        (table_bf16 && table.shape[0] % 2 != 0) ||
+        output.shape[0] != (table.shape[0] / (table_bf16 ? 2 : 1)) * num_heads ||
         output.shape[1] != static_cast<int64_t>(token_ids.nelements())) {
         return false;
     }
@@ -259,6 +260,22 @@ bool kernel_ple_lookup(const Tensor& token_ids, Tensor& history,
             eos_token_id, unigram_vocab_size, ple_layer_index, seed,
             indices.data())) {
         return false;
+    }
+    if (table_bf16) {
+        const size_t row_bytes = table.shape[0];
+        const size_t row_dim = row_bytes / 2;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (indices[i] < 0 || indices[i] >= table.shape[1]) return false;
+        }
+        prefetch_ple_rows(table.ptr<uint8_t>(), row_bytes, indices.data(), indices.size());
+        for (size_t i = 0; i < indices.size(); ++i) {
+            const uint8_t* src = table.ptr<uint8_t>() + size_t(indices[i]) * row_bytes;
+            for (size_t d = 0; d < row_dim; ++d) {
+                const uint32_t bits = uint32_t(src[2*d] | (uint16_t(src[2*d+1]) << 8)) << 16;
+                std::memcpy(output.ptr<float>() + i * row_dim + d, &bits, sizeof(bits));
+            }
+        }
+        return true;
     }
     return ple_gather_fp8_rows(
         table.ptr<uint8_t>(), table.shape[1],

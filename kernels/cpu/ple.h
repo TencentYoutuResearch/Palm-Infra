@@ -34,7 +34,7 @@ bool kernel_ple_lookup(const Tensor& token_ids, Tensor& history,
                        int eos_token_id, int unigram_vocab_size,
                        int ple_layer_index, uint64_t seed,
                        int n_real_tokens = -1,
-                       ThreadPool* thread_pool = nullptr);
+                       ThreadPool* thread_pool = nullptr, bool table_bf16 = false);
 
 bool kernel_ple_gate(const Tensor& query, const Tensor& key,
                      const Tensor& value, Tensor& output,

@@ -30,6 +30,7 @@ SUPPORTED_MODELS = {
     "hy_v3":       ("qwen3_moe",  "convert_hy_v3"),
     "hy_v4":       ("hy4",        "convert"),
     "qwen4_exp":    ("qwen4_exp",   "convert_qwen4_exp"),
+    "qwen4_moe":    ("qwen4_exp",   "convert_qwen4_exp"),
     "youtu":       ("mla",        "convert_mla"),
 }
 
@@ -112,7 +113,7 @@ def main():
         print(f"Error: unsupported model_type '{model_type}' in {model_dir}/config.json")
         print(f"Supported types: {supported}")
         sys.exit(1)
-    if model_type == "qwen4_exp":
+    if model_type in ("qwen4_exp", "qwen4_moe"):
         if not extra:
             quant = "w4g32"
         prefill_seq_len = 32

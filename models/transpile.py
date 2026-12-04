@@ -1313,8 +1313,9 @@ class GraphBuilder:
                    head_offsets: int, embedding_dim: int,
                    ngram_size: int, heads_per_ngram: int,
                    eos_token_id: int, unigram_vocab_size: int,
-                   ple_layer_index: int = 0, seed: int = 1234) -> int:
-        """Hash token n-grams and gather their raw FP8 embedding rows."""
+                   ple_layer_index: int = 0, seed: int = 1234,
+                   table_bf16: bool = False) -> int:
+        """Gather raw FP8 or little-endian BF16 PLE rows; table shape is in bytes."""
         num_heads = (ngram_size - 1) * heads_per_ngram
         if num_heads <= 0 or embedding_dim % num_heads != 0:
             raise ValueError("PLE embedding dim must divide n-gram heads")
@@ -1327,7 +1328,7 @@ class GraphBuilder:
             i32=[ngram_size, heads_per_ngram, eos_token_id,
                  unigram_vocab_size, ple_layer_index,
                  int(seed & 0xffffffff), int((seed >> 32) & 0xffffffff),
-                 seq_len])
+                 seq_len] + ([1] if table_bf16 else []))
         if self._nodes[token_ids].dim_expr[0].kind == DimKind.SEQ:
             self._nodes[nid].dim_expr = (
                 DimExpr.const(), DimExpr.seq(),

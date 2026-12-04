@@ -148,6 +148,31 @@ int main() {
         wrapper_matches &= close(wrapper_embedding[index], embedding[index]);
     check(wrapper_matches, "graph-facing PLE lookup matches split helpers");
 
+    // Preserve BF16 payloads exactly, including values outside FP16 range.
+    std::vector<uint8_t> bf16_table(rows * row_dim * 2);
+    for (int i = 0; i < rows * row_dim; ++i) {
+        const uint16_t bits = (i % 2 ? 0x0d80 : 0x7b00) + (i % 7);
+        bf16_table[2*i] = bits & 255;
+        bf16_table[2*i+1] = bits >> 8;
+    }
+    Tensor bf16_tensor = Tensor::create(Precision::RAW_U8, MemoryType::EXTERNAL,
+        row_dim * 2, rows, 1, 1, bf16_table.data());
+    std::fill(wrapper_history, wrapper_history + 3, 0);
+    check(kernel_ple_lookup(token_tensor, history_tensor, bf16_tensor, scale_tensor,
+          sizes_tensor, offsets_tensor, output_tensor, 3, 2, eos, 100, 0, 1234,
+          -1, nullptr, true), "BF16 PLE lookup executes");
+    bool bf16_matches = true;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        for (int d = 0; d < row_dim; ++d) {
+            const size_t off = (size_t(indices[i]) * row_dim + d) * 2;
+            const uint32_t bits = uint32_t(bf16_table[off] | (uint16_t(bf16_table[off+1]) << 8)) << 16;
+            uint32_t actual;
+            std::memcpy(&actual, &wrapper_embedding[i * row_dim + d], sizeof(actual));
+            bf16_matches &= bits == actual;
+        }
+    }
+    check(bf16_matches, "BF16 PLE preserves source bits without FP16 rounding or FP8 scaling");
+
     // A static-padded prefill must not hash padding tokens or advance history.
     const int32_t real_tokens[2] = {10, 20};
     const int32_t padded_tokens[5] = {10, 20, 0, 0, 0};

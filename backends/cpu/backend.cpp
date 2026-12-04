@@ -207,7 +207,7 @@ void CPUBackend::dispatch(const GraphNode& node,
                     graph_params::get_i32(
                         params, 7,
                         static_cast<int>(inputs[0]->nelements())),
-                    thread_pool))
+                    thread_pool, graph_params::get_i32(params, 8, 0) != 0))
                 reject();
         } else {
             reject();
