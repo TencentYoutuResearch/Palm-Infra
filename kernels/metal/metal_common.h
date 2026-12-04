@@ -516,6 +516,7 @@ struct Nvfp4SelectedParams {
 struct MoeRouteParams {
     int tokens, experts, top_k, normalize;
     float scaling;
+    int sort_by_expert;
 };
 struct MoeFfnParams {
     int rows, hidden, intermediate, top_k;

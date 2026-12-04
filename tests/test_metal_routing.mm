@@ -55,8 +55,8 @@ int main() {@autoreleasepool {
     for(int experts:{1,7,31,32,33,128,256,257,1024})
     for(int tokens:{1,3,32})
     for(int top:{1,4,8,32,33})if(top<=experts)
-    for(int normalize:{0,1})for(int mode=0;mode<7;++mode) {@autoreleasepool {
-        MoeRouteParams p{tokens,experts,top,normalize,0.73f};
+    for(int normalize:{0,1})for(int sorted:{0,1})for(int mode=0;mode<7;++mode) {@autoreleasepool {
+        MoeRouteParams p{tokens,experts,top,normalize,0.73f,sorted};
         auto x=[device newBufferWithLength:tokens*experts*4 options:MTLResourceStorageModeShared];
         float* logits=(float*)x.contents;
         for(int i=0;i<tokens*experts;++i)
@@ -81,10 +81,18 @@ int main() {@autoreleasepool {
             [encoder endEncoding];[command commit];[command waitUntilCompleted];
             if(command.error){NSLog(@"%@",command.error);return 1;}
         }
+        if(sorted)for(int token=0;token<tokens;++token) {
+            auto reference_ids=static_cast<int*>(ids[0].contents)+token*top;
+            auto reference_weights=static_cast<float*>(weights[0].contents)+token*top;
+            std::vector<std::pair<int,float>> reference;
+            for(int rank=0;rank<top;++rank)reference.emplace_back(reference_ids[rank],reference_weights[rank]);
+            std::stable_sort(reference.begin(),reference.end(),[](auto a,auto b){return a.first<b.first;});
+            for(int rank=0;rank<top;++rank){reference_ids[rank]=reference[rank].first;reference_weights[rank]=reference[rank].second;}
+        }
         if(std::memcmp(ids[0].contents,ids[1].contents,tokens*top*4) ||
            std::memcmp(weights[0].contents,weights[1].contents,tokens*top*4)) {
-            std::fprintf(stderr,"routing mismatch: experts=%d tokens=%d top=%d normalize=%d mode=%d\n",
-                         experts,tokens,top,normalize,mode);return 1;
+            std::fprintf(stderr,"routing mismatch: experts=%d tokens=%d top=%d normalize=%d sorted=%d mode=%d\n",
+                         experts,tokens,top,normalize,sorted,mode);return 1;
         }
         ++cases;
     }}

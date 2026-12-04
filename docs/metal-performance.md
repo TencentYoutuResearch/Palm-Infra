@@ -4,6 +4,45 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Direct final-order route output
+
+Each selected SIMD lane now retains its own expert and exponential weight,
+then writes the final normalized result. Lane zero still accumulates the
+normalization denominator in the original order and broadcasts it, preserving
+the original FP32 arithmetic and tie handling. Resident routing directly
+writes expert-ID order; streaming routing keeps score order for cache-priority
+inputs. An internal output-order parameter expresses this semantic difference,
+without a new CLI, environment or debug option. Non-finite logits and top-k>32
+keep the scalar selection arithmetic, followed by the same token-local sort
+when expert order is requested.
+
+This removes the independent `moe_sort_routes` kernel and its dispatch.
+No replacement shader entry or scratch buffer is introduced. Scheduling
+profiles at pp32/tg16 show decode auxiliary launches 3000 → 2400 across
+600 layer invocations, and prefill 280 → 240 across 40 invocations.
+
+On M5 Pro, pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured
+decode **68.815 → 69.400 tok/s (+0.85%)** and
+**68.530 → 69.250 (+1.05%)**. All 24 long sequences match and each contains
+100 distinct generated IDs. The shorter pp32/tg64 comparison is mixed:
+69.355 → 69.330 (-0.04%) and 69.110 → 69.715 (+0.88%), so no reliable short-run
+speedup is claimed. Its prefill changes +0.05%/+0.10%; long-run prefill varies,
+and no prefill improvement is claimed. These are small local decode gains.
+
+All 107 CTests pass. Routing now has 2940 bitwise comparisons with the serial
+GPU oracle (plus CPU ordering of its unchanged results), covering both output
+orders, ties, exceptional logits, normalization and scalar fallback. Routing
+and its 80 bucket-oracle cases also pass with Metal GPU Validation. Both
+105/467-target loss CSVs remain byte-identical, and all 24 short sequences
+match. Captured matched binaries/libraries, raw logs, hashes and scheduling
+profiles are under `bench-results/metal-route-direct-output/`.
+
+A separate multi-row reduction retest after incremental addressing and partial
+unroll4 remained slower: packed N2048/K512/top8 normal-scale two-row and
+four-row variants measured 39.802 → 56.969 and 40.556 → 53.810 microseconds.
+Both matched output bits, but neither is retained; generated trial binaries
+were removed while sources/logs remain in `metal-nvfp4-reduce-rows-stride/`.
+
 ## Reuse within-expert ordinals from route bucketing
 
 The stable route bucket pass now records each route's ordinal within its

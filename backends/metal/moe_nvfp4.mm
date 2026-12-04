@@ -191,8 +191,10 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
     Tensor logits=temporary(experts,tokens),ids=temporary(top,tokens,Precision::INT32);
     Tensor weights=temporary(top,tokens);
     if(!linear(*in[0],*in[1],logits))return false;
+    auto resident=tokens<=32 && (tokens==1 || top<=512/tokens)?
+        nvfp4_resident_layer(gate_source,down_source,experts):nullptr;
     MoeRouteParams route{};route.tokens=tokens;route.experts=experts;route.top_k=top;
-    route.normalize=arg(6,1);route.scaling=farg(0,1);
+    route.normalize=arg(6,1);route.scaling=farg(0,1);route.sort_by_expert=resident!=nullptr;
     // One 32-lane SIMD group per token, four tokens per threadgroup.
     launch("moe_route_softmax_f32",{&logits,&ids,&weights},&route,sizeof(route),tokens*32);
     MoeFfnParams p{};p.rows=tokens;p.hidden=hidden;p.intermediate=inter;p.top_k=top;
@@ -211,8 +213,6 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
       }
       return true;
     };
-    auto resident=tokens<=32 && (tokens==1 || top<=512/tokens)?
-        nvfp4_resident_layer(gate_source,down_source,experts):nullptr;
     if(resident) {
         const auto& gu=resident->leases.front().gate_up;
         const auto& dw=resident->leases.front().down;
@@ -253,7 +253,6 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
                 resident->down_validation_command=commands_->cmd;
             }
         }
-        launch("moe_sort_routes",{&ids,&weights},&p,sizeof(p),tokens);
         const int selections=top*tokens;
         // Prefill routes carry original indices and within-expert ordinals.
         Tensor mid=temporary(inter,selections),routes=temporary(selections*(tokens>1?2:1),1,Precision::INT32);

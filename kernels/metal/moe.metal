@@ -3243,11 +3243,8 @@ kernel void moe_down_combine_w8_precise(
 
 // Format-independent MoE routing/gather/activation/scatter primitives.
 // Stable expert-ID order preserves the accumulation order of host scheduling.
-kernel void moe_sort_routes(device int* ids [[buffer(0)]],device float* weights [[buffer(1)]],
-    constant MoeFfnParams& p [[buffer(7)]],uint tid [[thread_position_in_grid]]) {
-    if(tid>=uint(p.rows))return;
-    ids+=tid*p.top_k;weights+=tid*p.top_k;
-    for(int i=1;i<p.top_k;++i) {
+inline void moe_sort_token_routes(device int* ids,device float* weights,int top_k) {
+    for(int i=1;i<top_k;++i) {
         int id=ids[i];float weight=weights[i];int j=i;
         while(j>0 && ids[j-1]>id){ids[j]=ids[j-1];weights[j]=weights[j-1];--j;}
         ids[j]=id;weights[j]=weight;
@@ -3296,14 +3293,17 @@ kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
     }
     // Bound per-thread selection storage; preserve serial non-finite behavior.
     if(p.top_k>32 || simd_any(!finite)) {
-        if(lane==0)moe_route_softmax_scalar(logits,ids,weights,p,token);
+        if(lane==0) {
+            moe_route_softmax_scalar(logits,ids,weights,p,token);
+            if(p.sort_by_expert)moe_sort_token_routes(ids+token*p.top_k,weights+token*p.top_k,p.top_k);
+        }
         return;
     }
     maximum=simd_max(maximum);
     float denominator=0;
     if(lane==0 && !p.normalize)
         for(int e=0;e<p.experts;++e)denominator+=exp(x[e]-maximum);
-    int selected[32];
+    int selected[32],my_expert=0;float my_weight=0;
     for(int rank=0;rank<p.top_k;++rank) {
         float score=-INFINITY;int best=0x7fffffff;
         for(int e=int(lane);e<p.experts;e+=32) {
@@ -3314,15 +3314,21 @@ kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
         float winner_score=simd_max(score);
         int winner=simd_min(score==winner_score?best:0x7fffffff);
         selected[rank]=winner;
-        if(lane==0) {
-            ids[token*p.top_k+rank]=winner;
+        if(lane==0 || lane==uint(rank)) {
             float weight=exp(winner_score-maximum);
-            weights[token*p.top_k+rank]=weight;
-            if(p.normalize)denominator+=weight;
+            if(lane==0 && p.normalize)denominator+=weight;
+            if(lane==uint(rank)){my_expert=winner;my_weight=weight;}
         }
     }
-    if(lane==0)for(int j=0;j<p.top_k;++j)
-        weights[token*p.top_k+j]=weights[token*p.top_k+j]/denominator*p.scaling;
+    denominator=simd_shuffle(denominator,0);
+    if(lane<uint(p.top_k)) {
+        int position=int(lane);
+        if(p.sort_by_expert) {
+            position=0;for(int j=0;j<p.top_k;++j)position+=selected[j]<my_expert;
+        }
+        ids[token*p.top_k+position]=my_expert;
+        weights[token*p.top_k+position]=my_weight/denominator*p.scaling;
+    }
 }
 kernel void moe_gather_rows_f32(device const float* x [[buffer(0)]],device const int* slots [[buffer(1)]],
     device float* out [[buffer(2)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
