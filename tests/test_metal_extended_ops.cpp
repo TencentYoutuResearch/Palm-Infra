@@ -305,7 +305,8 @@ int main(int argc,char** argv) {
         if(m>3 && h>=1024)continue; // Boundary routing cases need only small projection widths.
         // Real storage/provider path: transfer destinations are Metal contents,
         // and both host reference and GPU consume those same allocations.
-        constexpr int e=11,top=10;
+        // K48 also exercises the maximum fused-reduction selection count.
+        const int e=h==128?17:11,top=h==128?16:10;
         const int i=h>=1024?512:h==128?48:32;
         const float limit=h>=1024 && packed?.25f:0.0f;
         // The legacy CPU softmax router ignores non-unit route scaling.

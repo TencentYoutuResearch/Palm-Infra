@@ -92,6 +92,8 @@ inline void nvfp4_reduce_impl(constant Weights& table,device const float* x,
     const uint step=p.pair_packed?64:16;
     const uint shift=(lane&1)*4;
     const auto sc=scales+row*groups+lane/16;
+    // Expose independent loads without changing the ordered FP32 sum.
+    #pragma unroll 4
     for(int k=lane,g=0;k<p.K;k+=32,at+=step,g+=2) {
         uchar code=(w[at]>>shift)&15;
         float v=decode_e2m1(code);

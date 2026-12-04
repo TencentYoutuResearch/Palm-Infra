@@ -4,6 +4,36 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Four-step NVFP4 down/reduce loop
+
+The shared selected-expert down/reduce helper uses `#pragma unroll 4` after
+incremental weight/scale addressing. This exposes independent loads while
+retaining one ordered FP32 sum, the SIMD reduction, BF16 rounding and the
+original expert-sum order. Positive-normal raw scales and the exact FP16
+scale-cache fallback share the same loop. No new entry point, format, dispatch
+branch or environment switch is added. An earlier full-unroll trial preceded
+the address simplification and was rejected; this bounded hint was measured
+again against the current implementation.
+
+On M5 Pro, N2048/K512 with eight selected experts, real scale bytes and
+48 rotating layers measured 67.604 → 40.420 microseconds (-40.2% latency).
+The FP16-scale variant measured 67.019 → 39.039 microseconds.
+Unroll counts 2/8/16 were also compared; 4 was fastest. The alternative
+implementations were not retained. In pp32/tg64 ABBA and BAAB, median decode
+was **63.705 → 68.645 tok/s (+7.75%)** and
+**63.765 → 68.585 tok/s (+7.56%)**. Combined medians were
+63.765 → 68.615 tok/s (+7.61%). No prefill gain is claimed.
+All 24 generated token sequences match. All 105 CTests pass, and the
+105/467-target fixed-loss CSVs are byte-identical to the preceding implementation.
+
+Direct GPU comparisons cover 160 exact output cases: K16/48/80/512/768,
+1/3/8/16 experts, both layouts, normal/FP16 scales, input stride, buffer offsets
+and output canaries. Both pipeline thread limits remain 1024 on this device.
+The native provider/storage tests additionally exercise the maximum 16-expert
+reduction with K48, including partial unrolled tails and exact fused/unfused
+GPU parity. Raw logs and matched binaries/libraries are in
+`bench-results/metal-nvfp4-reduce-unroll4-stride/`.
+
 ## GDN prefill buffer-view offsets
 
 GDN prefill treats QKV as dim-major storage, but its bound-buffer offset is
