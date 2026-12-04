@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include "metal_common.h"
+#include "numeric.h"
 
 using namespace metal;
 
@@ -316,5 +317,38 @@ kernel void group_rms_norm_f32(device const float* x [[buffer(0)]], device const
     }
     for (int d = tid; d < p.group_size; d += count) {
         int i=group*p.group_size+d; o[token*p.out_row_stride+i]=x[token*p.x_row_stride+i]*scale*w[i];
+    }
+}
+
+// Materialize the BF16 carry and its normalized view in one workgroup per
+// normalization group. Each group reads only its own carry interval.
+kernel void gr_inject_rms_f32(device const float* branch [[buffer(0)]],
+    device const float* residual [[buffer(1)]],device const float* gates [[buffer(2)]],
+    device const float* gamma [[buffer(3)]],device float* carry [[buffer(4)]],
+    device float* out [[buffer(5)]],constant GrInjectRmsParams& p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]],uint count [[threads_per_threadgroup]]) {
+    int groups=p.norm.width/p.norm.group_size,token=row/groups,group=row%groups;
+    for(int d=tid;d<p.norm.group_size;d+=count) {
+        int i=group*p.norm.group_size+d;
+        carry[token*p.inject.out_row_stride+i]=round_bf16(residual[token*p.inject.residual_row_stride+i]+
+            gates[token*p.inject.gate_row_stride+i/p.inject.hidden]*branch[token*p.inject.x_row_stride+i%p.inject.hidden]);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    float sum=0,scale;
+    if(count==32 || tid<32) {
+        for(int d=lane;d<p.norm.group_size;d+=32) {
+            float value=carry[token*p.inject.out_row_stride+group*p.norm.group_size+d];sum+=value*value;
+        }
+        scale=rsqrt(simd_sum(sum)/float(p.norm.group_size)+p.norm.eps);
+    }
+    if(count>32) {
+        threadgroup float shared_scale;
+        if(!tid)shared_scale=scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);scale=shared_scale;
+    }
+    for(int d=tid;d<p.norm.group_size;d+=count) {
+        int i=group*p.norm.group_size+d;
+        out[token*p.norm.out_row_stride+i]=carry[token*p.inject.out_row_stride+i]*scale*gamma[i];
     }
 }

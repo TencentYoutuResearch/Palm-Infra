@@ -36,8 +36,8 @@ public:
     bool enabled = true, reject = false;
     int fused_calls = 0, sigmoid_calls = 0;
     int minimum_rows=2;bool prefix_fusion=false;
-    int sigmoid_gr_reduce_min_rows() const override { return minimum_rows; }
-    bool supports_sigmoid_gr_reduce_prefix_fusion() const override { return prefix_fusion; }
+    int fusion_min_rows(OpType) const override { return minimum_rows; }
+    bool supports_prefix_fusion(OpType) const override { return prefix_fusion; }
     bool supports_sigmoid_gr_reduce_fusion() const override { return enabled; }
     void dispatch(const GraphNode& node, const std::vector<const Tensor*>& inputs,
                   Tensor* output, ThreadPool* pool) override {
@@ -172,6 +172,9 @@ class InjectRmsCPU : public CPUBackend {
 public:
     bool enabled = true, reject = false;
     int fused_calls = 0, inject_calls = 0, attempts = 0;
+    int minimum_rows=2;bool prefix_fusion=false;
+    int fusion_min_rows(OpType) const override { return minimum_rows; }
+    bool supports_prefix_fusion(OpType) const override { return prefix_fusion; }
     bool supports_gr_inject_rms_fusion() const override { return enabled; }
     void dispatch(const GraphNode& node, const std::vector<const Tensor*>& inputs,
                   Tensor* output, ThreadPool* pool) override {
@@ -271,8 +274,9 @@ void test_moe_inject_rms_lifecycle(){
 
 void test_inject_rms_lifecycle() {
     constexpr int hidden = 19, streams = 4, wide = hidden * streams;
-    for (int mode = 0; mode < 16; ++mode) {
-        const bool stateful = mode >= 9;
+    for (int mode = 0; mode < 24; ++mode) {
+        const bool stateful = mode >= 9 && mode < 16;
+        const bool partial=mode==4 || mode==17 || mode==18;
         Graph graph; graph.nodes.resize(stateful ? 14 : 11); graph.runtime.tensors.resize(graph.nodes.size());
         for (size_t i = 0; i < graph.nodes.size(); ++i) {
             auto& node = graph.nodes[i]; node.id = i;
@@ -320,7 +324,8 @@ void test_inject_rms_lifecycle() {
             graph.runtime.tensors[id] = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                 wide, 1, 1, 1, gamma.data());
         InjectRmsCPU backend; BufferPool pool; ExecContext ctx;
-        backend.reject = mode == 1; backend.enabled = mode != 2;
+        backend.reject = mode == 1 || mode == 22; backend.enabled = mode != 2;
+        backend.minimum_rows=mode>=16?1:2;backend.prefix_fusion=mode>=17 && mode!=23;
         ctx.graph = &graph; ctx.pool = &pool; ctx.backend = &backend;
         ctx.profile_enabled = mode == 3;
         ctx.reuse_same_shape_workspace = mode == 6;
@@ -328,7 +333,7 @@ void test_inject_rms_lifecycle() {
         ctx.segment_fusions_enabled = mode >= 13;
         prepare_execution(ctx);
         for (int pass = 0; pass < 4; ++pass) {
-            const int rows = mode == 5 ? 1 : mode == 6 ? 3 : pass == 1 ? 5 : 3;
+            const int rows = (mode == 5 || (mode>=16 && mode!=21)) ? 1 : mode == 6 ? 3 : pass == 1 ? 5 : 3;
             for (size_t d = 0; d < branch.size(); ++d) branch[d] = std::sin(float(d) * .13f + pass);
             for (size_t d = 0; d < residual.size(); ++d) residual[d] = std::cos(float(d) * .07f + pass);
             for (size_t d = 0; d < gates.size(); ++d) gates[d] = .1f + float((d + pass) % 7) * .09f;
@@ -340,11 +345,11 @@ void test_inject_rms_lifecycle() {
                 streams, rows, 1, 1, gates.data());
             ctx.runtime_seq_len = rows; inject_runtime_shapes(ctx);
             std::vector<float> expected_state = state;
-            if (mode >= 11) {
+            if (mode >= 11 && mode < 16) {
                 const int cut = mode == 13 ? 7 : mode == 14 ? 10 : mode == 11 ? 8 : 9;
                 execute_graph_segment(ctx, 0, cut);
                 execute_graph_segment(ctx, cut, 14);
-            } else execute_graph(ctx, mode == 4 ? 7 : -1);
+            } else execute_graph(ctx, (mode==4 || mode==17)?7:mode==18?8:mode==19?9:mode>=20?10:-1);
             check(!ctx.execution_failed, "inject RMS execution succeeds");
             std::vector<float> doubled_branch(hidden * rows), doubled_residual(wide * rows),
                 doubled_gates(streams * rows), expected_carry(wide * rows), expected_norm(wide * rows);
@@ -375,21 +380,21 @@ void test_inject_rms_lifecycle() {
             if (mode != 8) check(graph.runtime.tensors[7].data &&
                 !std::memcmp(graph.runtime.tensors[7].data, expected_carry.data(), c.nbytes()),
                 "raw carry bytes match separate execution including partial stop");
-            if (mode != 4) {
+            if (!partial) {
                 check(graph.runtime.tensors[9].data &&
                     !std::memcmp(graph.runtime.tensors[9].data, expected_norm.data(), n.nbytes()),
                     "normalized bytes match separate execution");
                 const auto* user = graph.runtime.tensors[10].ptr<float>();
-                check(user != nullptr, "later carry user stays materialized");
+                if(mode!=19)check(user != nullptr, "later carry user stays materialized");
                 if (user) for (size_t d = 0; d < expected_carry.size(); ++d)
                     check(user[d] == expected_carry[d] + expected_carry[d],
                           "additional carry user sees original residual values");
             }
             const bool expect = mode == 0 || mode == 6 || mode == 8 || mode == 9 || mode == 10 ||
-                mode == 13 || mode == 14;
+                mode == 13 || mode == 14 || mode == 16 || mode == 19 || mode == 20 || mode == 21;
             check(backend.fused_calls == (expect ? pass + 1 : 0), "inject RMS fusion scope");
             check(backend.inject_calls == (expect ? 0 : pass + 1), "inject RMS fallback dispatch count");
-            if (mode == 1) check(backend.attempts == pass + 1, "rejected fusion uses ordinary two-op path");
+            if (mode == 1 || mode == 22) check(backend.attempts == pass + 1, "rejected fusion uses ordinary two-op path");
         }
     }
 }

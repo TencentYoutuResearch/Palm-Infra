@@ -38,8 +38,11 @@ public:
     bool set_operator_fallback_policy(OperatorFallbackPolicy) override;
     bool supports_provider_moe(Precision precision) const override { return precision==Precision::NVFP4; }
     bool supports_sigmoid_gr_reduce_fusion() const override;
-    int sigmoid_gr_reduce_min_rows() const override { return 1; }
-    bool supports_sigmoid_gr_reduce_prefix_fusion() const override { return true; }
+    bool supports_gr_inject_rms_fusion() const override { return available(); }
+    bool dispatch_gr_inject_rms(const GraphNode&,const GraphNode&,const std::vector<const Tensor*>&,
+        Tensor*,Tensor*,ThreadPool*) override;
+    int fusion_min_rows(OpType) const override { return 1; }
+    bool supports_prefix_fusion(OpType producer) const override;
     bool dispatch_sigmoid_gr_reduce(const GraphNode&,const std::vector<const Tensor*>&,
         Tensor*,ThreadPool*) override;
 

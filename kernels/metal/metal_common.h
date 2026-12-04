@@ -482,6 +482,10 @@ struct GatedResidualParams {
     int hidden, streams, rows;
     int x_row_stride, residual_row_stride, gate_row_stride, out_row_stride;
 };
+struct GrInjectRmsParams {
+    GatedResidualParams inject;
+    GroupRmsNormParams norm;
+};
 struct PleGateParams {
     int hidden, streams, tokens, q_row_stride, k_row_stride, v_row_stride, out_row_stride;
 };

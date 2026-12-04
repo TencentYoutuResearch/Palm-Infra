@@ -17,6 +17,9 @@ public:
                   const std::vector<const Tensor*>& inputs, Tensor* output,
                   id<MTLComputeCommandEncoder> encoder) const;
 
+    bool dispatch_gr_inject_rms(const GraphNode&,const GraphNode&,
+        const std::vector<const Tensor*>&,Tensor*,Tensor*,id<MTLComputeCommandEncoder>) const;
+
 private:
     MetalPipelineCache* pipelines_ = nullptr;
     bool group_rms_single_simd_ = false;

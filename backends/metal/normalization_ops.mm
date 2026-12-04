@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -258,4 +259,49 @@ bool MetalNormalizationOps::dispatch(
     default:
         return false;
     }
+}
+
+bool MetalNormalizationOps::dispatch_gr_inject_rms(const GraphNode& inject,const GraphNode& rms,
+    const std::vector<const Tensor*>& inputs,Tensor* carry,Tensor* output,id<MTLComputeCommandEncoder> encoder) const {
+    if(inject.op_type!=OpType::GR_INJECT || rms.op_type!=OpType::GROUP_RMS_NORM || inputs.size()!=4 || !carry || !output)return false;
+    auto valid=[](const Tensor* t) {
+        if(!t || t->prec!=Precision::FP32 || !t->device.buffer || t->device.offset%4 ||
+           t->shape[0]<=0 || t->shape[1]<=0 || t->shape[0]>std::numeric_limits<int>::max() ||
+           t->shape[1]>std::numeric_limits<int>::max() || t->shape[2]!=1 || t->shape[3]!=1 ||
+           t->stride[0]!=4 || t->stride[1]%4 || t->stride[1]/4>size_t(std::numeric_limits<int>::max()) ||
+           t->stride[1]<size_t(t->shape[0])*4 || t->view_span_bytes()/4>size_t(std::numeric_limits<int>::max()))return false;
+        id<MTLBuffer> buffer=buffer_of(t);
+        return t->device.offset<=buffer.length && t->view_span_bytes()<=buffer.length-t->device.offset;
+    };
+    if(!valid(carry) || !valid(output) || !std::all_of(inputs.begin(),inputs.end(),valid))return false;
+    GrInjectRmsParams p{};
+    p.inject.hidden=inject.params.i32.empty()?inputs[0]->shape[0]:inject.params.i32[0];
+    p.inject.streams=inject.params.i32.size()>1?inject.params.i32[1]:4;p.inject.rows=carry->shape[1];
+    p.norm.width=carry->shape[0];p.norm.rows=p.inject.rows;
+    p.norm.group_size=rms.params.i32.empty()?p.norm.width:rms.params.i32[0];
+    p.norm.eps=rms.params.f32.empty()?1e-6f:rms.params.f32[0];
+    if(p.inject.hidden<=0 || p.inject.streams<=0 || p.norm.group_size<=0 ||
+       int64_t(p.inject.hidden)*p.inject.streams!=p.norm.width || p.norm.width%p.norm.group_size ||
+       inputs[0]->shape[0]!=p.inject.hidden || inputs[1]->shape[0]!=p.norm.width ||
+       inputs[2]->shape[0]!=p.inject.streams || inputs[3]->shape[0]!=p.norm.width || inputs[3]->shape[1]!=1 ||
+       inputs[0]->shape[1]!=p.norm.rows || inputs[1]->shape[1]!=p.norm.rows || inputs[2]->shape[1]!=p.norm.rows ||
+       output->shape[0]!=p.norm.width || output->shape[1]!=p.norm.rows)return false;
+    auto overlap=[](const Tensor& a,const Tensor& b) {
+        if(a.device.buffer!=b.device.buffer)return false;
+        return a.device.offset<b.device.offset+b.view_span_bytes() && b.device.offset<a.device.offset+a.view_span_bytes();
+    };
+    if(overlap(*carry,*output))return false;
+    for(const Tensor* t:inputs)if(overlap(*carry,*t) || overlap(*output,*t))return false;
+    p.inject.x_row_stride=element_stride(*inputs[0],1);p.inject.residual_row_stride=element_stride(*inputs[1],1);
+    p.inject.gate_row_stride=element_stride(*inputs[2],1);p.inject.out_row_stride=element_stride(*carry,1);
+    p.norm.x_row_stride=p.inject.out_row_stride;p.norm.out_row_stride=element_stride(*output,1);
+    auto pipeline=pipelines_->pipeline("gr_inject_rms_f32");if(!pipeline)return false;
+    [encoder setComputePipelineState:pipeline];
+    for(size_t i=0;i<inputs.size();++i)[encoder setBuffer:buffer_of(inputs[i]) offset:inputs[i]->device.offset atIndex:i];
+    [encoder setBuffer:buffer_of(carry) offset:carry->device.offset atIndex:4];
+    [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:5];
+    [encoder setBytes:&p length:sizeof(p) atIndex:7];
+    [encoder dispatchThreadgroups:MTLSizeMake(p.norm.rows*(p.norm.width/p.norm.group_size),1,1)
+        threadsPerThreadgroup:MTLSizeMake(p.norm.group_size>=1024 && !group_rms_single_simd_?256:32,1,1)];
+    return true;
 }

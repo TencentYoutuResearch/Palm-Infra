@@ -280,6 +280,41 @@ Raw tuning logs, regression output and captured benchmark/library files are in
 `bench-results/metal-w4-row-tuning/` in the workspace. This cleanup makes no
 additional model speedup claim.
 
+## Dual-output gated residual and RMSNorm
+
+Metal implements the executor's existing `GR_INJECT -> GROUP_RMS_NORM`
+dual-output contract. Both BF16-rounded carry and FP32 normalized output remain
+materialized, including raw-carry graph outputs and later consumers. A
+workgroup handles one normalization group: threads first write the original
+carry values, synchronize device memory, and retain the established 32-lane
+sum-of-squares order before the normalization transform. This removes one
+dispatch per eligible pair without adding an intermediate tensor.
+
+Optional fusion row/range capabilities are now producer-specific, shared by
+sigmoid/reduce and inject/RMS. Metal opts into single-row and bounded-prefix
+execution; other backends keep their existing two-row/no-prefix defaults.
+The executor checks the consumer is inside the executed range. Invalid shapes,
+buffer bounds and overlapping input/output views reject before writing, allowing
+the original operators to execute. There is no added environment switch.
+
+GPU tests compare both outputs bit-for-bit with separate operators across
+hidden sizes 47/256/2048, stream counts 1/3/4, several normalization partitions,
+single/multiple rows, pitched views and nonzero offsets. Lifecycle tests also
+exercise prefix stops, rejection, additional carry users and downstream state.
+The profiled model invokes 79 fused pairs per forward. All 104 CTests and a
+Metal-disabled build pass; 105/467-target loss CSVs are byte-identical.
+
+On Apple M5 Pro, ABBA followed by BAAB pp32/tg64 comparisons used threads4,
+ctx2048 and warmup1/repeat3 per process. Across twelve measurements per variant,
+median decode was 26.530 -> 26.695 tokens/s (+0.6%). Both rounds moved in the
+same direction, but sample ranges overlap, so this supports only a small local
+improvement. All 24 generated sequences match. The pp256/tg16 ABBA prefill
+medians (176.695 -> 176.795) were effectively unchanged. A shared-memory carry
+staging experiment produced no further observed benefit and was removed.
+Captured binaries/libraries, numerical data and raw logs, including the
+rejected staging experiment, are under `bench-results/metal-inject-rms/` in the
+workspace.
+
 ## Numerical verification
 
 Matrix tests cover both layouts, nontrivial row scales, matrix tails, pitched

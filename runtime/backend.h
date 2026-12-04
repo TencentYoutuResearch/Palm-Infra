@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 
+enum class OpType : uint32_t;
 class ThreadPool;
 struct GraphNode;
 struct Graph;
@@ -159,10 +160,11 @@ public:
     // exclusive consumption and preserves the original path for diagnostics.
     // A false dispatch result must leave inputs/output untouched for fallback.
     virtual bool supports_sigmoid_gr_reduce_fusion() const { return false; }
-    virtual int sigmoid_gr_reduce_min_rows() const { return 2; }
-    // Prefix execution may defer a gate only when its adjacent consumer is
-    // inside the executed prefix. Opt-in keeps existing backends unchanged.
-    virtual bool supports_sigmoid_gr_reduce_prefix_fusion() const { return false; }
+    virtual int fusion_min_rows(OpType) const { return 2; }
+    // Producer-specific row/range capabilities shared by optional fusions.
+    // Prefix execution may defer a producer only when its consumer is inside
+    // the executed prefix. Opt-in keeps existing backends unchanged.
+    virtual bool supports_prefix_fusion(OpType) const { return false; }
     // Optional adjacent HC up -> sigmoid -> reduce. Inputs are normalized
     // carry, low-rank activation, up weight. False must leave graph tensors
     // untouched; executor retains up inputs and materializes original chain.

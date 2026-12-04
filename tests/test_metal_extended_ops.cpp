@@ -340,6 +340,38 @@ int main(int argc,char** argv) {
         check(std::all_of(allocations.begin(),allocations.end(),[](const auto& p){return p.expired();}),
               "native allocations released with provider storage");
     }
+    for(int hidden:{47,256,2048})for(int rows:{1,3})for(int streams:{1,3,4})for(int norm_groups:{1,2,4}) {
+        const int width=hidden*streams,group=hidden*norm_groups;
+        if(width%group)continue;
+        auto view=[&](int cols,int offset,bool sentinel=false) {
+            Tensor t=dev(b,Precision::FP32,cols+8,rows+1);
+            for(size_t i=0;i<t.nelements();++i)t.ptr<float>()[i]=sentinel?12345.0f:std::sin(float(i)*.173f)*1.13f;
+            t.data=t.ptr<float>()+offset;t.device.offset=offset*4;t.shape[0]=cols;t.shape[1]=rows;return t;
+        };
+        Tensor branch=view(hidden,1),residual=view(width,3),gates=view(streams,2);
+        Tensor gamma=view(width,1);gamma.shape[1]=1;
+        Tensor carry=view(width,2,true),out=view(width,4,true),ref_carry=view(width,2,true),ref_out=view(width,4,true);
+        run(b,OpType::GR_INJECT,{&branch,&residual,&gates},ref_carry,{hidden,streams});
+        run(b,OpType::GROUP_RMS_NORM,{&ref_carry,&gamma},ref_out,{group},{1e-6f});
+        GraphNode inject,norm;inject.op_type=OpType::GR_INJECT;inject.params.i32={hidden,streams};
+        norm.op_type=OpType::GROUP_RMS_NORM;norm.params.i32={group};norm.params.f32={1e-6f};
+        b.begin_execution();b.begin_graph();
+        check(b.dispatch_gr_inject_rms(inject,norm,{&branch,&residual,&gates,&gamma},&carry,&out,nullptr),"dual-output inject/RMS accepts pitched offset views");
+        b.end_graph();check(!b.dispatch_failed(),"dual-output inject/RMS completes");
+        bool same_carry=true,same_norm=true,padding=true;
+        for(int row=0;row<rows;++row) {
+            same_carry&=std::memcmp(carry.ptr<float>()+row*(width+8),ref_carry.ptr<float>()+row*(width+8),width*4)==0;
+            same_norm&=std::memcmp(out.ptr<float>()+row*(width+8),ref_out.ptr<float>()+row*(width+8),width*4)==0;
+            for(int d=width;d<width+8;++d)padding&=carry.ptr<float>()[row*(width+8)+d]==12345 && out.ptr<float>()[row*(width+8)+d]==12345;
+        }
+        check(same_carry && same_norm,"dual-output inject/RMS preserves both unfused GPU output bits");
+        check(padding,"dual-output inject/RMS leaves output padding untouched");
+        const float saved=carry.ptr<float>()[0];
+        Tensor invalid=gates;invalid.shape[0]--;
+        b.begin_graph();check(!b.dispatch_gr_inject_rms(inject,norm,{&branch,&residual,&invalid,&gamma},&carry,&out,nullptr),"inject/RMS invalid shapes reject without dispatch");b.end_graph();
+        b.begin_graph();check(!b.dispatch_gr_inject_rms(inject,norm,{&branch,&residual,&gates,&gamma},&carry,&carry,nullptr),"inject/RMS overlapping outputs reject before writing");b.end_graph();
+        check(carry.ptr<float>()[0]==saved,"rejected inject/RMS leaves carry untouched");
+    }
     for(int hidden:{7,256,2048})for(int streams:{1,4,7})for(int rows:{1,3}) {
         const int width=hidden*streams,pitch=width+8;
         Tensor x=dev(b,Precision::FP32,pitch,rows+1),logits=dev(b,Precision::FP32,pitch,rows+1);
