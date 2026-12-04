@@ -340,6 +340,26 @@ int main(int argc,char** argv) {
         check(std::all_of(allocations.begin(),allocations.end(),[](const auto& p){return p.expired();}),
               "native allocations released with provider storage");
     }
+    for(int hidden:{47,256,2048})for(int streams:{1,3,4,7})for(int k:{32,64,128,256,512}) {
+        int width=hidden*streams,groups=k/32,qbytes=width*k/2;
+        Tensor storage=dev(b,Precision::RAW_U8,qbytes+width*groups*4);
+        auto* packed=storage.ptr<uint8_t>();auto* scales=reinterpret_cast<float*>(packed+qbytes);
+        for(int j=0;j<qbytes;++j)packed[j]=uint8_t((j*37+11)%256);
+        for(int j=0;j<width*groups;++j)scales[j]=float(j%7+1)/4096;
+        Tensor weight=Tensor::create(Precision::INT4,MemoryType::EXTERNAL,width,k,1,1,packed);
+        weight.device=storage.device;weight.scales=scales;weight.group_size=32;weight.groups_per_row=groups;weight.num_groups=width*groups;
+        Tensor x=dev(b,Precision::FP32,width),low=dev(b,Precision::FP32,k),logits=dev(b,Precision::FP32,width);
+        Tensor out=dev(b,Precision::FP32,hidden),ref=dev(b,Precision::FP32,hidden);fill(x);fill(low);
+        run(b,OpType::MATMUL,{&low,&weight},logits);
+        GraphNode up,reduce;up.op_type=OpType::MATMUL;reduce.op_type=OpType::GR_REDUCE;reduce.params.i32={hidden,streams};
+        b.begin_graph();check(b.dispatch_sigmoid_gr_reduce(reduce,{&x,&logits},&ref,nullptr),"W4 project/reduce GPU reference dispatch");b.end_graph();
+        b.begin_graph();check(b.dispatch_hc_up_reduce(up,reduce,{&x,&low,&weight},&out,nullptr),"W4 project/reduce accepts generic decode shapes");b.end_graph();
+        check(!b.dispatch_failed() && std::memcmp(out.data,ref.data,hidden*4)==0,"W4 project/sigmoid/reduce preserves GPU output bits");
+        float saved=out.ptr<float>()[0];Tensor invalid=weight;invalid.group_size=64;
+        b.begin_graph();check(!b.dispatch_hc_up_reduce(up,reduce,{&x,&low,&invalid},&out,nullptr),"W4 project/reduce rejects unsupported format");b.end_graph();
+        b.begin_graph();check(!b.dispatch_hc_up_reduce(up,reduce,{&x,&low,&weight},&x,nullptr),"W4 project/reduce rejects output overlap");b.end_graph();
+        check(out.ptr<float>()[0]==saved,"rejected W4 project/reduce leaves output untouched");
+    }
     for(int hidden:{47,256,2048})for(int rows:{1,3})for(int streams:{1,3,4})for(int norm_groups:{1,2,4}) {
         const int width=hidden*streams,group=hidden*norm_groups;
         if(width%group)continue;

@@ -753,3 +753,48 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
   return true; // Tuned fast paths above exit the switch with break.
 
 }
+
+bool MetalMatmulOps::dispatch_project_reduce(const GraphNode& up,const GraphNode& reduce,
+    const std::vector<const Tensor*>& inputs,Tensor* output,id<MTLComputeCommandEncoder> encoder) const {
+    if(up.op_type!=OpType::MATMUL || reduce.op_type!=OpType::GR_REDUCE ||
+       up.out_prec!=Precision::FP32 || reduce.out_prec!=Precision::FP32 || inputs.size()!=3 || !output ||
+       graph_params::get_i32(up.params,0,0)!=0 || graph_params::get_i32(up.params,1,0)!=0 ||
+       graph_params::get_i32(up.params,2,-1)!=-1)return false;
+    auto valid=[](const Tensor* t) {
+        if(!t || t->prec!=Precision::FP32 || !t->device.buffer || t->device.offset%4 ||
+           t->shape[0]<=0 || t->shape[0]>INT32_MAX || t->shape[1]!=1 || t->shape[2]!=1 || t->shape[3]!=1 ||
+           t->stride[0]!=4 || t->stride[1]%4 || t->stride[1]/4>INT32_MAX || t->stride[1]<size_t(t->shape[0])*4)return false;
+        auto b=buffer_of(t);return t->device.offset<=b.length && t->view_span_bytes()<=b.length-t->device.offset;
+    };
+    if(!valid(inputs[0]) || !valid(inputs[1]) || !valid(output) || !inputs[2])return false;
+    const auto& x=*inputs[0];const auto& a=*inputs[1];const auto& w=*inputs[2];
+    const int hidden=graph_params::get_i32(reduce.params,0,0),streams=graph_params::get_i32(reduce.params,1,4);
+    if(hidden<=0 || streams<=0 || streams>16 || int64_t(hidden)*streams!=x.shape[0] ||
+       output->shape[0]!=hidden || a.shape[0]%32 || a.device.offset%16 ||
+       w.prec!=Precision::INT4 || !w.device.buffer || w.device.offset%16 || w.group_size!=32 ||
+       w.groups_per_row!=a.shape[0]/32 || w.shape[0]!=x.shape[0] || w.shape[1]!=a.shape[0] ||
+       w.shape[2]!=1 || w.shape[3]!=1 || int64_t(w.shape[0])*w.groups_per_row>INT32_MAX)return false;
+    const size_t qbytes=size_t(w.shape[0])*w.shape[1]/2;
+    if(qbytes>INT32_MAX)return false;
+    const size_t bytes=qbytes+size_t(w.shape[0])*w.groups_per_row*4;
+    auto weights=buffer_of(&w);
+    if(w.device.offset>weights.length || bytes>weights.length-w.device.offset)return false;
+    for(const auto* t:inputs)if(t->device.buffer==output->device.buffer &&
+        t->device.offset<output->device.offset+output->view_span_bytes() &&
+        output->device.offset<t->device.offset+(t==&w?bytes:t->view_span_bytes()))return false;
+    W4ProjectReduceParams p{};p.up.M=1;p.up.N=w.shape[0];p.up.K=a.shape[0];
+    p.up.group_size=32;p.up.groups_per_row=w.groups_per_row;p.up.a_row_stride=element_stride(a,1);
+    p.reduce.hidden=hidden;p.reduce.streams=streams;p.reduce.rows=1;
+    p.reduce.x_row_stride=element_stride(x,1);p.reduce.out_row_stride=element_stride(*output,1);
+    auto pipeline=pipelines_->pipeline("w4_project_sigmoid_reduce");
+    if(!pipeline || streams*32>pipeline.maxTotalThreadsPerThreadgroup)return false;
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:buffer_of(&x) offset:x.device.offset atIndex:0];
+    [encoder setBuffer:buffer_of(&a) offset:a.device.offset atIndex:1];
+    [encoder setBuffer:weights offset:w.device.offset atIndex:2];
+    [encoder setBuffer:weights offset:w.device.offset+qbytes atIndex:3];
+    [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:4];
+    [encoder setBytes:&p length:sizeof(p) atIndex:7];
+    [encoder dispatchThreadgroups:MTLSizeMake(hidden,1,1) threadsPerThreadgroup:MTLSizeMake(streams*32,1,1)];
+    return true;
+}

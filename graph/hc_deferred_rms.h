@@ -11,8 +11,8 @@ inline bool hc_byte_ranges_overlap(uintptr_t a,size_t a_bytes,uintptr_t b,size_t
     return a<b+b_bytes&&b<a+a_bytes;
 }
 
-// Structural eligibility only. Device dispatch must also prove fresh half
-// shadow, concrete shapes and retained input storage. No graph mutation.
+// Structural eligibility only. Device dispatch proves supported concrete
+// formats, layouts, shapes and retained storage. No graph mutation.
 // Three adjacent nodes; the executor must retain up inputs until reduce and
 // materialize the original chain if concrete backend dispatch declines.
 // Call-scoped index: rebuild after any graph mutation; never cache by pointer.
@@ -40,27 +40,30 @@ inline const GraphNode* hc_up_reduce_producer(const Graph& graph,const GraphNode
     auto at=[&](uint32_t id)->const GraphNode*{auto it=position.find(id);
         return it==position.end()?nullptr:&graph.nodes[it->second];};
     auto exposed=[&](uint32_t id){return std::find(graph.graph_outputs.begin(),graph.graph_outputs.end(),id)!=graph.graph_outputs.end();};
+    const int hidden=graph_params::get_i32(reduce.params,0,0);
+    const int streams=graph_params::get_i32(reduce.params,1,4);
+    if(hidden<=0 || streams<=0 || int64_t(hidden)*streams>INT32_MAX)return nullptr;
+    const int width=hidden*streams;
     const auto found=position.find(reduce.id);
     if(found==position.end()||&graph.nodes[found->second]!=&reduce||found->second<2||
         reduce.op_type!=OpType::GR_REDUCE||reduce.inputs.size()!=2||reduce.out_prec!=Precision::FP32||
-        reduce.out_shape[0]!=2560||reduce.out_shape[2]!=1||reduce.out_shape[3]!=1||
-        graph_params::get_i32(reduce.params,0,0)!=2560||graph_params::get_i32(reduce.params,1,4)!=4)return nullptr;
+        reduce.out_shape[0]!=hidden||reduce.out_shape[2]!=1||reduce.out_shape[3]!=1)return nullptr;
     const auto& sigmoid=graph.nodes[found->second-1];const auto& up=graph.nodes[found->second-2];
     if(sigmoid.op_type!=OpType::SIGMOID||sigmoid.inputs.size()!=1||sigmoid.inputs[0]!=up.id||
         reduce.inputs[1]!=sigmoid.id||up.op_type!=OpType::MATMUL||up.inputs.size()!=2||
         up.out_prec!=Precision::FP32||sigmoid.out_prec!=Precision::FP32||exposed(up.id)||exposed(sigmoid.id)||
-        up.out_shape[0]!=10240||sigmoid.out_shape[0]!=10240||
+        up.out_shape[0]!=width||sigmoid.out_shape[0]!=width||
         up.out_shape[1]!=reduce.out_shape[1]||sigmoid.out_shape[1]!=reduce.out_shape[1]||
         up.out_shape[2]!=1||up.out_shape[3]!=1||sigmoid.out_shape[2]!=1||sigmoid.out_shape[3]!=1||
         graph_params::get_i32(up.params,0,0)!=0||graph_params::get_i32(up.params,1,0)!=0||
         graph_params::get_i32(up.params,2,-1)!=-1)return nullptr;
     const auto* low=at(up.inputs[0]);const auto* weight=at(up.inputs[1]);const auto* norm=at(reduce.inputs[0]);
     if(!low||!weight||!norm||position.at(low->id)>=position.at(up.id)||position.at(weight->id)>=position.at(up.id)||
-        position.at(norm->id)>=position.at(up.id)||low->out_prec!=Precision::FP32||low->out_shape[0]!=320||
+        position.at(norm->id)>=position.at(up.id)||low->out_prec!=Precision::FP32||low->out_shape[0]<=0||
         low->out_shape[1]!=reduce.out_shape[1]||low->out_shape[2]!=1||low->out_shape[3]!=1||
-        weight->op_type!=OpType::CONSTANT||weight->out_prec!=Precision::FP16||
-        weight->out_shape[0]!=10240||weight->out_shape[1]!=320||weight->out_shape[2]!=1||weight->out_shape[3]!=1||
-        norm->out_prec!=Precision::FP32||norm->out_shape[0]!=10240||norm->out_shape[1]!=reduce.out_shape[1]||
+        weight->op_type!=OpType::CONSTANT||
+        weight->out_shape[0]!=width||weight->out_shape[1]!=low->out_shape[0]||weight->out_shape[2]!=1||weight->out_shape[3]!=1||
+        norm->out_prec!=Precision::FP32||norm->out_shape[0]!=width||norm->out_shape[1]!=reduce.out_shape[1]||
         norm->out_shape[2]!=1||norm->out_shape[3]!=1)return nullptr;
     return index.use_count(up.id)==1&&index.use_count(sigmoid.id)==1?&up:nullptr;
 }

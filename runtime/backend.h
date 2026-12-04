@@ -169,6 +169,7 @@ public:
     // carry, low-rank activation, up weight. False must leave graph tensors
     // untouched; executor retains up inputs and materializes original chain.
     virtual bool supports_hc_up_reduce_fusion() const { return false; }
+    virtual int hc_up_reduce_min_rows() const { return 16; }
     virtual int hc_up_reduce_max_rows() const { return 1024; }
     virtual bool dispatch_hc_up_reduce(const GraphNode&,const GraphNode&,
         const std::vector<const Tensor*>&,Tensor*,ThreadPool*) { return false; }

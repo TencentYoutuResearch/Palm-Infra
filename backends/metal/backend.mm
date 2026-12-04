@@ -535,7 +535,7 @@ void MetalBackend::finish_dispatch(const std::string& profile_label,bool encoded
 }
 
 bool MetalBackend::supports_prefix_fusion(OpType producer) const {
-    return producer==OpType::SIGMOID || producer==OpType::GR_INJECT;
+    return producer==OpType::MATMUL || producer==OpType::SIGMOID || producer==OpType::GR_INJECT;
 }
 
 bool MetalBackend::supports_sigmoid_gr_reduce_fusion() const {
@@ -549,6 +549,15 @@ bool MetalBackend::dispatch_sigmoid_gr_reduce(const GraphNode& node,
     if(!impl_->elementwise_ops->dispatch_sigmoid_gr_reduce(node,inputs,output,
         impl_->commands->ensure_encoder()))return false;
     finish_dispatch("SIGMOID_GR_REDUCE",true);return true;
+}
+
+bool MetalBackend::dispatch_hc_up_reduce(const GraphNode& up,const GraphNode& reduce,
+    const std::vector<const Tensor*>& inputs,Tensor* output,ThreadPool*) {
+    if(!available() || !impl_->matmul_ops)return false;
+    MetalCommandContext::ScheduleScope scope(impl_->commands.get(),"W4_PROJECT_SIGMOID_REDUCE");
+    if(!impl_->matmul_ops->dispatch_project_reduce(up,reduce,inputs,output,
+        impl_->commands->ensure_encoder()))return false;
+    finish_dispatch("W4_PROJECT_SIGMOID_REDUCE",true);return true;
 }
 
 bool MetalBackend::dispatch_gr_inject_rms(const GraphNode& inject,const GraphNode& rms,

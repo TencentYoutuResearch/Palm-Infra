@@ -482,6 +482,7 @@ struct GatedResidualParams {
     int hidden, streams, rows;
     int x_row_stride, residual_row_stride, gate_row_stride, out_row_stride;
 };
+struct W4ProjectReduceParams { MatmulW8Params up; GatedResidualParams reduce; };
 struct GrInjectRmsParams {
     GatedResidualParams inject;
     GroupRmsNormParams norm;

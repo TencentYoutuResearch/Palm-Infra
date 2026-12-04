@@ -63,7 +63,8 @@ public:
 class HcFusionCPU : public FusionCPU {
 public:
     bool hc_enabled=true,hc_reject=false;
-    int hc_max_rows=1024;
+    int hc_min_rows=16,hc_max_rows=1024;
+    int hc_up_reduce_min_rows() const override{return hc_min_rows;}
     int hc_up_reduce_max_rows() const override{return hc_max_rows;}
     int attempts=0,hc_calls=0,up_calls=0;
     bool supports_hc_up_reduce_fusion() const override{return hc_enabled;}
@@ -94,8 +95,8 @@ public:
 };
 
 void test_hc_up_lifecycle(){
-    for(int mode=0;mode<19;++mode){
-        const bool borrowed=mode==8,extra=mode==7;
+    for(int mode=0;mode<29;++mode){
+        const bool borrowed=mode==8||mode==28,extra=mode==7;
         Graph graph;graph.nodes.resize(extra?9:8);graph.runtime.tensors.resize(graph.nodes.size());
         for(size_t id=0;id<graph.nodes.size();++id){
             auto& n=graph.nodes[id];n.id=id;n.out_shape[0]=(id==1||id==3)?320:
@@ -123,14 +124,16 @@ void test_hc_up_lifecycle(){
         if(extra){graph.nodes[8].op_type=OpType::ADD;graph.nodes[8].inputs={5,5};graph.graph_outputs.push_back(8);}
         HcFusionCPU backend;backend.hc_reject=mode==1||mode==10;backend.hc_enabled=mode!=2;
         if(mode==17)backend.hc_max_rows=2048;
+        if(mode>=19){backend.hc_min_rows=mode==27?16:1;backend.hc_max_rows=1;
+            backend.prefix_fusion=mode>=20&&mode!=25;backend.hc_reject=mode==24;}
         if(mode==10)backend.enabled=false; // reject new fusion without old two-node fallback
         BufferPool pool;ExecContext ctx;ctx.graph=&graph;ctx.backend=&backend;ctx.pool=&pool;
-        ctx.profile_enabled=mode==5;ctx.reuse_same_shape_workspace=mode==9;
+        ctx.profile_enabled=mode==5||mode==26;ctx.reuse_same_shape_workspace=mode==9;
         ctx.segment_fusions_enabled=mode>=14&&mode<=16;
         prepare_execution(ctx);
-        const bool eligible=mode==0||mode==1||mode==8||mode==9||mode==10||mode==14||mode==15||mode==17;
+        const bool eligible=mode==0||mode==1||mode==8||mode==9||mode==10||mode==14||mode==15||mode==17||mode==19||mode==22||mode==23||mode==24||mode==28;
         for(int pass=0;pass<3;++pass){
-            const int rows=mode>=17?(pass==0?1025:pass==1?1743:2048):mode==11?1:mode==9?17:pass==1?19:17;
+            const int rows=mode>=19?1:(mode==17||mode==18)?(pass==0?1025:pass==1?1743:2048):mode==11?1:mode==9?17:pass==1?19:17;
             std::vector<float> norm(size_t(rows)*10240),low(size_t(rows)*320),prepared(low.size());
             for(size_t i=0;i<norm.size();++i)norm[i]=std::sin(i*.013f+pass);
             for(size_t i=0;i<low.size();++i){low[i]=std::cos(i*.017f+pass);prepared[i]=borrowed?low[i]:low[i]+low[i];}
@@ -139,23 +142,27 @@ void test_hc_up_lifecycle(){
             ctx.runtime_seq_len=rows;inject_runtime_shapes(ctx);
             if(mode>=12&&mode<=16){const int cut=mode==14?4:mode==15?7:mode==13?6:5;
                 execute_graph_segment(ctx,0,cut);execute_graph_segment(ctx,cut,8);}
-            else execute_graph(ctx,mode==6?4:-1);
+            else execute_graph(ctx,mode==20?4:mode==21?5:(mode==22||mode==25)?6:mode>=23?7:mode==6?4:-1);
             check(!ctx.execution_failed,"HC triple fusion lifecycle succeeds");
             std::vector<float> raw(size_t(rows)*10240),gates(raw.size()),expected(size_t(rows)*2560);
             Tensor a=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,320,rows,1,1,prepared.data());
             Tensor u=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,10240,rows,1,1,raw.data());
             Tensor s=u;s.data=gates.data();HcFusionCPU::fill_up(a,u);
-            if(mode==6)check(std::memcmp(graph.runtime.tensors[4].data,raw.data(),raw.size()*4)==0,
+            if(mode==6||mode==20)check(std::memcmp(graph.runtime.tensors[4].data,raw.data(),raw.size()*4)==0,
                 "partial execution preserves ordinary up output");
-            else{
+            else if(mode==21){
+                CPUBackend reference;reference.dispatch(graph.nodes[5],{&u},&s,nullptr);
+                check(std::memcmp(graph.runtime.tensors[5].data,gates.data(),gates.size()*4)==0,
+                    "prefix ending at sigmoid materializes its output");
+            } else{
                 Tensor o=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,2560,rows,1,1,expected.data());
                 CPUBackend reference;reference.dispatch(graph.nodes[5],{&u},&s,nullptr);
                 reference.dispatch(graph.nodes[6],{&graph.runtime.tensors[0],&s},&o,nullptr);
-                for(auto& value:expected)value+=value;
-                check(std::memcmp(graph.runtime.tensors[7].data,expected.data(),expected.size()*4)==0,
+                if(mode!=22&&mode!=25)for(auto& value:expected)value+=value;
+                check(std::memcmp(graph.runtime.tensors[(mode==22||mode==25)?6:7].data,expected.data(),expected.size()*4)==0,
                     "HC fused/fallback dynamic result bytes match original graph");
             }
-            const bool accepted=eligible&&mode!=1&&mode!=10;
+            const bool accepted=eligible&&mode!=1&&mode!=10&&mode!=24;
             check(backend.hc_calls==(accepted?pass+1:0),"only eligible HC prefill chain fuses");
             check(backend.attempts==(eligible?pass+1:0),"HC diagnostics, exported intermediates and decode do not defer");
             check(backend.up_calls==(accepted?0:pass+1),"HC rejection reconstructs original up before sigmoid/reduce");
@@ -165,7 +172,7 @@ void test_hc_up_lifecycle(){
                 "deferred low-rank storage/view released at completed reduce");
         }
     }
-    std::printf("HC triple execution lifecycle: 19 modes x3 passes; backend row capability, in-segment fusion/boundary fallback, mock only\n");
+    std::printf("HC triple execution lifecycle: 29 modes x3 passes; backend row capability, in-segment fusion/boundary fallback, mock only\n");
 }
 
 class InjectRmsCPU : public CPUBackend {

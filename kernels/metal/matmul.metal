@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include "metal_common.h"
+#include "numeric.h"
 
 using namespace metal;
 
@@ -2739,4 +2740,35 @@ kernel void gemv_f32a_f16b_f32c(
         C[p.c_offset + n] = apply_activation_at(
             dot, p.activation, n, p.act_n_begin, p.act_n_len);
     }
+}
+
+// Decode-time W4 projection, sigmoid gate and ordered residual-stream reduction.
+kernel void w4_project_sigmoid_reduce(device const float* normalized [[buffer(0)]],
+ device const float* lowrank [[buffer(1)]],device const uchar* weights [[buffer(2)]],
+ device const float* scales [[buffer(3)]],device float* output [[buffer(4)]],
+ constant W4ProjectReduceParams& p [[buffer(7)]],uint2 pos [[threadgroup_position_in_grid]],
+ ushort lane [[thread_index_in_simdgroup]],ushort sg [[simdgroup_index_in_threadgroup]]) {
+ int d=pos.x,token=pos.y,row=sg*p.reduce.hidden+d;
+ device const float* a=lowrank+p.up.a_offset+token*p.up.a_row_stride;
+ device const uchar* w=weights+row*(p.up.K/2);
+ float sum=0;
+ int group_lane=lane>>2,lane_in_group=lane&3;
+ for(int g=group_lane;g<p.up.groups_per_row;g+=8) {
+  int ke=g*32+lane_in_group*8,kb=g*16+lane_in_group*4;
+  float4 av0=*((device const float4*)(a+ke)),av1=*((device const float4*)(a+ke+4));
+  float4 ae=float4(av0.xz,av1.xz),ao=float4(av0.yw,av1.yw);
+  float activation_sum=dot(av0,float4(1.0f))+dot(av1,float4(1.0f));
+  uchar4 q=*((device const uchar4*)(w+kb));
+  float4 lo=float4(int4(q&uchar4(15))),hi=float4(int4(q>>4));
+  sum+=(dot(ae,lo)+dot(ao,hi)-8.0f*activation_sum)*scales[row*p.up.groups_per_row+g];
+ }
+ float score=simd_sum(sum);
+ threadgroup float gates[16];
+ if(!lane)gates[sg]=1.0f/(1.0f+exp(-score));
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ if(!sg && !lane) {
+  float result=0;
+  for(int s=0;s<p.reduce.streams;++s)result+=normalized[token*p.reduce.x_row_stride+s*p.reduce.hidden+d]*gates[s];
+  output[p.up.c_offset+token*p.reduce.out_row_stride+d]=round_bf16(result/float(p.reduce.streams));
+ }
 }

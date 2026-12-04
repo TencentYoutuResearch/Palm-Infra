@@ -499,7 +499,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         ctx.sigmoid_gr_reduce_producers.size() == nodes.size();
     int32_t pending_sigmoid = -1;
     const bool hc_up_enabled=ctx.backend->supports_hc_up_reduce_fusion()&&
-        fusion_range&&!ctx.profile_enabled&&!ctx.emulate_bf16_activations&&
+        (fusion_range || (!segmented && ctx.backend->supports_prefix_fusion(OpType::MATMUL)))&&
+        !ctx.profile_enabled&&!ctx.emulate_bf16_activations&&
         !mollm_trace::enabled()&&!getenv("MOLLM_DUMP_NODES")&&
         ctx.hc_up_reduce_consumers.size()==nodes.size();
     int32_t pending_up=-1;
@@ -683,7 +684,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         const bool hc_up_consumer=pending_up>=0&&ctx.hc_up_reduce_producers[i]==pending_up;
         const bool defer_up=hc_up_enabled&&ctx.hc_up_reduce_consumers[i]>=0&&
             within_segment(ctx.hc_up_reduce_consumers[i])&&
-            out.shape[1]>=16&&out.shape[1]<=ctx.backend->hc_up_reduce_max_rows();
+            out.shape[1]>=ctx.backend->hc_up_reduce_min_rows()&&out.shape[1]<=ctx.backend->hc_up_reduce_max_rows();
         const bool defer_sigmoid = (pending_up>=0&&i==size_t(pending_up)+1)||
             (gate_fusion_enabled && i + 1 < nodes.size() &&
             within_segment(int(i + 1)) &&

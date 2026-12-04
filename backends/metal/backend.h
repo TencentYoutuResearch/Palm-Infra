@@ -37,6 +37,11 @@ public:
         WeightStorageLifetime = WeightStorageLifetime::INDEPENDENT) const override;
     bool set_operator_fallback_policy(OperatorFallbackPolicy) override;
     bool supports_provider_moe(Precision precision) const override { return precision==Precision::NVFP4; }
+    bool supports_hc_up_reduce_fusion() const override { return available(); }
+    int hc_up_reduce_min_rows() const override { return 1; }
+    int hc_up_reduce_max_rows() const override { return 1; }
+    bool dispatch_hc_up_reduce(const GraphNode&, const GraphNode&,
+        const std::vector<const Tensor*>&, Tensor*, ThreadPool*) override;
     bool supports_sigmoid_gr_reduce_fusion() const override;
     bool supports_gr_inject_rms_fusion() const override { return available(); }
     bool dispatch_gr_inject_rms(const GraphNode&,const GraphNode&,const std::vector<const Tensor*>&,

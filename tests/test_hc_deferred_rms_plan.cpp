@@ -127,6 +127,17 @@ static bool moe_chain_matcher_checks(){
 int main() {
     if(!moe_chain_matcher_checks())return 1;
     auto up_fixture=[](Graph& g){fixture(g);g.nodes[8].out_prec=Precision::FP16;g.nodes[8].out_shape[1]=320;};
+    for(int hidden:{47,2048})for(int streams:{1,3,7})for(int k:{128,256})
+    for(Precision precision:{Precision::FP16,Precision::FP32,Precision::INT4}) {
+        Graph g;up_fixture(g);int width=hidden*streams;
+        g.nodes[5].out_shape[0]=width;g.nodes[7].out_shape[0]=k;
+        g.nodes[8].out_shape[0]=width;g.nodes[8].out_shape[1]=k;g.nodes[8].out_prec=precision;
+        g.nodes[9].out_shape[0]=width;g.nodes[10].out_shape[0]=width;
+        g.nodes[11].out_shape[0]=hidden;g.nodes[11].params.i32={hidden,streams};
+        if(hc_up_reduce_producer(g,g.nodes[11])!=&g.nodes[9])return 1;
+        g.nodes[8].out_shape[1]++;
+        if(hc_up_reduce_producer(g,g.nodes[11]))return 1;
+    }
     const std::vector<std::function<void(Graph&)>> up_negative={
         [](Graph& g){g.graph_outputs.push_back(9);},
         [](Graph& g){g.graph_outputs.push_back(10);},
@@ -138,7 +149,7 @@ int main() {
         [](Graph& g){g.nodes[9].out_shape[0]=10239;},
         [](Graph& g){g.nodes[7].out_shape[0]=319;},
         [](Graph& g){g.nodes[8].out_shape[1]=321;},
-        [](Graph& g){g.nodes[8].out_prec=Precision::FP32;},
+        [](Graph& g){g.nodes[8].out_shape[2]=2;},
         [](Graph& g){g.nodes[8].op_type=OpType::INPUT;},
         [](Graph& g){g.nodes[7].out_prec=Precision::FP16;},
         [](Graph& g){g.nodes[9].inputs[0]=999;},

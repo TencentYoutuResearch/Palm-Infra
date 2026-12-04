@@ -331,6 +331,44 @@ Raw tuning logs, regression output and captured benchmark/library files are in
 `bench-results/metal-w4-row-tuning/` in the workspace. This cleanup makes no
 additional model speedup claim.
 
+## W4 projection, sigmoid and residual-stream reduction
+
+For one-token FP32 activations and native W4G32 weights, Metal can fuse
+`MATMUL -> SIGMOID -> GR_REDUCE` into one dispatch. Each SIMD group computes
+one stream's projection with the existing W4 lane/reduction order. Shared
+memory holds the sigmoid gates, then one thread performs the original ordered
+stream sum and BF16 output boundary. The wide logits and sigmoid tensors are
+not materialized. Format, shape, bounds and overlap checks reject unsupported
+cases before writing; the executor then materializes the original operators.
+
+Structural matching now derives hidden width, stream count and projection K
+from the graph instead of fixing 2560/4/320. The backend proves its supported
+physical format separately. Row limits are optional backend capabilities:
+Metal enables this FP32-equivalent path for one row; existing CUDA limits stay
+at 16 through its established maximum. Prefix execution fuses only when the
+complete consumer is inside the executed range. Exported/multiply consumed
+intermediates, diagnostics and unsupported formats retain ordinary dispatch.
+No model name or new environment switch selects this kernel.
+
+On the resident 35B NVFP4/BF16-PLE validation package, 81 such combinations
+per decode step become single dispatches. Apple M5 Pro measurements used
+pp32/tg64, threads4, ctx2048, temperature0, warmup1, repeat3 per process, with
+ABBA followed by BAAB. Each round has six measurements per variant:
+47.785 → 48.270 and 49.950 → 50.435 tok/s, both **about +1%**. The pooled
+medians are 48.675 → 49.465 tok/s (+1.62%); inter-round drift is larger than
+this modest gain, so the round comparisons are more representative.
+All 24 generated token sequences match, and the 105/467-target loss CSVs
+are byte-identical. This is a local comparison, separate from strict
+llama.cpp benchmark tables.
+
+GPU tests compare output bits for hidden widths 47/256/2048, stream counts
+1/3/4/7 and K=32/64/128/256/512, plus rejection without output writes.
+Structural tests cover other graph widths and weight precisions; CPU lifecycle
+mocks cover 29 modes across three passes, including single-row/prefix fusion,
+intermediate prefix stops, backend rejection, diagnostics and borrowed inputs.
+Raw primitive/model results, binaries, libraries and hashes are in the local
+workspace's `bench-results/metal-w4-project-reduce/` directory.
+
 ## Dual-output gated residual and RMSNorm
 
 The materialized carry is synchronized with both `mem_device` and
