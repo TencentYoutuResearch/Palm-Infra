@@ -78,14 +78,12 @@ struct Nvfp4ReduceExpertWeights {
 
 // Each SIMD group evaluates the same output channel for a different selected
 // expert. Finish the BF16 boundary and ordered top-k sum inside the workgroup.
-kernel void nvfp4_selected_reduce_f16_scales_bf16(constant Nvfp4ReduceExpertWeights& table [[buffer(0)]],
-    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
-    device float* out [[buffer(3)]],constant Nvfp4SelectedParams& p [[buffer(7)]],
-    uint row [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
-    ushort selection [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partials[16];
+template<typename Weights,bool NormalScales>
+inline void nvfp4_reduce_impl(constant Weights& table,device const float* x,
+    device const int* ids,device float* out,constant Nvfp4SelectedParams& p,
+    threadgroup float* partials,uint row,ushort tid,ushort selection,ushort lane) {
     int expert=ids[selection],groups=p.K/16;
-    device const uchar* w=table.codes[expert];device const half* scales=table.scales[expert];
+    device const uchar* w=table.codes[expert];auto scales=table.scales[expert];
     x+=selection*p.input_stride;
     float sum=0;
     for(int k=lane;k<p.K;k+=32) {
@@ -93,7 +91,9 @@ kernel void nvfp4_selected_reduce_f16_scales_bf16(constant Nvfp4ReduceExpertWeig
         ulong at=p.pair_packed?((ulong(row/4)*groups+g)*32+(row%4)*8+(k%16)/2):ulong(row)*(p.K/2)+k/2;
         uchar code=(w[at]>>((k&1)*4))&15;
         float v=decode_e2m1(code);
-        sum+=x[k]*v*float(scales[row*groups+g]);
+        float scale=NormalScales?as_type<float>(0x3c000000u+(uint(scales[row*groups+g])<<20)):
+            float(scales[row*groups+g]);
+        sum+=x[k]*v*scale;
     }
     float value=simd_sum(sum)*table.globals[expert][row];
     if(!lane)partials[selection]=round_bf16(value);
@@ -102,6 +102,22 @@ kernel void nvfp4_selected_reduce_f16_scales_bf16(constant Nvfp4ReduceExpertWeig
         float result=0;for(int rank=0;rank<p.selections;++rank)result+=partials[rank];
         out[row]=result;
     }
+}
+kernel void nvfp4_selected_reduce_f16_scales_bf16(constant Nvfp4ReduceExpertWeights& table [[buffer(0)]],
+    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
+    device float* out [[buffer(3)]],constant Nvfp4SelectedParams& p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+    ushort selection [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[16];
+    nvfp4_reduce_impl<Nvfp4ReduceExpertWeights,false>(table,x,ids,out,p,partials,row,tid,selection,lane);
+}
+kernel void nvfp4_selected_reduce_normal_scales_bf16(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
+    device float* out [[buffer(3)]],constant Nvfp4SelectedParams& p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+    ushort selection [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[16];
+    nvfp4_reduce_impl<Nvfp4ExpertWeights,true>(table,x,ids,out,p,partials,row,tid,selection,lane);
 }
 kernel void matmul_selected_nvfp4_f32(constant Nvfp4ExpertWeights& table [[buffer(0)]],
     device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],

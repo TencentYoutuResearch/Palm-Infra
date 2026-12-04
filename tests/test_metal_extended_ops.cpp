@@ -261,13 +261,19 @@ int main(int argc,char** argv) {
             auto ptr=transport->bytes.data()+spec.scales_file_offset(expert);
             const size_t block_scales=spec.rows*spec.groups_per_row;
             std::memset(ptr,0x30,block_scales);
-            if(resident && m==1 && h>=1024 && spec.weight_ref=="down") {
-                // Exercise the native FP16 scale cache with zero/subnormal,
-                // signed and normal E4M3 values against raw GPU arithmetic.
+            const bool reduction_scale_case=resident && m==1 && h>=1024 && spec.weight_ref=="down";
+            if(reduction_scale_case) {
+                // Both packed layouts exercise the validated positive-normal
+                // path and the FP16 cache fallback against raw GPU arithmetic.
                 constexpr uint8_t values[]={0x00,0x01,0x07,0x08,0x10,0x30,0x38,0x80,0x81,0x87,0x88,0xb0,0xb8};
-                for(size_t j=0;j<block_scales;++j)ptr[j]=values[(j+expert)%sizeof(values)];
+                for(size_t j=0;j<block_scales;++j)
+                    ptr[j]=shared?uint8_t(8+(j+expert)%119):values[(j+expert)%sizeof(values)];
             }
-            for(int row=0;row<spec.rows;++row){float scale=.015625f*(expert+1);std::memcpy(ptr+block_scales+row*4,&scale,4);}
+            for(int row=0;row<spec.rows;++row){
+                float scale=.015625f*(expert+1);
+                if(reduction_scale_case && shared)scale*=1.0f/512; // Keep the represented weight range comparable across scale distributions.
+                std::memcpy(ptr+block_scales+row*4,&scale,4);
+            }
         }
         MoeExpertCache cache;
         check(cache.open(transport,transport->size(),2),"native weight transport opens");

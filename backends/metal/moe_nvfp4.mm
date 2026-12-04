@@ -5,6 +5,7 @@
 #include "backends/metal/pipeline_cache.h"
 #include "kernels/metal/metal_common.h"
 #include "runtime/expert_provider.h"
+#include "core/fp8.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include <array>
 #include <algorithm>
@@ -17,7 +18,7 @@ struct MetalMoeOps::Nvfp4ResidentLayer {
     const ExpertSource* down_source=nullptr;
     std::vector<ExpertLease> leases;
     id<MTLBuffer> gate_args=nil,down_args=nil,reduce_args=nil,reduce_scales=nil;
-    bool reduce_scales_attempted=false;
+    bool reduce_scales_attempted=false,reduce_scales_checked=false,reduce_scales_normal=false;
     std::vector<id<MTLResource>> resources;
     bool gate_packed=false,down_packed=false;
     bool fused_reduce=std::getenv("MOLLM_METAL_NVFP4_UNFUSED_REDUCE")==nullptr;
@@ -63,6 +64,23 @@ std::shared_ptr<MetalMoeOps::Nvfp4ResidentLayer> MetalMoeOps::nvfp4_resident_lay
     if(commands_->schedule_profile)
         commands_->schedule_stats["moe.resident_unique_resource"].calls+=layer->resources.size();
     nvfp4_resident_layers_[gate]=layer;return layer;
+}
+
+bool MetalMoeOps::nvfp4_reduce_scales_normal(Nvfp4ResidentLayer& layer) {
+    if(layer.reduce_scales_checked)return layer.reduce_scales_normal;
+    layer.reduce_scales_checked=true;
+    MetalCommandContext::ScheduleScope timing(commands_,"moe.validate_reduce_scales");
+    bool normal=!layer.leases.empty();
+    for(const auto& lease:layer.leases) {
+        const auto& t=lease.down;const size_t count=size_t(t.shape[0])*(t.shape[1]/16);
+        if(!mollm::e4m3fn_all_positive_normal(t.nvfp4_scales,count)){normal=false;break;}
+    }
+    layer.reduce_scales_normal=normal;
+    if(commands_->schedule_profile) {
+        commands_->schedule_stats["moe.resident_reduce_scale_bytes"];
+        if(normal)++commands_->schedule_stats["moe.resident_reduce_normal_layers"].calls;
+    }
+    return normal;
 }
 
 bool MetalMoeOps::prepare_nvfp4_reduce_scales(Nvfp4ResidentLayer& layer) {
@@ -194,10 +212,15 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         if(resident->down_source!=down_source || gu.shape[0]!=2*inter || gu.shape[1]!=hidden ||
            dw.shape[0]!=hidden || dw.shape[1]!=inter)return false;
         id<MTLComputePipelineState> reduce_pipeline=nil;
+        id<MTLBuffer> reduce_arguments=nil;
         if(tokens==1 && resident->fused_reduce && inter<1024 && hidden>=128 && top<=16) {
-            auto candidate=pipelines_->pipeline("nvfp4_selected_reduce_f16_scales_bf16");
+            bool normal=nvfp4_reduce_scales_normal(*resident);
+            auto candidate=pipelines_->pipeline(normal?"nvfp4_selected_reduce_normal_scales_bf16":
+                "nvfp4_selected_reduce_f16_scales_bf16");
             if(candidate && NSUInteger(32*top)<=candidate.maxTotalThreadsPerThreadgroup &&
-               prepare_nvfp4_reduce_scales(*resident))reduce_pipeline=candidate;
+               (normal || prepare_nvfp4_reduce_scales(*resident))) {
+                reduce_pipeline=candidate;reduce_arguments=normal?resident->down_args:resident->reduce_args;
+            }
         }
         if(!prepare_shared())return false;
         // Indirect resource usage is encoder-scoped. Both projections and the
@@ -242,7 +265,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         if(reduce) {
             auto enc=commands_->ensure_encoder();
             [enc setComputePipelineState:reduce_pipeline];
-            [enc setBuffer:resident->reduce_args offset:0 atIndex:0];
+            [enc setBuffer:reduce_arguments offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)mid.device.buffer offset:mid.device.offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)ids.device.buffer offset:ids.device.offset atIndex:2];
             [enc setBuffer:(__bridge id<MTLBuffer>)out.device.buffer offset:out.device.offset atIndex:3];

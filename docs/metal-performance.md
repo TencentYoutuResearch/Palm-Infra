@@ -105,44 +105,57 @@ Captured experiments are outside the repository in the local workspace's
 `bench-results/metal-w4-thin/`, `metal-w4-tail-stage/` and
 `metal-w4-narrow-tile/` directories. Production retains the verified W4 paths.
 
-## Resident NVFP4 reduction-scale cache
+## Resident NVFP4 reduction scales
 
-The short-K resident down-projection/ordered-reduction path caches E4M3 block
-scales as native FP16 values. Every finite E4M3 value is exactly representable
-in FP16; only scale conversion moves out of the decode loop. Weight codes,
-row globals, lane assignments, FP32 accumulation and BF16 output boundaries
-remain unchanged. Gate/up and general prefill projections retain compressed
-E4M3 scales: their primitive tests did not establish a benefit from expansion.
+The short-K resident down-projection/ordered-reduction path validates each
+layer's immutable E4M3 block scales once. `core/fp8.h` checks the complete
+span of every expert: codes 8 through 126 are positive normal E4M3FN values.
+That domain has an exact bias-only FP32 expansion:
+`bits = (120 << 23) + (code << 20)` (FP32 bias 127 minus E4M3 bias 7).
+The GPU then reads the existing compressed Metal storage directly, without
+an expanded scale buffer or a new argument table.
 
-On the first eligible decode, each layer allocates one Shared Metal scale
-buffer and argument table, then populates the buffer through its CPU-visible
-contents with the existing CPU E4M3 decoder's 256-entry lookup. Subsequent
-steps bind that storage directly. The layer owns the buffers alongside its
-resident leases and declares the extra indirect resource before dispatch.
-If preparation cannot allocate the storage, the existing raw-scale selected
-projection and ordered reduction remain available. No format/export change,
-per-step weight copy or new environment switch is needed.
+Zero, FP8 subnormals, negative values and NaNs do not pass this validation.
+Those layers keep the exact FP16 scale cache: every finite E4M3 value is
+representable in FP16. Allocation failure still retains the existing
+raw-scale selected projection/ordered reduction. Both native data paths share
+one reduction template and preserve lane assignment, FP32 accumulation,
+row globals and the BF16 output boundary. Gate/up and general prefill
+projections retain their existing compressed-scale paths. No model-name
+condition, package format change or environment switch selects the new path.
 
-This trades memory and first-use work for steady-state throughput. On the
-resident 35B NVFP4/BF16-PLE package, the new cache adds **1,342,177,280 bytes
-(1.25 GiB)**; the original E4M3 storage remains available to other paths.
-Local scheduling profiles measured about **0.21–0.27 seconds** of host
-preparation across 40 layers. This cost is incurred once per backend/layer lifetime and
-is excluded by the warmup in the following steady-state benchmark.
+All 40 layers of the resident 35B NVFP4/BF16-PLE validation package pass the
+range check. Expanded scale storage falls from **1,342,177,280 bytes
+(1.25 GiB) to zero**, and the original argument-table resource count returns
+from 353 to 313. Local scheduling profiles measured about 40–50 ms of total
+host validation, compared with the previous 0.21–0.27 seconds of expansion.
+This work occurs once per backend/layer lifetime.
 
-Apple M5 Pro ABBA+BAAB measurements used pp32/tg64, threads4, ctx2048,
-temperature0, warmup1 and repeat3 per process: 12 measurements per variant.
-Median decode throughput was **42.585 → 44.600 tok/s (+4.7%)**; both rounds
-improved. All 24 generated token sequences match, and the 105/467-target loss
-CSVs are byte-identical. All 105 CTests pass, including comparison with raw
-GPU reduction on zero, subnormal, negative and normal E4M3 scale values.
-These local measurements are separate from the strict llama.cpp tables.
+For first-decode latency, an ABBA check used pp32/tg2, threads4, ctx2048,
+temperature0, warmup0 and repeat1, so exactly one step follows prefill.
+The previous implementation took 500.50 and 229.09 ms; the validated path
+took 42.29 and 43.21 ms. These are first decode-step measurements, excluding
+model loading; they are not TTFT or a steady-state speedup claim.
 
-Raw primitive/model results, sampled scale distributions, matching binaries
-and libraries, and hashes are in the local workspace's
-`bench-results/metal-nvfp4-half-scales/` directory. Primitive timings first
-used arbitrary scale patterns, then actual model scale samples; the latter
-confirmed the down/reduction benefit without supporting expansion of gate/up.
+Steady-state ABBA+BAAB comparisons used pp32/tg64 with the same thread/context
+settings, warmup1 and repeat3: 12 measurements per variant. Pooled medians
+were 45.025 → 44.895 tok/s (-0.3%); the two rounds moved in opposite directions,
+so this change establishes memory/first-use benefits rather than a throughput
+gain. All 24 generated token sequences match, and both 105/467-target loss
+CSVs are byte-identical. All 105 CTests pass. CPU checks cover all 256 scale
+codes and single invalid bytes at span boundaries; GPU tests cover the full
+positive-normal range and the exact fallback on zero/subnormal/signed values,
+with both packed layouts. The format validator is installed as a common core
+header, independent of Metal or a model family.
+
+The earlier unconditional FP16 cache improved local median decode throughput
+from 42.585 to 44.600 tok/s (+4.7%) at the 1.25 GiB memory cost; its captures
+remain under `bench-results/metal-nvfp4-half-scales/`. Current results and
+matching binaries/libraries are under `bench-results/metal-nvfp4-normal-scales/`.
+Rejected full-table and general conversion prototypes are archived outside
+the repository under `bench-results/metal-nvfp4-scale-lut/`. None adds a
+production switch or an unused kernel. These are local experiments, separate
+from the strict llama.cpp comparison tables.
 
 ## Scratch storage
 
@@ -167,7 +180,8 @@ Bounded demand caches retain independent allocations for individual eviction.
 Resident argument tables deduplicate backing resources and declare them once
 per compute encoder. On the local 35B package, the sum of per-layer resource
 counts for original expert weights falls from 40,960 to 313. The reduction-scale
-cache adds one resource per prepared layer (40 in this package). Arena packing
+cache adds one resource per prepared layer when required; validated positive
+normal scales use the original resources without this cache. Arena packing
 reduces API scheduling work without changing the projection kernels. Tests cover arena rollover, nonzero offsets,
 lease ownership, cache clearing and shared CPU/GPU views.
 
