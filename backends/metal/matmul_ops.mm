@@ -518,7 +518,8 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
           size_t scales_boff = (size_t)p.N * (p.K / 2);
           const bool use_m128 =
               std::min(p.N, p.K) >= 2560 && std::max(p.N, p.K) >= 4096;
-          const int n_tile = p.N <= 8 ? 8 : 64;
+          // Narrow output tiles expose enough workgroups for small batches.
+          const int n_tile = (p.N <= 8 || (p.M <= 64 && p.N <= 512)) ? 8 : 64;
           const bool specialize_g128 = w.group_size == 128 && p.K % 128 == 0;
           id<MTLComputePipelineState> ps =
               pipelines_->w4a16(use_m128, specialize_g128, n_tile == 8);

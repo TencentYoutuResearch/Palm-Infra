@@ -33,8 +33,8 @@ are in the local workspace's `bench-results/metal-route-simd/` directory.
 ## Narrow W4A16 prefill projections
 
 The M64 tensor GEMM shares one compile-time-width implementation for its
-existing N64 tile and a new N8 tile. Projections with N<=8 use the latter;
-other shapes retain their previous dispatch. This reduces weight staging from
+existing N64 tile and an N8 tile. Projections with N<=8, or small batches
+(M<=64 and N<=512), use the latter; other shapes retain their previous dispatch. This reduces weight staging from
 16 KiB to 2 KiB and avoids computing 64 output columns for tiny projections.
 FP16 weight staging, FP32 activations, K32 tensor accumulation, group-scale
 specialization and activation handling are retained. No model name or new
@@ -45,8 +45,8 @@ A direct GPU comparison covers 252 cases across G32/G64/G128, K128/256/8192,
 M5/32/65/256, N1/3/4/8/17/31/32, input/output offsets and row strides. All
 output and padding bits match the captured N64 implementation. Separate exact
 input/oracle checks validate the FP16-staged dot products. Production backend
-regression cases include N1/4/8, the N9 dispatch boundary and N64 for all three
-group sizes.
+regression cases include M32/64/65 and N1/4/8/9/64/256/512/513 for all three
+group sizes, covering both dispatch boundaries.
 
 On Apple M5 Pro 48 GiB, ABBA and BAAB comparisons used the resident 35B NVFP4
 package with BF16 PLE offload, pp256/tg16, threads4, ctx2048, temperature0,
@@ -56,6 +56,20 @@ warmup1 and repeat3 per process. Prefill medians were 219.845 → 228.670 tok/s
 loss CSVs are byte-identical, and all 105 CTests pass. These are paired local
 results, separate from the strict llama.cpp protocol. Captures, checksums and
 raw logs are under `bench-results/metal-w4-n8/`.
+
+The N8 dispatch was subsequently extended to M<=64 and N<=512. A tile sweep
+compared N8/N16/N32/N64 at K8192, M32/64, N64/128/256/512 and G32/G128;
+N8 consistently reduced latency, while a larger M256/N256/G128 case regressed and
+therefore retains N64. A K256/1024/2048/4096 sweep at N256 confirmed the
+small-batch benefit beyond long dots. No additional kernel or switch was added.
+
+Against the N<=8-only checkpoint, pp32/tg64 ABBA medians were
+224.715 → 235.365 tok/s (+4.74%) for prefill; reverse-order BAAB medians were
+221.490 → 235.490 tok/s (+6.32%). The same threads/context/temperature and
+warmup/repeat settings were used. Decode was effectively unchanged
+(-0.09%/+0.15%), and all 24 generated sequences match. Both 105/467-target
+loss CSVs remain byte-identical, and all 105 CTests pass. Raw results and matching
+host/shader captures are under `bench-results/metal-w4-midwidth/`.
 
 ## NVFP4 matrix multiplication
 
