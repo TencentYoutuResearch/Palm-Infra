@@ -105,6 +105,45 @@ Captured experiments are outside the repository in the local workspace's
 `bench-results/metal-w4-thin/`, `metal-w4-tail-stage/` and
 `metal-w4-narrow-tile/` directories. Production retains the verified W4 paths.
 
+## Resident NVFP4 reduction-scale cache
+
+The short-K resident down-projection/ordered-reduction path caches E4M3 block
+scales as native FP16 values. Every finite E4M3 value is exactly representable
+in FP16; only scale conversion moves out of the decode loop. Weight codes,
+row globals, lane assignments, FP32 accumulation and BF16 output boundaries
+remain unchanged. Gate/up and general prefill projections retain compressed
+E4M3 scales: their primitive tests did not establish a benefit from expansion.
+
+On the first eligible decode, each layer allocates one Shared Metal scale
+buffer and argument table, then populates the buffer through its CPU-visible
+contents with the existing CPU E4M3 decoder's 256-entry lookup. Subsequent
+steps bind that storage directly. The layer owns the buffers alongside its
+resident leases and declares the extra indirect resource before dispatch.
+If preparation cannot allocate the storage, the existing raw-scale selected
+projection and ordered reduction remain available. No format/export change,
+per-step weight copy or new environment switch is needed.
+
+This trades memory and first-use work for steady-state throughput. On the
+resident 35B NVFP4/BF16-PLE package, the new cache adds **1,342,177,280 bytes
+(1.25 GiB)**; the original E4M3 storage remains available to other paths.
+Local scheduling profiles measured about **0.21–0.27 seconds** of host
+preparation across 40 layers. This cost is incurred once per backend/layer lifetime and
+is excluded by the warmup in the following steady-state benchmark.
+
+Apple M5 Pro ABBA+BAAB measurements used pp32/tg64, threads4, ctx2048,
+temperature0, warmup1 and repeat3 per process: 12 measurements per variant.
+Median decode throughput was **42.585 → 44.600 tok/s (+4.7%)**; both rounds
+improved. All 24 generated token sequences match, and the 105/467-target loss
+CSVs are byte-identical. All 105 CTests pass, including comparison with raw
+GPU reduction on zero, subnormal, negative and normal E4M3 scale values.
+These local measurements are separate from the strict llama.cpp tables.
+
+Raw primitive/model results, sampled scale distributions, matching binaries
+and libraries, and hashes are in the local workspace's
+`bench-results/metal-nvfp4-half-scales/` directory. Primitive timings first
+used arbitrary scale patterns, then actual model scale samples; the latter
+confirmed the down/reduction benefit without supporting expansion of gate/up.
+
 ## Scratch storage
 
 `MetalCommandContext::acquire_graph_scratch()` obtains Shared buffers from the
@@ -127,8 +166,9 @@ Bounded demand caches retain independent allocations for individual eviction.
 
 Resident argument tables deduplicate backing resources and declare them once
 per compute encoder. On the local 35B package, the sum of per-layer resource
-counts falls from 40,960 to 313. This reduces API scheduling work without
-changing the projection kernels. Tests cover arena rollover, nonzero offsets,
+counts for original expert weights falls from 40,960 to 313. The reduction-scale
+cache adds one resource per prepared layer (40 in this package). Arena packing
+reduces API scheduling work without changing the projection kernels. Tests cover arena rollover, nonzero offsets,
 lease ownership, cache clearing and shared CPU/GPU views.
 
 Native-capable Metal expert packages without PLE can use ordinary resident

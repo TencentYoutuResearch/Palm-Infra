@@ -52,6 +52,7 @@ private:
     struct Nvfp4ResidentLayer;
     std::unordered_map<const ExpertSource*,std::shared_ptr<Nvfp4ResidentLayer>> nvfp4_resident_layers_;
     std::shared_ptr<Nvfp4ResidentLayer> nvfp4_resident_layer(const ExpertSource*,const ExpertSource*,int);
+    bool prepare_nvfp4_reduce_scales(Nvfp4ResidentLayer&);
     bool dispatch_nvfp4(const GraphNode&, const std::vector<const Tensor*>&, Tensor&, bool);
     id<MTLDevice> device_ = nil;
     MetalMatmulOps* matmul_ = nullptr;
