@@ -70,7 +70,8 @@ bool MetalPleOps::dispatch(const GraphNode& node,const std::vector<const Tensor*
         Tensor indices=temporary(heads,p.tokens,Precision::INT32);
         [enc setComputePipelineState:pipelines_->pipeline("ple_hash_indices")];
         bind(enc,{in[0],in[1],in[4],in[5],&indices});[enc setBytes:&p length:sizeof(p) atIndex:7];
-        launch(enc,1,1);
+        // One workgroup reads incoming history before its sole owner updates it.
+        launch(enc,1,std::max(1,std::min(128,p.real_tokens*heads)));
         commands_->synchronize_for_host_read(failed_);
         if(failed_)return true;
         Tensor rows=temporary(p.row_bytes*heads,p.tokens,Precision::RAW_U8);

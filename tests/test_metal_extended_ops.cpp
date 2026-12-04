@@ -499,25 +499,36 @@ int main(int argc,char** argv) {
         check(close(o,ref),"PLE causal convolution with padding");
         check(close(state,sr),"PLE convolution history update");
     }
-    for(bool bf16:{false,true}) {
-        const int tokens=4,heads=4,row_dim=2,rows=40;
-        Tensor ids=dev(b,Precision::INT32,tokens),hist=dev(b,Precision::INT32,3);
+    for(bool bf16:{false,true})for(int ngram:{2,3,8})for(int hp:{1,8})
+    for(int tokens:{1,33})for(bool initialized:{false,true})for(bool padded:{false,true}) {
+        const int heads=(ngram-1)*hp,row_dim=2,real=tokens-int(padded);
+        std::vector<int32_t> sz(heads),off(heads),hc(ngram);
+        int rows=0;for(int h=0;h<heads;++h){sz[h]=5+2*h;off[h]=rows;rows+=sz[h];}
+        for(int j=0;j<ngram-1;++j)hc[j]=initialized && j%2==0?99:j*37-111;
+        hc.back()=int(initialized);
+        Tensor ids=dev(b,Precision::INT32,tokens),hist=dev(b,Precision::INT32,ngram);
         Tensor sizes=dev(b,Precision::INT32,heads),offsets=dev(b,Precision::INT32,heads);
         Tensor scale=dev(b,Precision::FP32,1),table=dev(b,Precision::RAW_U8,row_dim*(bf16?2:1),rows);
         Tensor o=dev(b,Precision::FP32,heads*row_dim,tokens);
-        int32_t tokens_data[]={10,20,99,40},sz[]={5,7,11,13},off[]={0,5,12,23};
-        std::memcpy(ids.data,tokens_data,sizeof(tokens_data));std::memset(hist.data,0,hist.nbytes());
-        std::memcpy(sizes.data,sz,sizeof(sz));std::memcpy(offsets.data,off,sizeof(off));scale.ptr<float>()[0]=.25f;
-        for(int i=0;i<rows*row_dim;++i) {
-            if(bf16){uint16_t v=0x3e80+(i%19)*3;std::memcpy(table.ptr<uint8_t>()+i*2,&v,2);}
-            else table.ptr<uint8_t>()[i]=uint8_t(0x30+i%8);
+        std::memcpy(hist.data,hc.data(),hc.size()*4);
+        std::memcpy(sizes.data,sz.data(),heads*4);std::memcpy(offsets.data,off.data(),heads*4);
+        scale.ptr<float>()[0]=.25f;
+        for(int row=0;row<rows;++row)for(int d=0;d<row_dim;++d) {
+            if(bf16){uint16_t value=uint16_t(0x3e80+row*row_dim+d);std::memcpy(table.ptr<uint8_t>()+(row*row_dim+d)*2,&value,2);}
+            else table.ptr<uint8_t>()[row*row_dim+d]=uint8_t(8+(d?row/119:row%119));
         }
-        int32_t hc[3]={};Tensor hs=Tensor::create(Precision::INT32,MemoryType::EXTERNAL,3,1,1,1,hc);
+        const int32_t seed_low=-123456789,seed_high=-1;
+        const uint64_t seed=(uint64_t(uint32_t(seed_high))<<32)|uint32_t(seed_low);
+        Tensor hs=Tensor::create(Precision::INT32,MemoryType::EXTERNAL,ngram,1,1,1,hc.data());
         std::vector<float> ref(o.nelements());Tensor r=host(ref,heads*row_dim,tokens);
-        check(kernel_ple_lookup(ids,hs,table,scale,sizes,offsets,r,3,2,99,100,0,1234,3,nullptr,bf16),"CPU PLE lookup reference");
-        run(b,OpType::PLE_LOOKUP,{&ids,&hist,&table,&scale,&sizes,&offsets},o,{3,2,99,100,0,1234,0,3,int(bf16)});
-        check(close(o,ref),"PLE FP8/BF16 GPU hash and gather parity");
-        check(std::memcmp(hist.data,hc,sizeof(hc))==0,"PLE EOS/padding history parity");
+        for(int pass=0;pass<2;++pass) {
+            for(int t=0;t<tokens;++t)ids.ptr<int32_t>()[t]=(t+pass)%7==0?99:t*13-100;
+            check(kernel_ple_lookup(ids,hs,table,scale,sizes,offsets,r,ngram,hp,99,100,7,seed,real,nullptr,bf16),"CPU PLE lookup reference");
+            run(b,OpType::PLE_LOOKUP,{&ids,&hist,&table,&scale,&sizes,&offsets},o,
+                {ngram,hp,99,100,7,seed_low,seed_high,real,int(bf16)});
+            check(std::memcmp(o.data,ref.data(),o.nbytes())==0,"PLE FP8/BF16 multi-chunk output bits");
+            check(std::memcmp(hist.data,hc.data(),hc.size()*4)==0,"PLE EOS/padding/history initialization bits");
+        }
     }
     {
         Tensor x=dev(b,Precision::FP32,16),w=dev(b,Precision::NVFP4,256,16),out=dev(b,Precision::FP32,256);

@@ -36,27 +36,42 @@ inline ulong ple_splitmix(ulong z) {
     z+=0x9e3779b97f4a7c15ul; z=(z^(z>>30))*0xbf58476d1ce4e5b9ul;
     z=(z^(z>>27))*0x94d049bb133111ebul; return z^(z>>31);
 }
-// One owner advances history. Storage row fetch follows this GPU hash dispatch.
+// Hash work is independent once the incoming history is known. All threads
+// finish reading it before one owner advances the persistent history.
 kernel void ple_hash_indices(device const int* ids [[buffer(0)]], device int* hist [[buffer(1)]],
     device const int* sizes [[buffer(2)]], device const int* offsets [[buffer(3)]],
-    device int* out [[buffer(4)]], constant PleLookupParams& p [[buffer(7)]], uint tid [[thread_position_in_grid]]) {
-    if(tid)return;
-    int n=p.ngram_size, heads=(n-1)*p.heads_per_ngram;
-    if(!hist[n-1]) {for(int i=0;i<n-1;++i)hist[i]=p.eos_token_id;hist[n-1]=1;}
+    device int* out [[buffer(4)]], constant PleLookupParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]], uint workers [[threads_per_threadgroup]]) {
+    int n=p.ngram_size,heads=(n-1)*p.heads_per_ngram;
+    bool initialized=hist[n-1]!=0;
     ulong seed=ulong(as_type<uint>(p.seed_low))|(ulong(as_type<uint>(p.seed_high))<<32);
     ulong half_range=(0x7ffffffffffffffful/ulong(p.vocab_size))/2;
-    for(int t=0;t<p.real_tokens;++t) {
-        ulong mixed=0;
-        for(int j=0;j<n;++j) {
-            int value=j?hist[n-1-j]:ids[t];
-            ulong mul=2*(ple_splitmix(seed+ulong(p.layer_index)*10007+0x9e3779b97f4a7c15ul*ulong(j+1))%half_range)+1;
-            mixed^=ulong(long(value))*mul;
-            if(j)for(int h=0;h<p.heads_per_ngram;++h) {
-                int head=(j-1)*p.heads_per_ngram+h;
-                long rem=as_type<long>(mixed)%long(sizes[head]);
-                out[t*heads+head]=int(rem<0?rem+sizes[head]:rem)+offsets[head];
+    threadgroup ulong multipliers[8];
+    for(int j=int(tid);j<n;j+=workers)
+        multipliers[j]=2*(ple_splitmix(seed+ulong(p.layer_index)*10007+
+            0x9e3779b97f4a7c15ul*ulong(j+1))%half_range)+1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(int index=int(tid);index<p.real_tokens*heads;index+=workers) {
+        int t=index/heads,head=index%heads,order=head/p.heads_per_ngram+1;
+        ulong mixed=0;bool reset=false;
+        for(int j=0;j<=order;++j) {
+            int previous=t-j;
+            int value=j==0?ids[t]:(previous>=0?ids[previous]:
+                (initialized?hist[n-1+previous]:p.eos_token_id));
+            if(j) {
+                // Keep supplied history verbatim; only this chunk can reset it.
+                if(previous>=0)reset=reset || value==p.eos_token_id;
+                if(reset)value=p.eos_token_id;
             }
+            mixed^=ulong(long(value))*multipliers[j];
         }
+        long rem=as_type<long>(mixed)%long(sizes[head]);
+        out[index]=int(rem<0?rem+sizes[head]:rem)+offsets[head];
+    }
+    threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+    if(tid)return;
+    if(!initialized) {for(int i=0;i<n-1;++i)hist[i]=p.eos_token_id;hist[n-1]=1;}
+    for(int t=0;t<p.real_tokens;++t) {
         if(ids[t]==p.eos_token_id)for(int j=0;j<n-1;++j)hist[j]=p.eos_token_id;
         else {for(int j=0;j<n-2;++j)hist[j]=hist[j+1];hist[n-2]=ids[t];}
     }

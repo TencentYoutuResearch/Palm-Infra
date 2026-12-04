@@ -30,6 +30,38 @@ normalization modes, non-unit scaling, signed zeros and NaN/Inf inputs.
 All 105 CTests pass. Raw logs, captured binaries/libraries and SHA-256 checksums
 are in the local workspace's `bench-results/metal-route-simd/` directory.
 
+## Parallel PLE hash indices
+
+PLE_LOOKUP hashes token/head pairs in one workgroup of up to 128 threads.
+The group shares its small table of n-gram multipliers, derives each token's
+context from the incoming history and earlier tokens in the chunk, and finishes
+all history reads before a single owner advances the persistent state. EOS
+resets from this chunk are applied without rewriting the supplied incoming
+history. Empty/padded chunks retain the original initialization/update rules.
+The old one-thread hash loop is removed. Table row transport and BF16/FP8
+conversion are unchanged; no CPU hashing, new kernel or environment switch
+was introduced. Shared multiplier storage is 64 bytes per workgroup.
+
+On M5 Pro, direct GPU comparisons against the captured serial implementation
+cover 432 index/history/padding-canary cases: n-grams 2/3/8, 1/8 heads per
+n-gram, zero/short/long chunks, initialized and uninitialized histories, EOS,
+signed token IDs and high/low seed words. Bits match, including repeated chunks.
+Representative 1/32/256-token hash latencies were 19.801 → 5.014,
+551.728 → 11.702 and 4347.770 → 67.509 microseconds. CPU reference regression
+cases also verify exact gathered FP8/BF16 output and history across two chunks.
+All 105 CTests pass, and the 105/467-target loss CSVs remain byte-identical.
+
+Whole-model benefit is small. Resident NVFP4/BF16-PLE pp32/tg64 ABBA and BAAB
+checks (threads4, ctx2048, temperature0, warmup1/repeat3) measured decode medians
+58.215 → 58.440 tok/s (+0.39%) and 58.345 → 58.385 (+0.07%); all 24 token
+sequences match. Short-prefill results varied between rounds (+0.02%/-1.42%).
+A separate pp256/tg16 ABBA check measured 243.615 → 243.920 prefill tok/s
+(+0.13%), with all 12 token sequences matching. These results establish the
+hash-operator improvement rather than a substantial end-to-end throughput gain.
+They are local experiments, separate from the strict llama.cpp protocol.
+Captured binaries/libraries, checksums and raw logs are under
+`bench-results/metal-ple-hash-parallel/`.
+
 ## Flat binary elementwise indexing
 
 ADD, MUL and SIGMOID_MUL share one index helper. When the host proves the
