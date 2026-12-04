@@ -224,6 +224,36 @@ demand providers, both layouts, shared experts, small multi-row batches and the
 matching libraries, fixed-target data and hashes are under the workspace's
 `bench-results/metal-resident-prefill/`.
 
+## Vectorized GEMM weight staging
+
+The generic NVFP4 tiled GEMM now decodes eight adjacent values together, reading
+four code bytes and converting one shared block scale. Its FP32 staging tile
+and matrix accumulation sequence remain unchanged. This replaces per-value
+code/scale conversion in place; there is no alternate implementation or new
+performance switch.
+
+Two process-order primitive comparisons on Apple M5 Pro measured approximately
+158 -> 90 microseconds at M=32,N=1024,K=2048 and 245 -> 128 microseconds at M=64.
+The existing scheduling profiler now exposes `matmul.nvfp4.tiled`, `.qmv` and
+`.reference` dispatch counts (not GPU durations) to identify which path a
+workload actually exercises.
+
+The current resident 35B package's small-batch expert path uses selected-vector
+projections, while its dense/shared weights use W4. It does not invoke this
+tiled kernel; the resident end-to-end trial's approximately 1.7% variation is
+therefore not counted as a speedup. With a 512 MiB expert cache, grouped prefill
+does use tiled NVFP4 GEMM (459 calls in the profiled pp32 pass). A same-binary,
+captured-library ABBA pp32/tg1 comparison, threads4, ctx2048, warmup1/repeat3,
+measured median prefill 85.770 -> 89.015 tokens/s (+3.8%). Sample ranges overlap,
+so this is a modest local observation, not a broad throughput guarantee.
+
+All twelve cached continuations match. The cached 105-target chunked-prefill
+loss CSV is byte-identical between libraries; the resident 105/467-target CSVs
+also remain unchanged. All 103 CTests pass, and the extended Metal regression
+passes again after adding the profiler counters. Captured libraries, binaries,
+profiles, primitive timings, model logs and hashes are under the workspace's
+`bench-results/metal-vector-stage/`.
+
 ## Numerical verification
 
 Matrix tests cover both layouts, nontrivial row scales, matrix tails, pitched

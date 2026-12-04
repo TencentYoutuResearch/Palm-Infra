@@ -23,15 +23,22 @@ kernel void matmul_nvfp4_tiled_f32(device const float* x [[buffer(0)]],
             int row=m0+i/BK,k=k0+i%BK;
             a[i]=row<p.M && k<p.K?x[row*p.a_row_stride+k]:0;
         }
-        for(int i=tid;i<BN*BK;i+=128) {
-            int row=n0+i/BK,k=k0+i%BK;float value=0;
+        // Decode eight consecutive codes with one scale conversion. The
+        // resulting FP32 staging tile and matrix accumulation order are unchanged.
+        for(int i=tid;i<BN*(BK/8);i+=128) {
+            int local_row=i/(BK/8),local_k=(i%(BK/8))*8;
+            int row=n0+local_row,k=k0+local_k;
+            uchar4 bytes=uchar4(0);float scale=0;
             if(row<p.N && k<p.K) {
                 int g=k/16;
                 ulong at=p.pair_packed?((ulong(row/4)*groups+g)*32+(row%4)*8+(k%16)/2):ulong(row)*(p.K/2)+k/2;
-                uchar code=(w[at]>>((k&1)*4))&15;
-                value=decode_e2m1(code)*decode_e4m3(scales[row*groups+g]);
+                bytes=uchar4(w[at],w[at+1],w[at+2],w[at+3]);
+                scale=decode_e4m3(scales[row*groups+g]);
             }
-            b[i]=value;
+            for(int j=0;j<8;++j) {
+                uchar code=(bytes[j/2]>>((j&1)*4))&15;
+                b[local_row*BK+local_k+j]=decode_e2m1(code)*scale;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for(int kk=0;kk<BK;kk+=8) {

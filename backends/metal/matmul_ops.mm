@@ -127,6 +127,8 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
       const bool unaligned_globals=(B.device.scales_offset+size_t(n.N)*(n.K/16))%alignof(float)!=0;
       const bool tiled=!unaligned_globals && p.M>=(p.K>=1024?32:8) && p.N>=16 && p.K>=128;
       const bool qmv4=!unaligned_globals && !tiled && p.N>=4 && (p.K>=1024 || p.M>1);
+      if(commands_->schedule_profile)
+          commands_->record_schedule(tiled?"matmul.nvfp4.tiled":qmv4?"matmul.nvfp4.qmv":"matmul.nvfp4.reference",0);
       [enc setComputePipelineState:pipelines_->pipeline(unaligned_globals?"matmul_nvfp4_unaligned_f32":tiled?"matmul_nvfp4_tiled_f32":qmv4?"matmul_nvfp4_qmv4_f32":"matmul_nvfp4_f32")];
       [enc setBuffer:buffer_of(&A) offset:A.device.offset atIndex:0];
       [enc setBuffer:buffer_of(&B) offset:B.device.offset atIndex:1];
