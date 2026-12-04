@@ -556,20 +556,20 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c(
     cT.store(tD.slice(ra, rb));
 }
 
-// Smaller output tile for W4 projection shapes where M128 loses occupancy.
-// This remains an explicit entry point so each cooperative accumulator has a
-// compile-time shape and independent register allocation.
-kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
-    device const float* A [[buffer(0)]],
-    device const uint8_t* B [[buffer(1)]],
-    device float* C [[buffer(2)]],
-    device const float* SCALES [[buffer(4)]],
-    constant MatmulW8Params& p [[buffer(3)]],
-    threadgroup half* shmem [[threadgroup(0)]],
-    uint3 tgpig [[threadgroup_position_in_grid]],
-    ushort tiitg [[thread_index_in_threadgroup]])
+// M64 W4 projection with a compile-time output width. N8 avoids padding tiny
+// projections to 64 columns while retaining half staging and K32 accumulation.
+template<int NRA>
+inline void gemm_tensor_w4_m64(
+    device const float* A,
+    device const uint8_t* B,
+    device float* C,
+    device const float* SCALES,
+    constant MatmulW8Params& p,
+    threadgroup half* shmem,
+    uint3 tgpig,
+    ushort tiitg)
 {
-    const int NRA = 64, NRB = 64, NK = 32, NUM_THREADS = 128;
+    const int NRB = 64, NK = 32, NUM_THREADS = 128;
     const int M = p.M, N = p.N, K = p.K;
     const int gpr = p.groups_per_row, gs = p.group_size;
     const int scale_row_stride =
@@ -594,7 +594,7 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
              matmul2d_descriptor::mode::multiply_accumulate),
              execution_simdgroups<4>> mm;
     auto cT =
-        mm.get_destination_cooperative_tensor<
+        mm.template get_destination_cooperative_tensor<
             decltype(tB), decltype(tA0), float>();
 
     const int UNROLL = 16;
@@ -605,6 +605,8 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
             FC_W4_A16_G128 ||
             (gs == 128 && loop_k + 4 * NK <= K);
         if (full_g128) {
+          // Narrow tiles have fewer scale/weight staging owners.
+          if (tiitg < A_WORK) {
             const int nl =
                 (int)tiitg / (NK / UNROLL);
             const int sub =
@@ -643,6 +645,7 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
                         slice_dst[i] = (half)0;
                 }
             }
+          }
         } else {
             for (int work = tiitg; work < 4 * A_WORK;
                  work += NUM_THREADS) {
@@ -727,6 +730,32 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
         tensor(dstC, dextents<int32_t,2>(N, M),
                array<int,2>({1, p.c_row_stride}));
     cT.store(tD.slice(ra, rb));
+}
+
+kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
+    device const float* A [[buffer(0)]],
+    device const uint8_t* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    device const float* SCALES [[buffer(4)]],
+    constant MatmulW8Params& p [[buffer(3)]],
+    threadgroup half* shmem [[threadgroup(0)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort tiitg [[thread_index_in_threadgroup]])
+{
+    gemm_tensor_w4_m64<64>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
+}
+
+kernel void gemm_tensor_w4_f32a_i4b_f32c_n8(
+    device const float* A [[buffer(0)]],
+    device const uint8_t* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    device const float* SCALES [[buffer(4)]],
+    constant MatmulW8Params& p [[buffer(3)]],
+    threadgroup half* shmem [[threadgroup(0)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort tiitg [[thread_index_in_threadgroup]])
+{
+    gemm_tensor_w4_m64<8>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
 }
 
 // Post-pass for tensor W8 GEMM, whose cooperative tensor store cannot apply a

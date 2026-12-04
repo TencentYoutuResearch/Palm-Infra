@@ -30,6 +30,33 @@ normalization modes, non-unit scaling, signed zeros and NaN/Inf inputs.
 All 105 CTests pass. Raw logs, captured binaries/libraries and SHA-256 checksums
 are in the local workspace's `bench-results/metal-route-simd/` directory.
 
+## Narrow W4A16 prefill projections
+
+The M64 tensor GEMM shares one compile-time-width implementation for its
+existing N64 tile and a new N8 tile. Projections with N<=8 use the latter;
+other shapes retain their previous dispatch. This reduces weight staging from
+16 KiB to 2 KiB and avoids computing 64 output columns for tiny projections.
+FP16 weight staging, FP32 activations, K32 tensor accumulation, group-scale
+specialization and activation handling are retained. No model name or new
+environment switch selects the tile, and the original M64 body is factored
+rather than copied.
+
+A direct GPU comparison covers 252 cases across G32/G64/G128, K128/256/8192,
+M5/32/65/256, N1/3/4/8/17/31/32, input/output offsets and row strides. All
+output and padding bits match the captured N64 implementation. Separate exact
+input/oracle checks validate the FP16-staged dot products. Production backend
+regression cases include N1/4/8, the N9 dispatch boundary and N64 for all three
+group sizes.
+
+On Apple M5 Pro 48 GiB, ABBA and BAAB comparisons used the resident 35B NVFP4
+package with BF16 PLE offload, pp256/tg16, threads4, ctx2048, temperature0,
+warmup1 and repeat3 per process. Prefill medians were 219.845 → 228.670 tok/s
+(+4.01%) and 220.020 → 228.840 tok/s (+4.01%). Decode was essentially unchanged
+(+0.13%/+0.15%). All 24 measured token sequences match, both 105/467-target
+loss CSVs are byte-identical, and all 105 CTests pass. These are paired local
+results, separate from the strict llama.cpp protocol. Captures, checksums and
+raw logs are under `bench-results/metal-w4-n8/`.
+
 ## NVFP4 matrix multiplication
 
 The generic matmul backend consumes compressed E2M1 codes, E4M3 block scales

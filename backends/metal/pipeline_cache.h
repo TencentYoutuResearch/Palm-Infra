@@ -20,7 +20,8 @@ public:
     id<MTLComputePipelineState> gemv2(int rows_per_group);
     id<MTLComputePipelineState> gemv_w4(int rows_per_group);
     id<MTLComputePipelineState> small_m(const char* function_name, int m);
-    id<MTLComputePipelineState> w4a16(bool use_m128, bool specialize_g128);
+    id<MTLComputePipelineState> w4a16(bool use_m128, bool specialize_g128,
+                                          bool narrow_n = false);
     id<MTLComputePipelineState> moe_select_parallel(bool sigmoid,
                                                     bool grouped);
     id<MTLComputePipelineState> grouped_moe(int group_size,

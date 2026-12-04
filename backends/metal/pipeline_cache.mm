@@ -177,13 +177,14 @@ id<MTLComputePipelineState> MetalPipelineCache::small_m(
 }
 
 id<MTLComputePipelineState> MetalPipelineCache::w4a16(
-        bool use_m128, bool specialize_g128) {
+        bool use_m128, bool specialize_g128, bool narrow_n) {
     const char* function_name = use_m128
         ? "gemm_tensor_w4_f32a_i4b_f32c"
-        : "gemm_tensor_w4_f32a_i4b_f32c_m64";
+        : (narrow_n ? "gemm_tensor_w4_f32a_i4b_f32c_n8"
+                    : "gemm_tensor_w4_f32a_i4b_f32c_m64");
     const std::string key = std::string("w4a16:") +
         (specialize_g128 ? "g128:" : "generic:") +
-        (use_m128 ? "m128" : "m64");
+        (use_m128 ? "m128" : (narrow_n ? "n8" : "m64"));
     auto found = impl_->specialized.find(key);
     if (found != impl_->specialized.end()) return found->second;
 

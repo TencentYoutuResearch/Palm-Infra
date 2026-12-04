@@ -518,20 +518,21 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
           size_t scales_boff = (size_t)p.N * (p.K / 2);
           const bool use_m128 =
               std::min(p.N, p.K) >= 2560 && std::max(p.N, p.K) >= 4096;
+          const int n_tile = p.N <= 8 ? 8 : 64;
           const bool specialize_g128 = w.group_size == 128 && p.K % 128 == 0;
           id<MTLComputePipelineState> ps =
-              pipelines_->w4a16(use_m128, specialize_g128);
+              pipelines_->w4a16(use_m128, specialize_g128, n_tile == 8);
           [enc setComputePipelineState:ps];
           [enc setBuffer:buffer_of(&A) offset:A.device.offset atIndex:0];
           [enc setBuffer:buffer_of(&B) offset:B.device.offset atIndex:1];
           [enc setBuffer:buffer_of(&C) offset:0 atIndex:2];
           [enc setBytes:&w length:sizeof(w) atIndex:3];
           [enc setBuffer:buffer_of(&B) offset:scales_boff atIndex:4];
-          [enc setThreadgroupMemoryLength:64 * 128 * sizeof(uint16_t)
+          [enc setThreadgroupMemoryLength:n_tile * 128 * sizeof(uint16_t)
                                   atIndex:0];
           MTLSize tgc = MTLSizeMake(((NSUInteger)p.M + (use_m128 ? 127 : 63)) /
                                         (use_m128 ? 128 : 64),
-                                    ((NSUInteger)p.N + 63) / 64, 1);
+                                    ((NSUInteger)p.N + n_tile - 1) / n_tile, 1);
           [enc dispatchThreadgroups:tgc
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           if (w.activation != 0 && w.act_n_len != 0) {
