@@ -4,6 +4,32 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Read-only E4M3FN decode bits
+
+The shared Metal E4M3FN decoder reads canonical FP32 bit patterns from a
+1 KiB constant table. Signed zeros, subnormals and both NaN codes preserve
+the previous helper's bits; NaNs remain canonical positive quiet NaNs.
+The existing E2M1 constants stay before the new table. The arithmetic E4M3
+helper is removed; no additional kernel, prepared weight cache or runtime
+switch is introduced. Earlier half-bit lookup trials preceded the current
+addressing/unroll/E2M1 changes; this version stores FP32 bits directly.
+
+On M5 Pro, resident-package pp32/tg64 ABBA and BAAB measured prefill
+**326.225 → 332.895 tok/s (+2.04%)** and
+**326.890 → 332.700 tok/s (+1.78%)**. Decode moved +0.17% and -0.40%, so
+no decode improvement is claimed. All 24 generated sequences match. Both
+105/467-target loss CSVs are byte-identical and all 105 CTests pass.
+
+Direct GPU checks cover all 256 E4M3FN bit patterns and 160 reduction cases
+across layouts, scales, K tails, expert counts, offsets, strides and canaries.
+With the retained declaration order, rotating vector-down measured
+22.960 → 22.525 microseconds and gate/up 44.718 → 44.350.
+The first layout prototype regressed gate/up and was not retained.
+A supplementary uniform-code GEMM ABBA check of 18 shapes mostly improved;
+two small tiled K512 shapes rose by approximately 0.6%/0.8%. These are local
+operator checks, not a universal per-shape guarantee. Matched binaries/libraries
+and raw logs are in `bench-results/metal-e4m3-e2-first-lut/`.
+
 ## Read-only E2M1 decode values
 
 The shared Metal E2M1 conversion now reads its canonical signed-magnitude FP32
