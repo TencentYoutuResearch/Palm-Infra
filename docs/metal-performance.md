@@ -30,6 +30,32 @@ normalization modes, non-unit scaling, signed zeros and NaN/Inf inputs.
 All 105 CTests pass. Raw logs, captured binaries/libraries and SHA-256 checksums
 are in the local workspace's `bench-results/metal-route-simd/` directory.
 
+## Flat binary elementwise indexing
+
+ADD, MUL and SIGMOID_MUL share one index helper. When the host proves the
+output contiguous and each input either an equal-shape contiguous tensor or
+a scalar, the shader uses flat offsets instead of three runtime divisions.
+Scalar inputs on either side are supported. Pitched views and multidimensional
+broadcasts retain the original stride calculation in the same helper. The
+parameter flags describe these proven layouts; no kernel or environment
+switch was added. The three duplicated index implementations were removed.
+
+A direct GPU comparison covers 48 cases across the three operators, sizes
+4/256/8192/1048576, full/scalar inputs on either side, offsets and pitched
+fallbacks. Output and padding bits match the captured implementation. Scalar
+8192-element cases reduced local primitive latency by roughly 12–14%; large
+arrays benefit more, while tiny arrays remain launch-bound. Backend regression
+cases cover both scalar sides, 3D logical shapes, offsets and padding canaries.
+
+On M5 Pro, pp32/tg64 ABBA and BAAB comparisons used threads4, ctx2048,
+temperature0, warmup1 and repeat3, resident NVFP4 non-PLE weights and BF16 PLE
+offload. Decode medians were 57.710 → 58.345 tok/s (+1.10%) and
+57.975 → 58.185 tok/s (+0.36%). Prefill medians improved 0.86%/0.73%.
+All 24 measured token sequences match, both 105/467-target loss CSVs are
+byte-identical, and all 105 CTests pass. These are small local gains, separate
+from the strict llama.cpp protocol. Raw logs and matching binaries/libraries
+are under `bench-results/metal-elementwise-flat/`.
+
 ## GDN decode state reuse
 
 The generic fused ShortConv/Gated DeltaNet decode kernel specializes K=128

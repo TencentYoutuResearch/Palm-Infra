@@ -72,7 +72,16 @@ bool MetalElementwiseOps::dispatch(
         const Tensor& right = *inputs[1];
         EwiseParams params{};
         params.n = static_cast<int>(output->nelements());
-        params.broadcast_b = right.nelements() == 1 ? 1 : 0;
+        const bool scalar_a = left.nelements() == 1;
+        const bool scalar_b = right.nelements() == 1;
+        params.index_flags = scalar_b ? EWISE_SCALAR_B : 0;
+        const auto flat_input = [&](const Tensor& t, bool scalar) {
+            return scalar || (t.is_contiguous() &&
+                std::equal(t.shape, t.shape + 4, output->shape));
+        };
+        if (output->is_contiguous() && flat_input(left, scalar_a) &&
+            flat_input(right, scalar_b))
+            params.index_flags |= EWISE_FLAT | (scalar_a ? EWISE_SCALAR_A : 0);
         params.shape0 = static_cast<int>(output->shape[0]);
         params.a_row_stride = element_stride(left, 1);
         params.b_row_stride = element_stride(right, 1);

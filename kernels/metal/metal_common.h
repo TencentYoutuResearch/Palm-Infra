@@ -253,9 +253,15 @@ struct RopeParams {
 };
 
 // Elementwise binary / unary.
+enum EwiseIndexFlags {
+    EWISE_SCALAR_B = 1,
+    EWISE_FLAT = 2,
+    EWISE_SCALAR_A = 4,
+};
+
 struct EwiseParams {
     int   n;             // total elements (contiguous fast path)
-    int   broadcast_b;   // 1 if b is scalar (nelements==1)
+    int   index_flags;   // EwiseIndexFlags; flat indexing requires host layout proof
     int   shape0;        // logical inner width (for strided row views)
     int   a_row_stride;
     int   b_row_stride;

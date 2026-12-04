@@ -396,6 +396,38 @@ int main() {
         CHECK(close((const float*)O.data, ref.data(), n, 1e-5f, 1e-5f), "MUL n=512");
     }
 
+    // Flat/scalar indexing and pitched fallback share the same binary kernels.
+    for (OpType op : {OpType::ADD, OpType::MUL, OpType::SIGMOID_MUL})
+    for (bool scalar_left : {false, true}) for (bool pitched : {false, true}) {
+        const int width=17, rows=3, heads=2, capacity=(width+5)*rows*heads+16;
+        Tensor aa=make_dev(mb,Precision::FP32,capacity,1);
+        Tensor bb=make_dev(mb,Precision::FP32,capacity,1);
+        Tensor cc=make_dev(mb,Precision::FP32,capacity,1);
+        auto* av=static_cast<float*>(aa.data);auto* bv=static_cast<float*>(bb.data);
+        auto* cv=static_cast<float*>(cc.data);
+        for(int j=0;j<capacity;++j){av[j]=float(j%31-15)/32;bv[j]=float(j%29-14)/16;cv[j]=12345.f;}
+        auto view=[&](Tensor t,int offset,bool scalar,int padding) {
+            t.device.offset=offset*sizeof(float);
+            t.shape[0]=scalar?1:width;t.shape[1]=scalar?1:rows;t.shape[2]=scalar?1:heads;
+            t.stride[0]=sizeof(float);t.stride[1]=(width+padding)*sizeof(float);
+            t.stride[2]=rows*t.stride[1];t.stride[3]=heads*t.stride[2];return t;
+        };
+        Tensor a=view(aa,3,scalar_left,pitched?3:0);
+        Tensor b=view(bb,5,!scalar_left,pitched?3:0);
+        Tensor out=view(cc,7,false,pitched?5:0);
+        std::vector<float> reference(capacity,12345.f);
+        for(int h=0;h<heads;++h)for(int row=0;row<rows;++row)for(int col=0;col<width;++col){
+            int at=(h*rows+row)*(width+(pitched?3:0))+col;
+            float x=av[3+(scalar_left?0:at)],y=bv[5+(scalar_left?at:0)];
+            float value=op==OpType::ADD?x+y:op==OpType::MUL?x*y:x/(1.f+std::exp(-y));
+            reference[7+(h*rows+row)*(width+(pitched?5:0))+col]=value;
+        }
+        metal_op(mb,op,{&a,&b},out);
+        bool padding=true;for(int j=0;j<capacity;++j)if(reference[j]==12345.f)padding &= cv[j]==12345.f;
+        char label[96];snprintf(label,sizeof(label),"%s scalar-left=%d pitched=%d offset/canary",op_type_name(op),int(scalar_left),int(pitched));
+        CHECK(padding && close(cv,reference.data(),capacity,1e-6f,1e-6f),label);
+    }
+
     // ---- MUL of gate/up slice views with inherited wide row stride --------
     {
         int I=24, rows=5, full=2*I;

@@ -4,8 +4,28 @@
 
 using namespace metal;
 
+// Flat indexing is enabled only after the host proves each tensor's layout.
+inline uint3 binary_indices(constant EwiseParams& p, uint gid) {
+    if (p.index_flags & EWISE_FLAT) {
+        return uint3(p.a_offset + ((p.index_flags & EWISE_SCALAR_A) ? 0 : gid),
+                     p.b_offset + ((p.index_flags & EWISE_SCALAR_B) ? 0 : gid),
+                     p.out_offset + gid);
+    }
+    uint q = gid;
+    uint i0 = q % uint(p.shape[0]); q /= uint(p.shape[0]);
+    uint i1 = q % uint(p.shape[1]); q /= uint(p.shape[1]);
+    uint i2 = q % uint(p.shape[2]); uint i3 = q / uint(p.shape[2]);
+    return uint3(
+        p.a_offset + i0*uint(p.a_stride[0]) + i1*uint(p.a_stride[1]) +
+            i2*uint(p.a_stride[2]) + i3*uint(p.a_stride[3]),
+        p.b_offset + i0*uint(p.b_stride[0]) + i1*uint(p.b_stride[1]) +
+            i2*uint(p.b_stride[2]) + i3*uint(p.b_stride[3]),
+        p.out_offset + i0*uint(p.out_stride[0]) + i1*uint(p.out_stride[1]) +
+            i2*uint(p.out_stride[2]) + i3*uint(p.out_stride[3]));
+}
+
 // ---------------------------------------------------------------------------
-// Elementwise add (contiguous), with scalar-b broadcast.
+// Elementwise add with scalar or four-dimensional broadcasting.
 // ---------------------------------------------------------------------------
 kernel void add_f32(
     device const float*   A      [[buffer(0)]],
@@ -15,24 +35,11 @@ kernel void add_f32(
     uint  gid                    [[thread_position_in_grid]])
 {
     if (int(gid) >= p.n) return;
-    uint q = gid;
-    uint i0 = q % (uint)p.shape[0]; q /= (uint)p.shape[0];
-    uint i1 = q % (uint)p.shape[1]; q /= (uint)p.shape[1];
-    uint i2 = q % (uint)p.shape[2]; q /= (uint)p.shape[2];
-    uint i3 = q;
-    uint ai = p.a_offset + i0*(uint)p.a_stride[0] +
-              i1*(uint)p.a_stride[1] + i2*(uint)p.a_stride[2] +
-              i3*(uint)p.a_stride[3];
-    uint bi = p.b_offset + i0*(uint)p.b_stride[0] +
-              i1*(uint)p.b_stride[1] + i2*(uint)p.b_stride[2] +
-              i3*(uint)p.b_stride[3];
-    uint oi = p.out_offset + i0*(uint)p.out_stride[0] +
-              i1*(uint)p.out_stride[1] + i2*(uint)p.out_stride[2] +
-              i3*(uint)p.out_stride[3];
-    O[oi] = A[ai] + B[bi];
+    const uint3 indices = binary_indices(p, gid);
+    O[indices.z] = A[indices.x] + B[indices.y];
 }
 
-// Elementwise multiply (contiguous), with scalar-b broadcast.
+// Elementwise multiply with scalar or four-dimensional broadcasting.
 kernel void mul_f32(
     device const float*   A      [[buffer(0)]],
     device const float*   B      [[buffer(1)]],
@@ -41,21 +48,8 @@ kernel void mul_f32(
     uint  gid                    [[thread_position_in_grid]])
 {
     if (int(gid) >= p.n) return;
-    uint q = gid;
-    uint i0 = q % (uint)p.shape[0]; q /= (uint)p.shape[0];
-    uint i1 = q % (uint)p.shape[1]; q /= (uint)p.shape[1];
-    uint i2 = q % (uint)p.shape[2]; q /= (uint)p.shape[2];
-    uint i3 = q;
-    uint ai = p.a_offset + i0*(uint)p.a_stride[0] +
-              i1*(uint)p.a_stride[1] + i2*(uint)p.a_stride[2] +
-              i3*(uint)p.a_stride[3];
-    uint bi = p.b_offset + i0*(uint)p.b_stride[0] +
-              i1*(uint)p.b_stride[1] + i2*(uint)p.b_stride[2] +
-              i3*(uint)p.b_stride[3];
-    uint oi = p.out_offset + i0*(uint)p.out_stride[0] +
-              i1*(uint)p.out_stride[1] + i2*(uint)p.out_stride[2] +
-              i3*(uint)p.out_stride[3];
-    O[oi] = A[ai] * B[bi];
+    const uint3 indices = binary_indices(p, gid);
+    O[indices.z] = A[indices.x] * B[indices.y];
 }
 
 // Fused output gate: value * sigmoid(gate).
@@ -67,22 +61,9 @@ kernel void sigmoid_mul_f32(
     uint gid                      [[thread_position_in_grid]])
 {
     if (int(gid) >= p.n) return;
-    uint q = gid;
-    uint i0 = q % (uint)p.shape[0]; q /= (uint)p.shape[0];
-    uint i1 = q % (uint)p.shape[1]; q /= (uint)p.shape[1];
-    uint i2 = q % (uint)p.shape[2]; q /= (uint)p.shape[2];
-    uint i3 = q;
-    uint vi = p.a_offset + i0*(uint)p.a_stride[0] +
-              i1*(uint)p.a_stride[1] + i2*(uint)p.a_stride[2] +
-              i3*(uint)p.a_stride[3];
-    uint gi = p.b_offset + i0*(uint)p.b_stride[0] +
-              i1*(uint)p.b_stride[1] + i2*(uint)p.b_stride[2] +
-              i3*(uint)p.b_stride[3];
-    uint oi = p.out_offset + i0*(uint)p.out_stride[0] +
-              i1*(uint)p.out_stride[1] + i2*(uint)p.out_stride[2] +
-              i3*(uint)p.out_stride[3];
-    const float gate = GATE[gi];
-    O[oi] = VALUE[vi] / (1.0f + exp(-gate));
+    const uint3 indices = binary_indices(p, gid);
+    const float gate = GATE[indices.y];
+    O[indices.z] = VALUE[indices.x] / (1.0f + exp(-gate));
 }
 
 // SILU: x * sigmoid(x) (contiguous).
