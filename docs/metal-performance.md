@@ -401,6 +401,25 @@ Raw rejected trials and captured binaries/libraries are under the workspace's
 intermediate width 512 for hidden width 1024, including exact fused/unfused
 checks with both layouts, clipping, shared experts and non-unit route scales.
 
+The trials were rechecked after positive-normal scale decoding and the later
+GDN optimization, using the current strict NVFP4 compile flags
+(`-fno-fast-math`). A 48-layer rotating primitive with real positive-normal
+scale samples, eight selected experts, N2048/K512 and four-row packing measured
+75.843 → 91.911 microseconds for two output rows per group (+21.2% latency)
+and 75.855 → 85.945 for four (+13.3%). All output bits match; neither batching
+variant is retained. These are primitive measurements, not whole-model rates.
+
+Fully unrolling the K512 down/reduce loop likewise retained bits but measured
+75.821 → 77.833 microseconds (+2.7% latency). K2048 gate/up unrolling showed
+no stable improvement around 49 microseconds, including exact checks for an
+invalid final scale and duplicate selected experts. It also remains excluded.
+An initial prototype compilation omitted the strict floating-point flag; that
+run was discarded, and the numbers here use matching production flags.
+Current sources have no additional kernel, shape branch or diagnostic switch
+from these trials. Logs and prototypes are outside the repository under
+`bench-results/metal-nvfp4-reduce-unroll/`, `metal-nvfp4-gate-unroll/` and
+`metal-nvfp4-reduce-rows/`.
+
 ## Resident prefill routing and expert buckets
 
 Small resident batches now keep routing, expert grouping and projections on the
