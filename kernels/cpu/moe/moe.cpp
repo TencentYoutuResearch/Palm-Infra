@@ -657,6 +657,8 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
     const bool use_bf16_activations =
         experts_gate_up.prec == Precision::MXFP4 ||
         experts_gate_up.prec == Precision::NVFP4;
+    if (experts_gate_up.prec == Precision::MXFP4 && g_mollm_force_fp32_acc)
+        host_moe_ffn = nullptr;
     const auto* gate_up_source = experts_gate_up.moe_ssd_source;
     const auto* down_source = experts_down.moe_ssd_source;
     const bool use_provider = gate_up_source || down_source;
@@ -816,13 +818,17 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
             (size_t)seq_len * (size_t)hidden_size);
         Tensor shared_output = make_fp32_tensor(
             shared_contribution.data(), hidden_size, seq_len);
-        if (!kernel_moe_shared_expert(
+        float limit = shared_swiglu_limit < 0.0f ? swiglu_limit : shared_swiglu_limit;
+        HostFfnResult shared = HostFfnResult::Declined;
+        if (host_moe_ffn && use_bf16_activations && !shared_expert_has_gate)
+            shared = host_moe_ffn->run_shared_bf16(hidden, *shared_gate, *shared_up,
+                                                   *shared_down, limit, shared_output);
+        if (shared == HostFfnResult::Failed) return false;
+        if (shared == HostFfnResult::Declined && !kernel_moe_shared_expert(
                 hidden, *shared_gate, *shared_up, *shared_down,
                 shared_expert_has_gate ? shared_expert_gate : nullptr,
                 shared_output, thread_pool, shared_intermediate_size,
-                use_bf16_activations,
-                shared_swiglu_limit < 0.0f ? swiglu_limit
-                                           : shared_swiglu_limit)) {
+                use_bf16_activations, limit)) {
             return false;
         }
     }
@@ -867,18 +873,12 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
     if (can_batch_ready_decode)
         batched_slots.assign(num_experts, -1);
 
-    auto process_ready_batch = [&](const ReadyExpertBatch& ready) {
+    auto process_ready_batch = [&](ReadyExpertBatch& ready) {
         const auto& experts = ready.experts;
-        const auto& leases = ready.leases;
+        auto& leases = ready.leases;
         const size_t batch = experts.size();
         const size_t output_base =
             batch_down_out.size() / static_cast<size_t>(hidden_size);
-        std::vector<Tensor> gate_up_weights(batch);
-        std::vector<Tensor> down_weights(batch);
-        for (size_t i = 0; i < batch; ++i) {
-            gate_up_weights[i] = leases[i].gate_up;
-            down_weights[i] = leases[i].down;
-        }
         for (size_t i = 0; i < batch; ++i) {
             batched_slots[experts[i]] =
                 static_cast<int>(output_base + i);
@@ -886,12 +886,29 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
 
         batch_down_out.resize(
             (output_base + batch) * static_cast<size_t>(hidden_size));
-        if (host_moe_ffn && host_moe_ffn->run_ready_batch(
+        if (host_moe_ffn) {
+            std::vector<float> down_input_weights;
+            if (use_bf16_activations) {
+                down_input_weights.reserve(batch);
+                for (int expert : experts)
+                    down_input_weights.push_back(route_weights[offsets[expert]]);
+            }
+            auto result = host_moe_ffn->run_ready_batch(
                 *gate_up_source->provider, leases, x_data,
                 hidden_size, intermediate_size, swiglu_limit,
+                down_input_weights.empty() ? nullptr : down_input_weights.data(),
                 batch_down_out.data() + output_base * static_cast<size_t>(hidden_size),
-                thread_pool)) {
-            return;
+                thread_pool);
+            if (result != HostFfnResult::Declined)
+                return result == HostFfnResult::Complete;
+        }
+        std::vector<Tensor> gate_up_weights(batch);
+        std::vector<Tensor> down_weights(batch);
+        for (size_t i = 0; i < batch; ++i) {
+            if (host_moe_ffn && host_moe_ffn->prefers_native_experts() &&
+                !gate_up_source->provider->materialize_host(leases[i])) return false;
+            gate_up_weights[i] = leases[i].gate_up;
+            down_weights[i] = leases[i].down;
         }
         std::vector<float> batch_gate_up_out(
             batch * static_cast<size_t>(2 * intermediate_size));
@@ -1006,6 +1023,7 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                     output_base * static_cast<size_t>(hidden_size),
                 batch * static_cast<size_t>(hidden_size));
         }
+        return true;
     };
 
     if (can_batch_ready_decode) {
@@ -1013,16 +1031,17 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         for (int id : selected_experts)
             if (counts[id] == 1) eligible.push_back(id);
         auto queue = gate_up_source->provider->ready_queue(gate_up_source, down_source, eligible);
+        const bool native = host_moe_ffn && host_moe_ffn->prefers_native_experts();
         for (;;) {
-            auto ready = queue->take(false);
+            auto ready = queue->take(false, native);
             if (ready.status == ExpertBatchStatus::Pending && !stream_expert_window) {
                 thread_pool->park();
-                ready = queue->take(true);
+                ready = queue->take(true, native);
                 thread_pool->resume();
             }
             if (ready.status == ExpertBatchStatus::Failed) return false;
             if (ready.status != ExpertBatchStatus::Ready) break;
-            process_ready_batch(ready);
+            if (!process_ready_batch(ready)) return false;
             if (!stream_expert_window && !host_moe_ffn) {
                 for (auto& lease : ready.leases) lease.finish_use();
             }
@@ -1095,9 +1114,13 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         Tensor down_b;
         bool has_gate_up_view = false;
         bool has_down_view = false;
+        HostFfnResult native_rows = HostFfnResult::Declined;
         if (use_provider) {
             bool borrowed = false;
-            if (seq_len == 1 && thread_pool && thread_pool->num_threads() > 1) {
+            const bool native = seq_len > 1 && host_moe_ffn && host_moe_ffn->prefers_native_experts();
+            if (native) {
+                borrowed = gate_up_source->provider->borrow_native(gate_up_source, down_source, e, lease, true);
+            } else if (seq_len == 1 && thread_pool && thread_pool->num_threads() > 1) {
                 borrowed = gate_up_source->provider->borrow(
                     gate_up_source, down_source, e, lease, false);
                 if (!borrowed) {
@@ -1115,6 +1138,13 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
             if (!borrowed) {
                 std::fprintf(stderr, "MOE: failed to borrow expert %d\n", e);
                 return false;
+            }
+            if (native) {
+                native_rows = host_moe_ffn->run_expert_rows(lease, expert_x.data(), count, hidden_size,
+                    intermediate_size, swiglu_limit, route_weights.data() + begin, down_out.data());
+                if (native_rows == HostFfnResult::Failed ||
+                    (native_rows == HostFfnResult::Declined && !gate_up_source->provider->materialize_host(lease)))
+                    return false;
             }
             gate_up_b = lease.gate_up;
             down_b = lease.down;
@@ -1154,50 +1184,52 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
             // rather than a misleading pair of overlapping compute bars.
             mollm_trace::ScopedEvent trace_compute("compute", "moe.routed_compute",
                                                     trace_expert_args);
-            Tensor expert_x_t = make_fp32_tensor(expert_x.data(), hidden_size, count);
-            Tensor gate_up_t = make_fp32_tensor(gate_up_out.data(), 2 * intermediate_size, count);
-            if (profile) stage_start = moe_profile_now();
-            kernel_matmul_fp32(expert_x_t, gate_up_b, gate_up_t, thread_pool);
-            if (use_bf16_activations) {
-                mollm_round_to_bf16(
-                    gate_up_out.data(),
-                    static_cast<size_t>(count) *
-                        static_cast<size_t>(2 * intermediate_size));
-            }
-            apply_swiglu(gate_up_out.data(),
-                         gate_up_out.data() + intermediate_size,
-                         routed_inter.data(), count, intermediate_size,
-                         2 * intermediate_size, 2 * intermediate_size,
-                         intermediate_size, swiglu_limit);
-            if (use_bf16_activations) {
-                for (int i = 0; i < count; ++i) {
-                    float* intermediate =
-                        routed_inter.data() +
-                        static_cast<size_t>(i) * intermediate_size;
-                    const float route_weight =
-                        route_weights[begin + i];
-                    for (int dim = 0; dim < intermediate_size; ++dim)
-                        intermediate[dim] *= route_weight;
+            if (native_rows == HostFfnResult::Declined) {
+                Tensor expert_x_t = make_fp32_tensor(expert_x.data(), hidden_size, count);
+                Tensor gate_up_t = make_fp32_tensor(gate_up_out.data(), 2 * intermediate_size, count);
+                if (profile) stage_start = moe_profile_now();
+                kernel_matmul_fp32(expert_x_t, gate_up_b, gate_up_t, thread_pool);
+                if (use_bf16_activations) {
+                    mollm_round_to_bf16(
+                        gate_up_out.data(),
+                        static_cast<size_t>(count) *
+                            static_cast<size_t>(2 * intermediate_size));
                 }
-                mollm_round_to_bf16(
-                    routed_inter.data(),
-                    static_cast<size_t>(count) *
-                        static_cast<size_t>(intermediate_size));
-            }
-            if (profile) moe_profile_add(MoeProfileStage::RoutedGateUp, stage_start);
+                apply_swiglu(gate_up_out.data(),
+                             gate_up_out.data() + intermediate_size,
+                             routed_inter.data(), count, intermediate_size,
+                             2 * intermediate_size, 2 * intermediate_size,
+                             intermediate_size, swiglu_limit);
+                if (use_bf16_activations) {
+                    for (int i = 0; i < count; ++i) {
+                        float* intermediate =
+                            routed_inter.data() +
+                            static_cast<size_t>(i) * intermediate_size;
+                        const float route_weight =
+                            route_weights[begin + i];
+                        for (int dim = 0; dim < intermediate_size; ++dim)
+                            intermediate[dim] *= route_weight;
+                    }
+                    mollm_round_to_bf16(
+                        routed_inter.data(),
+                        static_cast<size_t>(count) *
+                            static_cast<size_t>(intermediate_size));
+                }
+                if (profile) moe_profile_add(MoeProfileStage::RoutedGateUp, stage_start);
 
-            Tensor inter_t = make_fp32_tensor(routed_inter.data(), intermediate_size, count);
-            Tensor down_t = make_fp32_tensor(down_out.data(), hidden_size, count);
-            if (profile) stage_start = moe_profile_now();
-            kernel_matmul_fp32(inter_t, down_b, down_t, thread_pool);
-            if (use_bf16_activations) {
-                mollm_round_to_bf16(
-                    down_out.data(),
-                    static_cast<size_t>(count) *
-                        static_cast<size_t>(hidden_size));
-            }
-            if (profile) moe_profile_add(MoeProfileStage::RoutedDown, stage_start);
+                Tensor inter_t = make_fp32_tensor(routed_inter.data(), intermediate_size, count);
+                Tensor down_t = make_fp32_tensor(down_out.data(), hidden_size, count);
+                if (profile) stage_start = moe_profile_now();
+                kernel_matmul_fp32(inter_t, down_b, down_t, thread_pool);
+                if (use_bf16_activations) {
+                    mollm_round_to_bf16(
+                        down_out.data(),
+                        static_cast<size_t>(count) *
+                            static_cast<size_t>(hidden_size));
+                }
+                if (profile) moe_profile_add(MoeProfileStage::RoutedDown, stage_start);
 
+            }
             if (profile) stage_start = moe_profile_now();
             for (int i = 0; i < count; i++) {
                 int t = route_tokens[begin + i];

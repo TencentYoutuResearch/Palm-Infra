@@ -96,6 +96,8 @@ public:
     void end_active_decode() override;
     bool borrow(const ExpertSource*, const ExpertSource*, int, ExpertLease&,
                 bool wait = true) override;
+    bool borrow_native(const ExpertSource*, const ExpertSource*, int, ExpertLease&, bool wait) override;
+    bool materialize_host(ExpertLease&) override;
 #if defined(__APPLE__)
     // Only a live lease may expose a mapped pair to a device. The factory
     // receives the readable active prefix, excluding the reserved PROT_NONE

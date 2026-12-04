@@ -481,7 +481,7 @@ bool CudaBackend::try_nvfp4_moe(
         if (rows == 1 && wait_for_experts) {
             auto queue = provider->ready_queue(gate_source, down_source, wanted);
             for (;;) {
-                auto batch = queue->take(true);
+                auto batch = queue->take(true, true);
                 if (batch.status == ExpertBatchStatus::Done) break;
                 if (batch.status != ExpertBatchStatus::Ready) {
                     fail();
@@ -500,7 +500,7 @@ bool CudaBackend::try_nvfp4_moe(
             }
         } else {
             for (size_t i = 0; i < wanted.size(); ++i) {
-                if (!provider->borrow(gate_source, down_source, wanted[i], leases[i], wait_for_experts))
+                if (!provider->borrow_native(gate_source, down_source, wanted[i], leases[i], wait_for_experts))
                     return false;
             }
         }
@@ -1202,7 +1202,7 @@ bool CudaBackend::try_nvfp4_moe(
                         // The worker can finish the next read while the GPU reads this batch.
                         // Keep its leases and descriptor staging until the event completes.
                         ++impl_->moe_demand_batches;
-                        auto next = wave_queue->take(true);
+                        auto next = wave_queue->take(true, true);
                         if (!mollm_cuda::report_cuda(cudaEventSynchronize(impl_->moe_demand_batch_done),
                                 "demand MoE batch retirement")) return fail();
                         completed_routes += wave.experts.size();

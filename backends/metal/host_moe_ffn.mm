@@ -93,16 +93,16 @@ bool MetalHostMoeFfn::dispatch_host_moe(
     return true;
 }
 
-bool MetalHostMoeFfn::run_ready_batch(
+HostFfnResult MetalHostMoeFfn::run_ready_batch(
         ExpertProvider& provider, const std::vector<ExpertLease>& leases,
         const float* x, int hidden, int intermediate, float limit,
-        float* result, ThreadPool* pool) {
+        const float* down_input_weights, float* result, ThreadPool* pool) {
     constexpr int H = 6144, I = 2048, B = 8;
-    if (leases.size() != B || !x || !result || hidden != H ||
+    if (down_input_weights || leases.size() != B || !x || !result || hidden != H ||
         intermediate != I || limit != 10.0f || !impl_->error.empty())
-        return false;
+        return HostFfnResult::Declined;
     auto* cache = dynamic_cast<MoeSsdCache*>(&provider);
-    if (!cache) return false;
+    if (!cache) return HostFfnResult::Declined;
     mollm_trace::ScopedEvent batch_trace("compute", "moe.metal_iq_ffn_batch");
     auto& p = *impl_;
     for (const auto& lease : leases) {
@@ -113,7 +113,7 @@ bool MetalHostMoeFfn::run_ready_batch(
             g.shape[0] != 2 * I || g.shape[1] != H ||
             d.shape[0] != H || d.shape[1] != I ||
             !g.data || !d.data || !g.is_contiguous() || !d.is_contiguous())
-            return false;
+            return HostFfnResult::Declined;
     }
     auto register_allocation = [&](void* address, size_t bytes)
             -> std::unique_ptr<MoeSsdBufferRegistration> {
@@ -134,14 +134,14 @@ bool MetalHostMoeFfn::run_ready_batch(
         for (int e = 0; e < B; ++e) {
             if (!cache->get_or_register_borrowed_buffers(
                     leases[e], register_allocation, views[e]))
-                return false;
+                return HostFfnResult::Declined;
             const auto& g = views[e].gate_up;
             const auto& d = views[e].down;
             if (g.payload_offset > g.active_bytes ||
                 gate_bytes > g.active_bytes - g.payload_offset ||
                 d.payload_offset > d.active_bytes ||
                 down_bytes > d.active_bytes - d.payload_offset)
-                return false;
+                return HostFfnResult::Declined;
             auto* gate_registration =
                 dynamic_cast<MetalRegistration*>(g.registration);
             auto* down_registration =
@@ -149,14 +149,14 @@ bool MetalHostMoeFfn::run_ready_batch(
             if (!gate_registration || !down_registration ||
                 gate_registration->device != p.device ||
                 down_registration->device != p.device)
-                return false;
+                return HostFfnResult::Declined;
             gate_weights[e] = gate_registration->buffer;
             down_weights[e] = down_registration->buffer;
             if (static_cast<const uint8_t*>(gate_weights[e].contents) +
                     g.payload_offset != leases[e].gate_up.data ||
                 static_cast<const uint8_t*>(down_weights[e].contents) +
                     d.payload_offset != leases[e].down.data)
-                return false;
+                return HostFfnResult::Declined;
         }
     }
     @autoreleasepool {
@@ -170,7 +170,7 @@ bool MetalHostMoeFfn::run_ready_batch(
             !ensure(p.gate, size_t(B * (2 * I + 16)) * sizeof(float)) ||
             !ensure(p.intermediate, size_t(B * I) * sizeof(float)) ||
             !ensure(p.output, size_t(B * (H + 16)) * sizeof(float)))
-            return false;
+            return HostFfnResult::Declined;
         auto* input = static_cast<float*>(p.input.contents);
         for (int e = 0; e < B; ++e)
             std::memcpy(input + size_t(e) * H, x, size_t(H) * sizeof(float));
@@ -178,7 +178,7 @@ bool MetalHostMoeFfn::run_ready_batch(
             options:MTLResourceStorageModeShared];
         id<MTLBuffer> down_args = [p.device newBufferWithLength:p.arguments.encodedLength
             options:MTLResourceStorageModeShared];
-        if (!gate_args || !down_args) return false;
+        if (!gate_args || !down_args) return HostFfnResult::Declined;
         [p.arguments setArgumentBuffer:gate_args offset:0];
         for (int e = 0; e < B; ++e)
             [p.arguments setBuffer:gate_weights[e]
@@ -188,7 +188,7 @@ bool MetalHostMoeFfn::run_ready_batch(
             [p.arguments setBuffer:down_weights[e]
                 offset:views[e].down.payload_offset atIndex:e];
         id<MTLCommandBuffer> command = [p.queue commandBuffer];
-        if (!command) return false;
+        if (!command) return HostFfnResult::Declined;
         auto encode_gemv = [&](id<MTLBuffer> args, id<MTLBuffer> activation,
                                id<MTLBuffer> output, id<MTLBuffer> grid,
                                id<MTLBuffer> __strong* weights, uint32_t k,
@@ -212,9 +212,9 @@ bool MetalHostMoeFfn::run_ready_batch(
         };
         if (!encode_gemv(gate_args, p.input, p.gate, p.iq2_grid,
                          gate_weights, H, 2 * I, 13))
-            return false;
+            return HostFfnResult::Declined;
         id<MTLComputeCommandEncoder> activation = [command computeCommandEncoder];
-        if (!activation) return false;
+        if (!activation) return HostFfnResult::Declined;
         [activation setComputePipelineState:p.swiglu];
         [activation setBuffer:p.gate offset:0 atIndex:0];
         [activation setBuffer:p.intermediate offset:0 atIndex:1];
@@ -225,7 +225,7 @@ bool MetalHostMoeFfn::run_ready_batch(
         [activation endEncoding];
         if (!encode_gemv(down_args, p.intermediate, p.output, p.iq3_grid,
                          down_weights, I, H, 14))
-            return false;
+            return HostFfnResult::Declined;
         const uint64_t wait_start = mollm_trace::now_ns();
         if (pool) pool->park();
         [command commit];
@@ -240,12 +240,12 @@ bool MetalHostMoeFfn::run_ready_batch(
                 "{\"gpu_ms\":" + std::to_string(gpu_ms) + "}");
         }
         if (command.status != MTLCommandBufferStatusCompleted)
-            return false;
+            return HostFfnResult::Declined;
         const auto* output = static_cast<const float*>(p.output.contents);
         for (int e = 0; e < B; ++e)
             std::memcpy(result + size_t(e) * H,
                         output + size_t(e) * (H + 16), size_t(H) * sizeof(float));
         ++p.completed;
     }
-    return true;
+    return HostFfnResult::Complete;
 }

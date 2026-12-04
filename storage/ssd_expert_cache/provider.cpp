@@ -51,6 +51,14 @@ void MoeSsdCache::hint_experts(const ExpertSource* gate, const ExpertSource* dow
 
 bool MoeSsdCache::borrow(const ExpertSource* gate, const ExpertSource* down,
                          int expert, ExpertLease& lease, bool wait) {
+    if (!borrow_native(gate, down, expert, lease, wait)) return false;
+    if (materialize_host(lease)) return true;
+    lease.reset();
+    return false;
+}
+
+bool MoeSsdCache::borrow_native(const ExpertSource* gate, const ExpertSource* down,
+                                 int expert, ExpertLease& lease, bool wait) {
     lease.reset();
     Tensor gate_weight, down_weight;
     Entry* entry = nullptr;
@@ -59,10 +67,17 @@ bool MoeSsdCache::borrow(const ExpertSource* gate, const ExpertSource* down,
                       gate_weight, down_weight, &entry, wait, &use))
         return false;
     lease = ExpertLease(*this, entry, gate_weight, down_weight, use);
+    return true;
+}
+
+bool MoeSsdCache::materialize_host(ExpertLease& lease) {
+    if (lease.owner_ != this || !lease.token_) return false;
 #if defined(MOLLM_CUDA)
-    const auto arena = entry->gate_up_data.arena;
-    if (arena && arena->device_only) {
-        MoeCudaDeviceScope scope(arena->device_id);
+    const auto* entry = static_cast<const Entry*>(lease.token_);
+    const auto& arena = entry->gate_up_data.arena;
+    const int device = arena && arena->device_only ? arena->device_id : -1;
+    if (device >= 0 && !lease.owned_payload) {
+        MoeCudaDeviceScope scope(device);
         if (!scope.ok) { lease.reset(); return false; }
         struct HostCopy { std::unique_ptr<uint8_t[]> buffers[4]; };
         auto copy = std::make_shared<HostCopy>();

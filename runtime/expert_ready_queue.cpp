@@ -10,7 +10,7 @@ std::vector<int> ExpertReadyQueue::next_ids(bool) {
     return ids;
 }
 
-ReadyExpertBatch ExpertReadyQueue::take(bool wait) {
+ReadyExpertBatch ExpertReadyQueue::take(bool wait, bool native) {
     ReadyExpertBatch batch;
     if (failed_ || pending_.empty()) {
         batch.status = failed_ ? ExpertBatchStatus::Failed : ExpertBatchStatus::Done;
@@ -21,7 +21,9 @@ ReadyExpertBatch ExpertReadyQueue::take(bool wait) {
         auto it = std::find(pending_.begin(), pending_.end(), id);
         if (it == pending_.end()) return false;
         ExpertLease lease;
-        if (!gate_->provider->borrow(gate_, down_, id, lease, block)) return false;
+        auto& provider = *gate_->provider;
+        if (!(native ? provider.borrow_native(gate_, down_, id, lease, block)
+                     : provider.borrow(gate_, down_, id, lease, block))) return false;
         batch.experts.push_back(id);
         batch.leases.push_back(std::move(lease));
         pending_.erase(it);

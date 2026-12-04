@@ -18,10 +18,11 @@ public:
                   Tensor*, ThreadPool*) override;
     bool dispatch_host_moe(const GraphNode&, const std::vector<const Tensor*>&,
                            Tensor*, ThreadPool*, bool& success) override;
-    bool run_ready_batch(ExpertProvider& provider,
+    HostFfnResult run_ready_batch(ExpertProvider& provider,
                          const std::vector<ExpertLease>& leases,
                          const float* input, int hidden, int intermediate,
-                         float swiglu_limit, float* output,
+                         float swiglu_limit, const float* down_input_weights,
+                         float* output,
                          ThreadPool* pool) override;
 private:
     struct Impl;

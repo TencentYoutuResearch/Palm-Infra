@@ -17,7 +17,7 @@ struct ExpertSource {
     virtual ~ExpertSource() = default;
     ExpertProvider* provider = nullptr;
     int layer = -1;
-    // Whole-layer resident borrows may expose CUDA-device addresses. Ordinary
+    // Native borrows may expose CUDA-device addresses. Ordinary
     // borrow() must still return CPU-accessible views for reference fallback.
     bool resident_device_views = false;
     bool resident_nvfp4_mma_layout = false;
@@ -81,6 +81,13 @@ public:
     // wait=false only borrows an already-ready pair and never queues/waits for I/O.
     virtual bool borrow(const ExpertSource*, const ExpertSource*, int expert,
                         ExpertLease&, bool wait = true) = 0;
+    // A native consumer can borrow the provider's execution layout directly.
+    // Before CPU fallback, make that same pinned lease host-readable.
+    virtual bool borrow_native(const ExpertSource* gate, const ExpertSource* down, int expert,
+                               ExpertLease& lease, bool wait) {
+        return borrow(gate, down, expert, lease, wait);
+    }
+    virtual bool materialize_host(ExpertLease&) { return true; }
     // Optional resident capability: pin the complete layer, in expert-ID
     // order, without I/O. Only providers configured for full residency should
     // opt in; a large demand cache must not accidentally become permanently
@@ -166,7 +173,7 @@ public:
     virtual ~ExpertReadyQueue() = default;
     // Nonblocking takes may report Pending. A blocking take returns a batch
     // or a terminal status. Done means all requested leases were delivered.
-    ReadyExpertBatch take(bool wait);
+    ReadyExpertBatch take(bool wait, bool native = false);
 protected:
     ExpertReadyQueue(const ExpertSource* gate, const ExpertSource* down,
                      const std::vector<int>& experts)
