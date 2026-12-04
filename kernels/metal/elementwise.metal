@@ -188,3 +188,13 @@ kernel void gr_reduce_sigmoid_f32(device const float* x [[buffer(0)]],
     }
     o[t*p.out_row_stride+d]=round_bf16(sum/float(p.streams));
 }
+
+kernel void mul_activation_f32(device const float* A [[buffer(0)]],
+    device const float* B [[buffer(1)]],device float* O [[buffer(2)]],
+    constant EwiseParams& p [[buffer(3)]],constant uint& silu [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    if(gid>=uint(p.n))return;
+    uint3 indices=binary_indices(p,gid);
+    float value=A[indices.x]*B[indices.y];
+    O[indices.z]=(silu?value:1.0f)/(1.0f+exp(-value));
+}

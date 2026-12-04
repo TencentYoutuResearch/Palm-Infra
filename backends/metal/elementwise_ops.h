@@ -17,9 +17,14 @@ public:
                   const std::vector<const Tensor*>& inputs, Tensor* output,
                   id<MTLComputeCommandEncoder> encoder) const;
 
+    bool dispatch_mul_activation(const GraphNode&,const std::vector<const Tensor*>&,
+        Tensor*,id<MTLComputeCommandEncoder>) const;
+
     bool dispatch_sigmoid_gr_reduce(const GraphNode&,const std::vector<const Tensor*>&,
         Tensor*,id<MTLComputeCommandEncoder>) const;
 
 private:
+    bool dispatch_binary(const std::vector<const Tensor*>&,Tensor*,
+        id<MTLComputeCommandEncoder>,const char*,int activation=-1) const;
     MetalPipelineCache* pipelines_ = nullptr;
 };

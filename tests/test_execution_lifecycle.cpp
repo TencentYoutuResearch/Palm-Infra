@@ -175,6 +175,111 @@ void test_hc_up_lifecycle(){
     std::printf("HC triple execution lifecycle: 29 modes x3 passes; backend row capability, in-segment fusion/boundary fallback, mock only\n");
 }
 
+class MulActivationCPU : public FusionCPU {
+public:
+    bool point_enabled=true,point_reject=false;
+    int attempts=0,point_calls=0,mul_calls=0,act_calls=0;
+    bool supports_mul_activation_fusion() const override{return point_enabled;}
+    void dispatch(const GraphNode& node,const std::vector<const Tensor*>& inputs,
+        Tensor* out,ThreadPool* pool) override {
+        mul_calls+=node.op_type==OpType::MUL;
+        act_calls+=node.op_type==OpType::SILU||node.op_type==OpType::SIGMOID||
+            node.op_type==OpType::SIGMOID_EXACT||node.op_type==OpType::TANH;
+        FusionCPU::dispatch(node,inputs,out,pool);
+    }
+    bool dispatch_mul_activation(const GraphNode& mul,const GraphNode& activation,
+        const std::vector<const Tensor*>& inputs,Tensor* out,ThreadPool* pool) override {
+        ++attempts;check(inputs.size()==2&&inputs[0]->data&&inputs[1]->data,
+            "deferred MUL operands remain live through activation");
+        if(point_reject)return false;
+        std::vector<float> data(out->nelements());Tensor product=*out;
+        product.data=data.data();product.mem_type=MemoryType::EXTERNAL;product.device={};
+        product.owner_id=0;product.storage_id=0;
+        // The CPU oracle broadcasts its right operand; MUL is commutative.
+        auto operands=inputs;
+        if(operands[0]->nelements()==1&&operands[1]->nelements()>1)std::swap(operands[0],operands[1]);
+        CPUBackend::dispatch(mul,operands,&product,pool);
+        CPUBackend::dispatch(activation,{&product},out,pool);++point_calls;return true;
+    }
+};
+
+void test_mul_activation_lifecycle() {
+    for(OpType activation:{OpType::SILU,OpType::SIGMOID,OpType::SIGMOID_EXACT})
+    for(int mode=0;mode<21;++mode) {
+        Graph g;g.nodes.resize(6);g.runtime.tensors.resize(6);
+        for(int i=0;i<6;++i){auto& n=g.nodes[i];n.id=i;n.out_prec=Precision::FP32;
+            n.out_shape[0]=i==2?1:5;n.out_shape[1]=1;n.dim_expr[1].kind=i==2?DIM_CONST:DIM_SEQ;
+            g.runtime.tensors[i]=Tensor::create(Precision::FP32,MemoryType::NONE,n.out_shape[0]);}
+        g.nodes[0].op_type=OpType::INPUT;
+        g.nodes[1].op_type=mode==14?OpType::RESHAPE:OpType::ADD;
+        g.nodes[1].inputs=mode==14?std::vector<uint32_t>{0}:std::vector<uint32_t>{0,0};
+        g.nodes[2].op_type=OpType::CONSTANT;
+        g.nodes[3].op_type=OpType::MUL;
+        g.nodes[3].inputs=mode==17?std::vector<uint32_t>{1,1}:mode==18?std::vector<uint32_t>{2,1}:std::vector<uint32_t>{1,2};
+        g.nodes[4].op_type=mode==15?OpType::TANH:activation;g.nodes[4].inputs={3};
+        g.nodes[5].op_type=OpType::ADD;g.nodes[5].inputs={4,4};
+        if(mode==16)g.nodes[4].dim_expr[1].kind=DIM_CONST;
+        std::vector<float> x(15);float scale=.25f;
+        g.runtime.tensors[0]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,5,1,1,1,x.data());
+        g.runtime.tensors[2]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&scale);
+        g.graph_inputs={0};g.graph_outputs={5};if(mode==3)g.graph_outputs.push_back(3);if(mode==20)g.graph_outputs.push_back(4);
+        if(mode==4){auto n=g.nodes[5];n.id=6;n.inputs={3,3};g.nodes.push_back(n);
+            g.runtime.tensors.push_back(Tensor::create(Precision::FP32,MemoryType::NONE,5));g.graph_outputs.push_back(6);}
+        if(mode==19){GraphNode c;c.id=6;c.op_type=OpType::CONSTANT;c.out_shape[0]=1;
+            g.nodes.insert(g.nodes.begin()+4,c);g.runtime.tensors.push_back(Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&scale));}
+        MulActivationCPU backend;backend.enabled=false;backend.minimum_rows=1;
+        backend.point_enabled=mode!=2;backend.point_reject=mode==1;backend.prefix_fusion=mode!=8;
+        BufferPool pool;ExecContext ctx;ctx.graph=&g;ctx.backend=&backend;ctx.pool=&pool;
+        ctx.profile_enabled=mode==5;ctx.reuse_same_shape_workspace=mode==12||mode==13;
+        ctx.segment_fusions_enabled=mode==9||mode==10;
+        prepare_execution(ctx);int attempts=0,fused=0,ordinary_mul=0,ordinary_act=0;
+        for(int pass=0;pass<3;++pass) {
+            const int rows=mode==13&&pass==1?3:1;ctx.runtime_seq_len=rows;
+            for(int j=0;j<15;++j)x[j]=float(j+pass+1)*.125f;inject_runtime_shapes(ctx);
+            int stop=mode==6?3:(mode==7||mode==8)?4:-1;
+            if(mode==9){execute_graph_segment(ctx,0,4);execute_graph_segment(ctx,4,g.nodes.size());}
+            else if(mode==10||mode==11)execute_graph_segment(ctx,0,g.nodes.size());
+            else execute_graph(ctx,stop);
+            check(!ctx.execution_failed,"MUL activation execution succeeds");
+            bool eligible=mode==0||mode==1||mode==7||mode==10||mode==12||mode==13||mode==14||mode==17||mode==18||mode==20;
+            bool accepted=eligible&&!backend.point_reject;attempts+=eligible;fused+=accepted;
+            ordinary_mul+=!accepted;ordinary_act+=(mode!=6&&!accepted);
+            check(backend.attempts==attempts&&backend.point_calls==fused&&
+                backend.mul_calls==ordinary_mul&&backend.act_calls==ordinary_act,
+                "MUL activation respects exposure, users, range, diagnostics and fallback");
+            if(accepted)check(!g.runtime.tensors[3].data,"successful fusion omits product materialization");
+            if(mode==6)check(!g.runtime.tensors[4].data,"prefix does not execute activation");
+            for(int r=0;r<rows;++r)for(int n=0;n<5;++n){
+                float a=x[r*5+n]*(mode==14?1.f:2.f);float product=a*(mode==17?a:scale);
+                float value=mode==15?std::tanh(product):(activation==OpType::SILU?product:1.f)/(1.f+std::exp(-product));
+                if(mode==6||mode==3)check(std::fabs(g.runtime.tensors[3].ptr<float>()[r*5+n]-product)<1e-5f,"exposed or prefix product stays materialized");
+                if(mode==7||mode==8||mode==20)check(std::fabs(g.runtime.tensors[4].ptr<float>()[r*5+n]-value)<1e-5f,"activation logical output remains available");
+                if(stop<0)check(std::fabs(g.runtime.tensors[5].ptr<float>()[r*5+n]-2*value)<1e-5f,"fused and original composition agree");
+                if(mode==4)check(std::fabs(g.runtime.tensors[6].ptr<float>()[r*5+n]-2*product)<1e-5f,"extra product consumer prevents deferral");
+            }
+            if(mode==0||mode==1)check(!g.runtime.tensors[1].data,"deferred operands release at activation completion");
+        }
+    }
+    // Existing sigmoid/reduce fusion owns this overlapping chain.
+    Graph g;g.nodes.resize(6);g.runtime.tensors.resize(6);
+    for(int i=0;i<6;++i){auto& n=g.nodes[i];n.id=i;n.out_prec=Precision::FP32;n.out_shape[0]=i==2?1:i==5?2:8;
+        g.runtime.tensors[i]=Tensor::create(Precision::FP32,MemoryType::NONE,n.out_shape[0]);}
+    g.nodes[0].op_type=g.nodes[1].op_type=OpType::INPUT;g.nodes[2].op_type=OpType::CONSTANT;
+    g.nodes[3].op_type=OpType::MUL;g.nodes[3].inputs={1,2};
+    g.nodes[4].op_type=OpType::SIGMOID;g.nodes[4].inputs={3};
+    g.nodes[5].op_type=OpType::GR_REDUCE;g.nodes[5].inputs={0,4};g.nodes[5].params.i32={2,4};
+    float norm[8],logits[8],scale=.25f;for(int j=0;j<8;++j){norm[j]=float(j+1)*.1f;logits[j]=float(j-4)*.2f;}
+    g.runtime.tensors[0]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,8,1,1,1,norm);
+    g.runtime.tensors[1]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,8,1,1,1,logits);
+    g.runtime.tensors[2]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&scale);
+    g.graph_inputs={0,1};g.graph_outputs={5};
+    MulActivationCPU backend;backend.minimum_rows=1;BufferPool pool;ExecContext ctx;
+    ctx.graph=&g;ctx.backend=&backend;ctx.pool=&pool;ctx.runtime_seq_len=1;prepare_execution(ctx);
+    check(ctx.mul_activation_producers[4]<0,"sigmoid/reduce takes priority over overlapping pointwise fusion");
+    execute_graph(ctx);check(!ctx.execution_failed&&backend.fused_calls==1&&backend.attempts==0,"overlapping fusion keeps product live for reduce");
+    std::printf("MUL activation lifecycle: 21 modes x3 activations x3 passes, plus overlap priority\n");
+}
+
 class ProjectionPairCPU : public CPUBackend {
 public:
     bool enabled=true,reject=false,prefix=true,stateful=false,fail_early=false,allocation_failed=false;
@@ -966,6 +1071,7 @@ int main() {
     test_interleaved_segment_frames();
     test_hc_up_lifecycle();
     test_projection_pair_lifecycle();
+    test_mul_activation_lifecycle();
     {
         check(mollm_memory::fits_headroom(100, 60, 40), "memory headroom exact boundary");
         check(!mollm_memory::fits_headroom(100, 61, 40), "memory headroom rejects overshoot");

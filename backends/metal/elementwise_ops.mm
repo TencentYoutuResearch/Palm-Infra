@@ -37,6 +37,67 @@ void dispatch_1d(id<MTLComputeCommandEncoder> encoder,
 MetalElementwiseOps::MetalElementwiseOps(MetalPipelineCache* pipelines)
     : pipelines_(pipelines) {}
 
+bool MetalElementwiseOps::dispatch_binary(const std::vector<const Tensor*>& inputs,
+    Tensor* output,id<MTLComputeCommandEncoder> encoder,const char* kernel,int activation) const {
+    const Tensor& left = *inputs[0];
+    const Tensor& right = *inputs[1];
+    EwiseParams params{};
+    params.n = static_cast<int>(output->nelements());
+    const bool scalar_a = left.nelements() == 1;
+    const bool scalar_b = right.nelements() == 1;
+    params.index_flags = scalar_b ? EWISE_SCALAR_B : 0;
+    const auto flat_input = [&](const Tensor& t, bool scalar) {
+        return scalar || (t.is_contiguous() &&
+            std::equal(t.shape, t.shape + 4, output->shape));
+    };
+    if (output->is_contiguous() && flat_input(left, scalar_a) &&
+        flat_input(right, scalar_b))
+        params.index_flags |= EWISE_FLAT | (scalar_a ? EWISE_SCALAR_A : 0);
+    params.shape0 = static_cast<int>(output->shape[0]);
+    params.a_row_stride = element_stride(left, 1);
+    params.b_row_stride = element_stride(right, 1);
+    params.out_row_stride = element_stride(*output, 1);
+    params.a_offset = element_offset(left);
+    params.b_offset = element_offset(right);
+    params.out_offset = element_offset(*output);
+    for (int dimension = 0; dimension < 4; ++dimension) {
+        params.shape[dimension] =
+            static_cast<int>(output->shape[dimension]);
+        params.a_stride[dimension] =
+            left.shape[dimension] == 1 && output->shape[dimension] != 1
+                ? 0
+                : element_stride(left, dimension);
+        params.b_stride[dimension] =
+            right.shape[dimension] == 1 && output->shape[dimension] != 1
+                ? 0
+                : element_stride(right, dimension);
+        params.out_stride[dimension] =
+            element_stride(*output, dimension);
+    }
+    id<MTLComputePipelineState> pipeline = pipelines_->pipeline(kernel);
+    if(!pipeline)return false;
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:buffer_of(&left) offset:0 atIndex:0];
+    [encoder setBuffer:buffer_of(&right) offset:0 atIndex:1];
+    [encoder setBuffer:buffer_of(output) offset:0 atIndex:2];
+    [encoder setBytes:&params length:sizeof(params) atIndex:3];
+    if(activation>=0)[encoder setBytes:&activation length:sizeof(activation) atIndex:4];
+    dispatch_1d(encoder, pipeline, params.n);
+    return true;
+}
+
+bool MetalElementwiseOps::dispatch_mul_activation(const GraphNode& activation,
+    const std::vector<const Tensor*>& inputs,Tensor* output,id<MTLComputeCommandEncoder> encoder) const {
+    if((activation.op_type!=OpType::SILU && activation.op_type!=OpType::SIGMOID &&
+        activation.op_type!=OpType::SIGMOID_EXACT) || inputs.size()!=2 || !inputs[0] || !inputs[1] ||
+        !output || output->prec!=Precision::FP32 || !output->device.buffer || !output->is_contiguous())return false;
+    for(const Tensor* x:inputs) {
+        if(x->prec!=Precision::FP32 || !x->device.buffer || x->device.buffer==output->device.buffer)return false;
+        for(int d=0;d<4;++d)if(x->shape[d]!=1 && x->shape[d]!=output->shape[d])return false;
+    }
+    return dispatch_binary(inputs,output,encoder,"mul_activation_f32",activation.op_type==OpType::SILU?1:0);
+}
+
 bool MetalElementwiseOps::dispatch(
         const GraphNode& node, const std::vector<const Tensor*>& inputs,
         Tensor* output, id<MTLComputeCommandEncoder> encoder) const {
@@ -68,54 +129,12 @@ bool MetalElementwiseOps::dispatch(
     case OpType::ADD:
     case OpType::MUL:
     case OpType::SIGMOID_MUL: {
-        const Tensor& left = *inputs[0];
-        const Tensor& right = *inputs[1];
-        EwiseParams params{};
-        params.n = static_cast<int>(output->nelements());
-        const bool scalar_a = left.nelements() == 1;
-        const bool scalar_b = right.nelements() == 1;
-        params.index_flags = scalar_b ? EWISE_SCALAR_B : 0;
-        const auto flat_input = [&](const Tensor& t, bool scalar) {
-            return scalar || (t.is_contiguous() &&
-                std::equal(t.shape, t.shape + 4, output->shape));
-        };
-        if (output->is_contiguous() && flat_input(left, scalar_a) &&
-            flat_input(right, scalar_b))
-            params.index_flags |= EWISE_FLAT | (scalar_a ? EWISE_SCALAR_A : 0);
-        params.shape0 = static_cast<int>(output->shape[0]);
-        params.a_row_stride = element_stride(left, 1);
-        params.b_row_stride = element_stride(right, 1);
-        params.out_row_stride = element_stride(*output, 1);
-        params.a_offset = element_offset(left);
-        params.b_offset = element_offset(right);
-        params.out_offset = element_offset(*output);
-        for (int dimension = 0; dimension < 4; ++dimension) {
-            params.shape[dimension] =
-                static_cast<int>(output->shape[dimension]);
-            params.a_stride[dimension] =
-                left.shape[dimension] == 1 && output->shape[dimension] != 1
-                    ? 0
-                    : element_stride(left, dimension);
-            params.b_stride[dimension] =
-                right.shape[dimension] == 1 && output->shape[dimension] != 1
-                    ? 0
-                    : element_stride(right, dimension);
-            params.out_stride[dimension] =
-                element_stride(*output, dimension);
-        }
         const char* kernel = node.op_type == OpType::ADD
             ? "add_f32"
             : node.op_type == OpType::MUL
                 ? "mul_f32"
                 : "sigmoid_mul_f32";
-        id<MTLComputePipelineState> pipeline = pipelines_->pipeline(kernel);
-        [encoder setComputePipelineState:pipeline];
-        [encoder setBuffer:buffer_of(&left) offset:0 atIndex:0];
-        [encoder setBuffer:buffer_of(&right) offset:0 atIndex:1];
-        [encoder setBuffer:buffer_of(output) offset:0 atIndex:2];
-        [encoder setBytes:&params length:sizeof(params) atIndex:3];
-        dispatch_1d(encoder, pipeline, params.n);
-        return true;
+        return dispatch_binary(inputs,output,encoder,kernel);
     }
 
     case OpType::SILU: {

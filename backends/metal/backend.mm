@@ -535,7 +535,8 @@ void MetalBackend::finish_dispatch(const std::string& profile_label,bool encoded
 }
 
 bool MetalBackend::supports_prefix_fusion(OpType producer) const {
-    return producer==OpType::MATMUL || producer==OpType::SIGMOID || producer==OpType::GR_INJECT;
+    return producer==OpType::MATMUL || producer==OpType::MUL ||
+        producer==OpType::SIGMOID || producer==OpType::GR_INJECT;
 }
 
 bool MetalBackend::supports_sigmoid_gr_reduce_fusion() const {
@@ -549,6 +550,15 @@ bool MetalBackend::dispatch_sigmoid_gr_reduce(const GraphNode& node,
     if(!impl_->elementwise_ops->dispatch_sigmoid_gr_reduce(node,inputs,output,
         impl_->commands->ensure_encoder()))return false;
     finish_dispatch("SIGMOID_GR_REDUCE",true);return true;
+}
+
+bool MetalBackend::dispatch_mul_activation(const GraphNode& mul,const GraphNode& activation,
+    const std::vector<const Tensor*>& inputs,Tensor* output,ThreadPool*) {
+    if(!available() || !impl_->elementwise_ops || mul.op_type!=OpType::MUL)return false;
+    MetalCommandContext::ScheduleScope scope(impl_->commands.get(),"MUL_ACTIVATION");
+    if(!impl_->elementwise_ops->dispatch_mul_activation(activation,inputs,output,
+        impl_->commands->ensure_encoder()))return false;
+    finish_dispatch("MUL_ACTIVATION",true);return true;
 }
 
 bool MetalBackend::dispatch_matmul_pair(const GraphNode& first,const GraphNode& second,

@@ -190,6 +190,22 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
             &ctx.graph->runtime.tensors[reduce.inputs[0]],
             &ctx.graph->runtime.tensors[sigmoid.inputs[0]]};
     }
+    ctx.mul_activation_producers.clear();ctx.mul_activation_release_queue.clear();
+    if(ctx.backend && ctx.backend->supports_mul_activation_fusion()) {
+        ctx.mul_activation_producers.assign(N,-1);ctx.mul_activation_release_queue.resize(N);
+        for(size_t c=1;c<N;++c) {
+            const auto& mul=nodes[c-1];const auto& act=nodes[c];
+            if(mul.op_type!=OpType::MUL || mul.inputs.size()!=2 || mul.out_prec!=Precision::FP32 ||
+               (act.op_type!=OpType::SILU && act.op_type!=OpType::SIGMOID && act.op_type!=OpType::SIGMOID_EXACT) ||
+               act.inputs.size()!=1 || act.inputs[0]!=mul.id || act.out_prec!=Precision::FP32 ||
+               mul.id>=consumers.size() || consumers[mul.id]!=1 ||
+               std::find(ctx.graph->graph_outputs.begin(),ctx.graph->graph_outputs.end(),mul.id)!=ctx.graph->graph_outputs.end() ||
+               (c+1<N && ctx.sigmoid_gr_reduce_producers[c+1]==int32_t(c)))continue;
+            bool same=true;for(int d=0;d<4;++d)same &= mul.out_shape[d]==act.out_shape[d] &&
+                mul.dim_expr[d].kind==act.dim_expr[d].kind && mul.dim_expr[d].coeff==act.dim_expr[d].coeff;
+            if(same)ctx.mul_activation_producers[c]=static_cast<int32_t>(c-1);
+        }
+    }
     ctx.hc_up_reduce_producers.assign(N,-1);
     ctx.hc_up_reduce_consumers.assign(N,-1);
     ctx.hc_up_reduce_inputs.assign(N,{});
@@ -382,6 +398,12 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
         std::sort(fused.begin(), fused.end());
         fused.erase(std::unique(fused.begin(), fused.end()), fused.end());
     }
+    for(size_t c=1;c<ctx.mul_activation_producers.size();++c) {
+        const int32_t p=ctx.mul_activation_producers[c];if(p<0)continue;
+        auto& fused=ctx.mul_activation_release_queue[c];fused=ctx.release_queue[p];
+        fused.insert(fused.end(),ctx.release_queue[c].begin(),ctx.release_queue[c].end());
+        std::sort(fused.begin(),fused.end());fused.erase(std::unique(fused.begin(),fused.end()),fused.end());
+    }
     for(size_t c=2;c<N;++c){
         const int32_t p=ctx.hc_up_reduce_producers[c];if(p<0)continue;
         auto& fused=ctx.hc_up_reduce_release_queue[c];
@@ -536,6 +558,12 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
         !mollm_trace::enabled() && !getenv("MOLLM_DUMP_NODES") &&
         ctx.sigmoid_gr_reduce_producers.size() == nodes.size();
+    const bool mul_activation_enabled=ctx.backend->supports_mul_activation_fusion() &&
+        (fusion_range || (!segmented && ctx.backend->supports_prefix_fusion(OpType::MUL))) &&
+        !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
+        !mollm_trace::enabled() && !getenv("MOLLM_DUMP_NODES") &&
+        ctx.mul_activation_producers.size()==nodes.size();
+    int32_t pending_mul=-1;
     int32_t pending_sigmoid = -1;
     const bool hc_up_enabled=ctx.backend->supports_hc_up_reduce_fusion()&&
         (fusion_range || (!segmented && ctx.backend->supports_prefix_fusion(OpType::MATMUL)))&&
@@ -736,6 +764,11 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             within_segment(int(i + 1)) &&
             ctx.sigmoid_gr_reduce_producers[i + 1] == static_cast<int32_t>(i) &&
             out.shape[1] >= ctx.backend->fusion_min_rows(OpType::SIGMOID));
+        const bool mul_activation_consumer=pending_mul>=0 &&
+            ctx.mul_activation_producers[i]==pending_mul;
+        const bool defer_mul=mul_activation_enabled && i+1<nodes.size() &&
+            within_segment(int(i+1)) && ctx.mul_activation_producers[i+1]==int32_t(i) &&
+            out.shape[1]>=ctx.backend->fusion_min_rows(OpType::MUL);
         const bool inject_rms_consumer = pending_inject >= 0 &&
             ctx.gr_inject_rms_producers[i] == pending_inject;
         const bool defer_inject = inject_rms_enabled &&
@@ -812,7 +845,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         }
 
         // allocate output if needed
-        if (out.data == nullptr && !defer_sigmoid && !defer_up) {
+        if (out.data == nullptr && !defer_sigmoid && !defer_up && !defer_mul) {
             size_t nbytes = out.nbytes();
             bool needs_allocation = true;
             if (node.op_type == OpType::PERMUTE || node.op_type == OpType::SLICE) {
@@ -868,7 +901,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // liveness bookkeeping as fake compute work.
         const uint64_t trace_start = mollm_trace::now_ns();
         if (static_cast<int>(i) != materialized_moe &&
-            !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_inject && !defer_moe) {
+            !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_mul && !defer_inject && !defer_moe) {
             bool delegated = false;
             const int32_t partner=matmul_pair_enabled?ctx.matmul_pair_consumers[i]:-1;
             if(partner>=0 && within_segment(partner) && inputs.size()==2 && inputs[0] &&
@@ -885,6 +918,18 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
                     delegated=ctx.backend->dispatch_matmul_pair(node,other,inputs,
                         ctx.resolved_inputs[partner],&out,&other_out,ctx.thread_pool);
                     if(delegated)paired_done[partner]=1;
+                }
+            }
+            if(mul_activation_consumer) {
+                delegated=ctx.backend->dispatch_mul_activation(nodes[pending_mul],node,
+                    ctx.resolved_inputs[pending_mul],&out,ctx.thread_pool);
+                if(!delegated && !ctx.backend->dispatch_failed()) {
+                    auto& product=tensors[nodes[pending_mul].id];
+                    if(!product.data && product.nbytes()>0 &&
+                       !ctx.backend->alloc_output(product,product.nbytes(),pool)) {
+                        ctx.execution_failed=true;return;
+                    }
+                    ctx.backend->dispatch(nodes[pending_mul],ctx.resolved_inputs[pending_mul],&product,ctx.thread_pool);
                 }
             }
             if(hc_up_consumer){
@@ -1155,12 +1200,13 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // Release completed tensors. Classify borrowed views before mutating
         // any producer in this release batch; a producer and its view can have
         // the same last-use node.
-        const auto& rels = reuse_workspace || defer_sigmoid || defer_up || defer_inject || defer_moe ||
+        const auto& rels = reuse_workspace || defer_sigmoid || defer_up || defer_mul || defer_inject || defer_moe ||
             (pending_moe>=0&&!inject_rms_consumer) ? empty_release_batch :
             (hc_up_consumer ? ctx.hc_up_reduce_release_queue[i] :
              inject_rms_consumer&&pending_moe>=0 ? ctx.moe_gr_inject_rms_release_queue[i] :
              inject_rms_consumer ? ctx.gr_inject_rms_release_queue[i] :
-             fused_consumer ? ctx.sigmoid_gr_reduce_release_queue[i] : ctx.release_queue[i]);
+             fused_consumer ? ctx.sigmoid_gr_reduce_release_queue[i] :
+             mul_activation_consumer ? ctx.mul_activation_release_queue[i] : ctx.release_queue[i]);
         std::vector<uint8_t> rel_borrowed(rels.size(), 0);
         for (size_t r = 0; r < rels.size(); r++) {
             uint32_t rel_id = rels[r];
@@ -1218,6 +1264,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             }
         }
 
+        if(defer_mul)pending_mul=static_cast<int32_t>(i);
+        else if(mul_activation_consumer)pending_mul=-1;
         if (defer_sigmoid) pending_sigmoid = static_cast<int32_t>(i);
         else if (fused_consumer) pending_sigmoid = -1;
         if(defer_up)pending_up=static_cast<int32_t>(i);

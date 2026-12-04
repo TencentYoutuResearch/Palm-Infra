@@ -4,6 +4,32 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Adjacent multiply/activation fusion
+
+The generic executor can defer a single-use, unexposed FP32 MUL into an
+adjacent SiLU, Sigmoid or SigmoidExact. Metal evaluates both in one dispatch,
+using the existing binary broadcast/stride indexing and preserving the division
+form of the activation. There is no intermediate buffer or model-specific
+selection. Existing sigmoid/gated-residual reduction fusion takes priority.
+Unsupported layouts fall back to the original two operators; diagnostic paths
+retain individual dispatches. Prefix and opted-in segment execution require
+both nodes inside the executed range. No new environment switch is introduced.
+The shared binary dispatch helper replaces duplicated parameter setup.
+
+On the same M5 Pro resident package and pp32/tg64 protocol, ABBA and BAAB
+measured median decode **60.995 → 61.950 tok/s (+1.57%)** and
+**61.245 → 61.850 tok/s (+0.99%)**. Combined medians were
+61.240 → 61.920 tok/s (+1.11%). Prefill moved in opposite directions across
+the rounds; no prefill gain is claimed. All 24 generated sequences match.
+Independent GPU comparisons cover 32 primitive cases; native backend tests
+also compare full output-buffer bits for broadcast, strided inputs, offsets
+and canaries. CPU mock tests exercise 21 lifecycle modes with three
+activations and three passes, plus overlapping-fusion priority.
+All 105 CTests pass; fixed-target loss CSVs for 105 and 467 targets are
+byte-identical to the preceding implementation. Raw logs and matched
+binaries/libraries are in
+`bench-results/metal-mul-activation/` in the local workspace.
+
 ## SIMD softmax/top-k routing
 
 The generic NVFP4 MoE route kernel uses one 32-lane SIMD group per token,

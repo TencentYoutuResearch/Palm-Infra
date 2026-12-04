@@ -165,6 +165,11 @@ public:
     // Prefix execution may defer a producer only when its consumer is inside
     // the executed prefix. Opt-in keeps existing backends unchanged.
     virtual bool supports_prefix_fusion(OpType) const { return false; }
+    // Optional adjacent MUL -> SiLU/Sigmoid, with an unexposed single-use
+    // intermediate. Inputs are the original MUL operands. False is untouched.
+    virtual bool supports_mul_activation_fusion() const { return false; }
+    virtual bool dispatch_mul_activation(const GraphNode&,const GraphNode&,
+        const std::vector<const Tensor*>&,Tensor*,ThreadPool*) { return false; }
     // Optional single-row pure projections sharing one input. Outputs are independently
     // allocated by the executor. False must leave every graph tensor untouched.
     virtual bool supports_matmul_pair_fusion() const { return false; }

@@ -228,6 +228,35 @@ int main(int argc,char** argv) {
         bool padding=true;for(int row=0;row<m;++row)for(int col:{0,1,n+2,n+3})padding &= ca.ptr<float>()[row*(n+4)+col]==12345.0f;
         check(padding,"FP32 matrix tails leave output padding untouched");
     }
+    for(OpType activation:{OpType::SILU,OpType::SIGMOID,OpType::SIGMOID_EXACT})
+    for(int layout:{0,1,2,3,4}) {
+        constexpr int width=17,rows=3,heads=2,capacity=1024;
+        Tensor aa=dev(b,Precision::FP32,capacity),bb=dev(b,Precision::FP32,capacity),cc=dev(b,Precision::FP32,capacity);
+        for(int j=0;j<capacity;++j){aa.ptr<float>()[j]=std::sin(j*.17f)*7.3f;bb.ptr<float>()[j]=float(j%131-65)*.0317f;cc.ptr<float>()[j]=12345.f;}
+        aa.ptr<float>()[4]=1.731f;aa.ptr<float>()[5]=-0.f;bb.ptr<float>()[8]=-.317f;
+        auto view=[&](Tensor t,int offset,int w,int r,int h){t.shape[0]=w;t.shape[1]=r;t.shape[2]=h;t.compute_strides();t.device.offset=offset*4;t.data=t.ptr<float>()+offset;return t;};
+        Tensor x=view(aa,4,layout==1?1:width,layout==1?1:rows,layout==1?1:heads);
+        Tensor y=view(bb,8,layout==2?1:width,layout==2||layout==3?1:rows,layout==2?1:heads);
+        if(layout==4){x.stride[0]=8;x.stride[1]=(2*width+5)*4;x.stride[2]=rows*x.stride[1];x.stride[3]=heads*x.stride[2];}
+        Tensor out=view(cc,12,width,rows,heads),product=dev(b,Precision::FP32,width,rows*heads);
+        product.shape[1]=rows;product.shape[2]=heads;product.compute_strides();
+        run(b,OpType::MUL,{&x,&y},product);run(b,activation,{&product},out);
+        std::vector<float> expected(cc.ptr<float>(),cc.ptr<float>()+capacity);
+        std::fill_n(cc.ptr<float>(),capacity,12345.f);
+        GraphNode mul,act;mul.op_type=OpType::MUL;act.op_type=activation;
+        b.begin_execution();b.begin_graph();bool accepted=b.dispatch_mul_activation(mul,act,{&x,&y},&out,nullptr);b.end_graph();
+        check(accepted&&!b.dispatch_failed(),"native MUL activation fusion accepted");
+        check(std::memcmp(cc.data,expected.data(),capacity*4)==0,"MUL activation preserves strided/broadcast/output canary bits");
+        if(activation==OpType::SILU&&layout==0) {
+            std::fill_n(cc.ptr<float>(),capacity,12345.f);
+            Tensor incompatible=x;incompatible.shape[0]=width+1;
+            Tensor alias=out;alias.device.buffer=x.device.buffer;
+            b.begin_execution();b.begin_graph();
+            check(!b.dispatch_mul_activation(mul,act,{&incompatible,&y},&out,nullptr),"incompatible broadcast rejects fusion");
+            check(!b.dispatch_mul_activation(mul,act,{&x,&y},&alias,nullptr),"input/output alias rejects fusion");
+            b.end_graph();check(std::all_of(cc.ptr<float>(),cc.ptr<float>()+capacity,[](float v){return v==12345.f;}),"rejected pointwise fusion leaves output untouched");
+        }
+    }
     // Two canonical W4 projections share activations, preserving both output bits.
     for(int k:{1024,8192})for(int wide:{128,255})for(int narrow:{1,4})
     for(int group_index:{0,1,2})for(bool reverse:{false,true}) {
