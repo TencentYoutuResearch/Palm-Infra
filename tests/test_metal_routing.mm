@@ -2,6 +2,8 @@
 // exceptional logits. A CPU exp oracle cannot establish bitwise compatibility.
 #import <Metal/Metal.h>
 #include "kernels/metal/metal_common.h"
+#include <algorithm>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -87,5 +89,40 @@ int main() {@autoreleasepool {
         ++cases;
     }}
     std::printf("PASS %d routing cases: bit-identical IDs and weights\n",cases);
+    auto bucket=[device newComputePipelineStateWithFunction:
+        [libraries[1] newFunctionWithName:@"moe_bucket_routes_small"] error:&error];
+    if(!bucket){NSLog(@"%@",error);return 1;}
+    int bucket_cases=0;
+    for(int rows:{1,3,16,32})for(int top:{1,2,8,10,16})for(int pattern=0;pattern<4;++pattern) {@autoreleasepool {
+        const int n=rows*top;MoeFfnParams p{};p.rows=rows;p.top_k=top;
+        auto ids=[device newBufferWithLength:(n+8)*4 options:MTLResourceStorageModeShared];
+        auto input=static_cast<int*>(ids.contents)+4;
+        for(int i=0;i<n;++i)input[i]=pattern==0?(i*37+11)%256:pattern==1?7:pattern==2?i/8:(n-i)/8;
+        id<MTLBuffer> outputs[3];
+        for(int j=0;j<3;++j){outputs[j]=[device newBufferWithLength:(n+8)*4 options:MTLResourceStorageModeShared];
+            std::fill_n(static_cast<int*>(outputs[j].contents),n+8,-12345);}
+        auto command=[queue commandBuffer];auto encoder=[command computeCommandEncoder];
+        [encoder setComputePipelineState:bucket];[encoder setBuffer:ids offset:16 atIndex:0];
+        for(int j=0;j<3;++j)[encoder setBuffer:outputs[j] offset:16 atIndex:j+1];
+        [encoder setBytes:&p length:sizeof(p) atIndex:7];
+        [encoder dispatchThreadgroups:MTLSizeMake((n*32+127)/128,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [encoder endEncoding];[command commit];[command waitUntilCompleted];
+        if(command.error){NSLog(@"%@",command.error);return 1;}
+        std::vector<int> order(n);for(int i=0;i<n;++i)order[i]=i;
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return input[a]<input[b];});
+        for(int j=0;j<3;++j)for(int i=0;i<n+8;++i) {
+            int expected=-12345;
+            if(i>=4 && i<n+4) {
+                const int rank=i-4;
+                expected=j==0?input[order[rank]]:j==1?order[rank]:
+                    int(std::find(order.begin(),order.end(),rank)-order.begin());
+            }
+            if(static_cast<int*>(outputs[j].contents)[i]!=expected) {
+                std::fprintf(stderr,"bucket mismatch: rows=%d top=%d pattern=%d output=%d index=%d\n",rows,top,pattern,j,i);return 1;
+            }
+        }
+        ++bucket_cases;
+    }}
+    std::printf("PASS %d bucket cases: CPU stable order, inverse and offset canaries\n",bucket_cases);
     return 0;
 }}

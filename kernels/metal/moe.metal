@@ -3360,10 +3360,14 @@ kernel void moe_add_shared_bf16(device const float* x [[buffer(0)]],device const
 kernel void moe_bucket_routes_small(device const int* ids [[buffer(0)]],
     device int* sorted_ids [[buffer(1)]],device int* slots [[buffer(2)]],
     device int* inverse [[buffer(3)]],constant MoeFfnParams& p [[buffer(7)]],
-    uint i [[thread_position_in_grid]]) {
+    uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    // A whole SIMD group owns each stable rank; the tail exit is uniform.
+    uint i=gid/32;
     int count=p.rows*p.top_k;if(i>=uint(count))return;
     int expert=ids[i],rank=0;
-    for(int j=0;j<count;++j)rank+=ids[j]<expert || (ids[j]==expert && j<int(i));
+    for(int j=lane;j<count;j+=32)rank+=ids[j]<expert || (ids[j]==expert && j<int(i));
+    rank=simd_sum(rank);
+    if(lane)return;
     sorted_ids[rank]=expert;slots[rank]=i;inverse[i]=rank;
 }
 kernel void moe_reduce_bucketed_bf16(device const float* selected [[buffer(0)]],

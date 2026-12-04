@@ -244,7 +244,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         if(tokens>1) {
             sorted_ids=temporary(top,tokens,Precision::INT32);
             inverse=temporary(selections,1,Precision::INT32);
-            launch("moe_bucket_routes_small",{&ids,&sorted_ids,&routes,&inverse},&p,sizeof(p),selections);
+            launch("moe_bucket_routes_small",{&ids,&sorted_ids,&routes,&inverse},&p,sizeof(p),selections*32);
             projection_ids=&sorted_ids;
         } else for(int rank=0;rank<selections;++rank)routes.ptr<int>()[rank]=rank;
         auto selected=[&](id<MTLBuffer> table,const Tensor& x,Tensor& y,int n,int k,bool packed,int repeat,bool gather_input,bool short_vectors,bool adaptive=false) {

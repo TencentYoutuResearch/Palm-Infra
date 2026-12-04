@@ -4,6 +4,37 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## SIMD stable route buckets
+
+The small resident-batch bucket kernel now assigns one 32-lane SIMD group to
+each route's stable rank. Lanes count disjoint source-route ranges and an exact
+integer SIMD sum combines the counts. Only lane zero writes the sorted expert,
+original slot and inverse mapping. The tail check is uniform within each SIMD
+group; stable ordering still uses `(expert ID, original slot)`, so subsequent
+floating-point expert accumulation keeps its previous order. The host launches
+32 threads per route through the existing kernel. The previous scalar scan is
+replaced, without another pipeline or environment switch.
+
+On M5 Pro, seven alternating primitive batches measured 256 routes at
+9.811 → 1.936 microseconds (-80.3% latency), and 512 routes at
+19.051 → 2.745 microseconds (-85.6%). The earlier four-at-a-time comparison
+prototype was slower than this SIMD layout and is not part of production.
+The native routing test checks 80 independent CPU stable-sort cases, including
+partial threadgroups, duplicate IDs, ascending/descending ties, input/output
+buffer offsets and both output canaries. Existing serial-GPU softmax/top-k
+checks remain in place.
+
+In the resident 35B package, pp256/tg16 ABBA and BAAB measured prefill
+**272.385 → 273.020 tok/s (+0.23%)** and
+**272.235 → 273.020 tok/s (+0.29%)**. pp32/tg64 measured +0.01% and +0.37%;
+no decode gain is claimed. Both protocols use the engine's default 32-token
+prefill chunks. This is a large primitive speedup with a small end-to-end
+impact. All 48 generated sequences match their respective baseline protocol. All 105
+CTests pass, and the 105/467-target loss CSVs are byte-identical to the
+preceding implementation.
+Local raw logs, CPU oracle checks and matched binaries/libraries are in
+`bench-results/metal-route-rank-simd/`.
+
 ## Incremental addressing in NVFP4 projections
 
 The shared native down/reduce kernel computes each SIMD lane's weight and scale
