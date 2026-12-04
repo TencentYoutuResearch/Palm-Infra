@@ -92,6 +92,8 @@ struct ExecContext {
     std::vector<int> next_moe_target;
     std::vector<MoePredictionTarget> moe_prediction_targets;
     int first_hash_target = -1;
+    // Optional early materialization of pure projections sharing one input.
+    std::vector<int32_t> matmul_pair_consumers;
     // Runtime-only adjacent gate fusion plan. Serialized graph/IDs unchanged.
     std::vector<int32_t> sigmoid_gr_reduce_producers;
     std::vector<std::vector<const Tensor*>> sigmoid_gr_reduce_inputs;

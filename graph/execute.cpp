@@ -7,6 +7,7 @@
 #include "core/tensor.h"
 #include "runtime/trace.h"
 #include <algorithm>
+#include <unordered_set>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -113,6 +114,41 @@ static void submit_hash_route(const MoePredictionTarget& target, bool demand_pri
         target.num_experts, target.top_k, demand_priority);
 }
 
+// Bound the scheduling window and never cross an unknown/stateful operation.
+static bool projection_pair_pure(OpType op) {
+    switch(op) {
+    case OpType::INPUT: case OpType::CONSTANT: case OpType::MATMUL:
+    case OpType::ADD: case OpType::MUL: case OpType::SILU: case OpType::SIGMOID:
+    case OpType::RMS_NORM: case OpType::GROUP_RMS_NORM: case OpType::GR_REDUCE:
+    case OpType::RESHAPE: case OpType::SLICE: case OpType::PERMUTE: case OpType::CONTIGUOUS:
+        return true;
+    default:return false;
+    }
+}
+
+static std::vector<int32_t> projection_pairs(const Graph& graph,
+        const std::vector<int32_t>& up_reduce) {
+    const auto& nodes=graph.nodes;
+    std::unordered_set<uint32_t> constants;
+    for(const auto& node:nodes)if(node.op_type==OpType::CONSTANT)constants.insert(node.id);
+    std::vector<int32_t> pairs(nodes.size(),-1);std::vector<uint8_t> claimed(nodes.size(),0);
+    auto eligible=[&](size_t i) {
+        const auto& node=nodes[i];
+        return !claimed[i] && (i>=up_reduce.size() || up_reduce[i]<0) &&
+            node.op_type==OpType::MATMUL && node.out_prec==Precision::FP32 &&
+            node.inputs.size()==2 && constants.count(node.inputs[1]);
+    };
+    for(size_t p=0;p<nodes.size();++p) {
+        if(!eligible(p))continue;
+        for(size_t c=p+1;c<nodes.size() && c<=p+32;++c) {
+            if(!projection_pair_pure(nodes[c].op_type))break;
+            if(!eligible(c) || nodes[p].inputs[0]!=nodes[c].inputs[0])continue;
+            pairs[p]=static_cast<int32_t>(c);claimed[p]=claimed[c]=1;break;
+        }
+    }
+    return pairs;
+}
+
 void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     auto& nodes = ctx.graph->nodes;
     const size_t N = nodes.size();
@@ -168,6 +204,9 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
         ctx.hc_up_reduce_inputs[c]={&ctx.graph->runtime.tensors[nodes[c].inputs[0]],
             &ctx.graph->runtime.tensors[up->inputs[0]],&ctx.graph->runtime.tensors[up->inputs[1]]};
     }
+    ctx.matmul_pair_consumers.clear();
+    if(ctx.backend && ctx.backend->supports_matmul_pair_fusion())
+        ctx.matmul_pair_consumers=projection_pairs(*ctx.graph,ctx.hc_up_reduce_consumers);
     ctx.gr_inject_rms_producers.assign(N, -1);
     ctx.gr_inject_rms_consumers.assign(N, -1);
     ctx.gr_inject_rms_inputs.assign(N, {});
@@ -503,6 +542,13 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         !ctx.profile_enabled&&!ctx.emulate_bf16_activations&&
         !mollm_trace::enabled()&&!getenv("MOLLM_DUMP_NODES")&&
         ctx.hc_up_reduce_consumers.size()==nodes.size();
+    const bool matmul_pair_enabled=ctx.backend->supports_matmul_pair_fusion() &&
+        !ctx.matmul_backend && !ctx.moe_backend &&
+        (fusion_range || (!segmented && ctx.backend->supports_prefix_fusion(OpType::MATMUL))) &&
+        !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
+        !mollm_trace::enabled() && !getenv("MOLLM_DUMP_NODES") &&
+        ctx.matmul_pair_consumers.size()==nodes.size();
+    std::vector<uint8_t> paired_done(matmul_pair_enabled?nodes.size():0,0);
     int32_t pending_up=-1;
     const bool inject_rms_enabled = ctx.backend->supports_gr_inject_rms_fusion() &&
         (fusion_range || (!segmented && ctx.backend->supports_prefix_fusion(OpType::GR_INJECT))) && !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
@@ -822,8 +868,25 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // liveness bookkeeping as fake compute work.
         const uint64_t trace_start = mollm_trace::now_ns();
         if (static_cast<int>(i) != materialized_moe &&
-            !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_inject && !defer_moe) {
+            !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_inject && !defer_moe) {
             bool delegated = false;
+            const int32_t partner=matmul_pair_enabled?ctx.matmul_pair_consumers[i]:-1;
+            if(partner>=0 && within_segment(partner) && inputs.size()==2 && inputs[0] &&
+               inputs[0]->shape[1]==1 && inputs[0]->shape[2]==1 && inputs[0]->shape[3]==1) {
+                const auto& other=nodes[partner];auto& other_out=tensors[other.id];
+                for(int d=0;d<4;++d)
+                    other_out.shape[d]=eval_dim(other.dim_expr[d],other.out_shape[d],seq_val,ctx.runtime_batch);
+                other_out.prec=other.out_prec;other_out.compute_strides();
+                // Early allocation is optional: a later allocation may succeed
+                // after intervening temporaries reach their original last use.
+                const bool ready=other_out.data || (other_out.nbytes()>0 &&
+                    ctx.backend->alloc_output(other_out,other_out.nbytes(),pool));
+                if(ready) {
+                    delegated=ctx.backend->dispatch_matmul_pair(node,other,inputs,
+                        ctx.resolved_inputs[partner],&out,&other_out,ctx.thread_pool);
+                    if(delegated)paired_done[partner]=1;
+                }
+            }
             if(hc_up_consumer){
                 delegated=ctx.backend->dispatch_hc_up_reduce(nodes[pending_up],node,
                     ctx.hc_up_reduce_inputs[i],&out,ctx.thread_pool);

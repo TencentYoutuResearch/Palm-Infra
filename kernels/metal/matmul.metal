@@ -2202,25 +2202,17 @@ kernel void gemv_w8_small_m_f32a_i8b_f32c(
 constant int FC_GEMV_W4_NR0 [[function_constant(6)]];
 constant bool FC_GEMV_W4_HAS_NR0 =
     is_function_constant_defined(FC_GEMV_W4_NR0);
-kernel void gemv_w4_f32a_i4b_f32c(
-    device const float*    A      [[buffer(0)]],
-    device const uint8_t*  B      [[buffer(1)]],
-    device float*          C      [[buffer(2)]],
-    device const float*    SCALES [[buffer(4)]],
-    constant MatmulW8Params& p    [[buffer(3)]],
-    uint  tgx                     [[threadgroup_position_in_grid]],
-    ushort lane                   [[thread_index_in_simdgroup]],
-    ushort sgitg                  [[simdgroup_index_in_threadgroup]],
-    ushort nsg                    [[simdgroups_per_threadgroup]])
-{
-    const short NR0 =
-        FC_GEMV_W4_HAS_NR0 ? (short)FC_GEMV_W4_NR0 : (short)2;
+template<int Rows>
+__attribute__((always_inline)) inline void gemv_w4_rows(
+    device const float* A,device const uint8_t* B,device float* C,
+    device const float* SCALES,constant MatmulW8Params& p,
+    int r0,short runtime_rows,ushort lane) {
+    const short NR0 = Rows ? short(Rows) : runtime_rows;
     const short NR0MAX = 8, NW = 32;
     device const float* a = A + p.a_offset;
     // Match llama.cpp's row-parallel scheduling: every SIMD group owns an
     // independent NR0-row tile and scans the full K dimension. This avoids
     // cross-SIMD reductions/barriers and exposes NSG*NR0 rows per threadgroup.
-    const int r0 = ((int)tgx * (int)nsg + (int)sgitg) * NR0;
     if(r0>=p.N)return;
     const int gpr = p.groups_per_row, gs = p.group_size;
     const uint row_bytes = (uint)p.K / 2;   // K/2 bytes per weight row
@@ -2321,6 +2313,34 @@ kernel void gemv_w4_f32a_i4b_f32c(
         if (lane==0 && r0+r < p.N) C[p.c_offset + r0+r] = apply_activation_at(
             tot, p.activation, r0+r, p.act_n_begin, p.act_n_len);
     }
+}
+kernel void gemv_w4_f32a_i4b_f32c(
+    device const float*    A      [[buffer(0)]],
+    device const uint8_t*  B      [[buffer(1)]],
+    device float*          C      [[buffer(2)]],
+    device const float*    SCALES [[buffer(4)]],
+    constant MatmulW8Params& p    [[buffer(3)]],
+    uint  tgx                     [[threadgroup_position_in_grid]],
+    ushort lane                   [[thread_index_in_simdgroup]],
+    ushort sgitg                  [[simdgroup_index_in_threadgroup]],
+    ushort nsg                    [[simdgroups_per_threadgroup]])
+{
+    const short rows=FC_GEMV_W4_HAS_NR0?short(FC_GEMV_W4_NR0):short(2);
+    gemv_w4_rows<0>(A,B,C,SCALES,p,(int(tgx)*int(nsg)+int(sgitg))*rows,rows,lane);
+}
+
+kernel void gemv_w4_pair(
+    device const float* A [[buffer(0)]],device const uint8_t* B0 [[buffer(1)]],
+    device float* C0 [[buffer(2)]],constant MatmulW8Params* params [[buffer(3)]],
+    device const float* S0 [[buffer(4)]],device const uint8_t* B1 [[buffer(5)]],
+    device float* C1 [[buffer(6)]],device const float* S1 [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],ushort nsg [[simdgroups_per_threadgroup]]) {
+    int row=int(group)*int(nsg)+int(sg);
+    bool second=row>=params[0].N;
+    constant MatmulW8Params& p=second?params[1]:params[0];
+    gemv_w4_rows<1>(A,second?B1:B0,second?C1:C0,second?S1:S0,p,
+        row-(second?params[0].N:0),1,lane);
 }
 
 // Small-M W4 projection for incremental prefill/speculative verification.

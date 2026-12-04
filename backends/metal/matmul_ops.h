@@ -23,6 +23,10 @@ public:
                 id<MTLComputeCommandEncoder> encoder, bool has_tensor,
                 std::string &profile_label) const;
 
+  bool dispatch_pair(const GraphNode&, const GraphNode&,
+      const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
+      Tensor*, Tensor*, id<MTLComputeCommandEncoder>) const;
+
   bool dispatch_project_reduce(const GraphNode&, const GraphNode&,
       const std::vector<const Tensor*>&, Tensor*, id<MTLComputeCommandEncoder>) const;
 

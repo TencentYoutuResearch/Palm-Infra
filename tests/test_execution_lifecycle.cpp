@@ -175,6 +175,114 @@ void test_hc_up_lifecycle(){
     std::printf("HC triple execution lifecycle: 29 modes x3 passes; backend row capability, in-segment fusion/boundary fallback, mock only\n");
 }
 
+class ProjectionPairCPU : public CPUBackend {
+public:
+    bool enabled=true,reject=false,prefix=true,stateful=false,fail_early=false,allocation_failed=false;
+    int attempts=0,paired=0,ordinary=0;
+    bool supports_matmul_pair_fusion() const override{return enabled;}
+    bool supports_prefix_fusion(OpType op) const override{return prefix&&op==OpType::MATMUL;}
+    void* alloc_output(Tensor& out,size_t bytes,BufferPool* pool) override {
+        if(fail_early && !allocation_failed && out.shape[0]==2) {
+            allocation_failed=true;return nullptr;
+        }
+        return CPUBackend::alloc_output(out,bytes,pool);
+    }
+    void dispatch(const GraphNode& node,const std::vector<const Tensor*>& inputs,
+        Tensor* out,ThreadPool* pool) override {
+        if(node.op_type==OpType::MATMUL)++ordinary;
+        if(stateful && node.op_type==OpType::SHORTCONV) {
+            auto* state=const_cast<Tensor*>(inputs[2]);
+            for(size_t j=0;j<state->nelements();++j)state->ptr<float>()[j]*=.5f;
+            GraphNode silu; silu.op_type=OpType::SILU;
+            CPUBackend::dispatch(silu,{inputs[0]},out,pool);return;
+        }
+        CPUBackend::dispatch(node,inputs,out,pool);
+    }
+    bool dispatch_matmul_pair(const GraphNode& a,const GraphNode& b,
+        const std::vector<const Tensor*>& x,const std::vector<const Tensor*>& y,
+        Tensor* u,Tensor* v,ThreadPool* pool) override {
+        ++attempts;
+        check(x[0]->data && x[1]->data && y[0]->data && y[1]->data,
+            "projection pair inputs and late constant stay live");
+        if(reject)return false;
+        CPUBackend::dispatch(a,x,u,pool);CPUBackend::dispatch(b,y,v,pool);++paired;return true;
+    }
+};
+
+void test_projection_pair_lifecycle() {
+    for(int mode=0;mode<24;++mode) {
+        Graph g;g.nodes.resize(10);g.runtime.tensors.resize(10);
+        const int widths[]={4,4,3,3,3,1,3,2,2,2};
+        for(int i=0;i<10;++i){auto& n=g.nodes[i];n.id=i;n.out_prec=Precision::FP32;
+            n.out_shape[0]=widths[i];n.out_shape[1]=1;n.dim_expr[1].kind=DIM_SEQ;
+            g.runtime.tensors[i]=Tensor::create(Precision::FP32,MemoryType::NONE,widths[i]);}
+        g.nodes[0].op_type=OpType::INPUT;
+        g.nodes[1].op_type=mode==14?OpType::RESHAPE:OpType::ADD;
+        g.nodes[1].inputs=mode==14?std::vector<uint32_t>{0}:std::vector<uint32_t>{0,0};
+        g.nodes[2].op_type=mode==20?OpType::INPUT:OpType::CONSTANT;
+        g.nodes[3].op_type=OpType::MATMUL;g.nodes[3].inputs={1,2};
+        g.nodes[4].op_type=mode==11?OpType::SIGMOID_EXACT:mode==15?OpType::SHORTCONV:OpType::SILU;
+        g.nodes[4].inputs=mode==15?std::vector<uint32_t>{3,2,1}:std::vector<uint32_t>{3};
+        g.nodes[5].op_type=OpType::CONSTANT;
+        g.nodes[6].op_type=OpType::MUL;g.nodes[6].inputs={4,5};
+        g.nodes[7].op_type=mode==13?OpType::INPUT:OpType::CONSTANT;
+        g.nodes[8].op_type=OpType::MATMUL;g.nodes[8].inputs={mode==12?0u:1u,7};
+        g.nodes[9].op_type=OpType::ADD;g.nodes[9].inputs={8,8};
+        for(int id:{2,5,7}){g.nodes[id].dim_expr[1].kind=DIM_CONST;g.nodes[id].out_shape[1]=id==5?1:4;}
+        std::vector<float> x(12),w0(12),w1(8);float scalar=.5f;
+        for(int j=0;j<12;++j)w0[j]=float(j%5-2)*.125f;
+        for(int j=0;j<8;++j)w1[j]=float(j%7-3)*.125f;
+        g.runtime.tensors[0]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,4,1,1,1,x.data());
+        g.runtime.tensors[2]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,3,4,1,1,w0.data());
+        g.runtime.tensors[5]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&scalar);
+        g.runtime.tensors[7]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,2,4,1,1,w1.data());
+        g.graph_inputs={0};if(mode==13)g.graph_inputs.push_back(7);if(mode==20)g.graph_inputs.push_back(2);
+        g.graph_outputs={6,9};if(mode==16)g.graph_outputs.push_back(3);if(mode==17)g.graph_outputs.push_back(8);
+        if(mode==22){
+            std::vector<GraphNode> gap(40);g.runtime.tensors.resize(50);
+            for(int j=0;j<40;++j){gap[j].id=10+j;gap[j].op_type=OpType::CONSTANT;gap[j].out_shape[0]=1;
+                g.runtime.tensors[10+j]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&scalar);}
+            g.nodes.insert(g.nodes.begin()+7,gap.begin(),gap.end());
+        }
+        ProjectionPairCPU backend;backend.enabled=mode!=2;backend.reject=mode==1||mode==21;
+        backend.prefix=mode!=6;backend.stateful=mode==15;backend.fail_early=mode==23;
+        BufferPool pool;ExecContext ctx;ctx.graph=&g;ctx.backend=&backend;ctx.pool=&pool;
+        ctx.profile_enabled=mode==3;ctx.reuse_same_shape_workspace=mode==18||mode==19;
+        ctx.segment_fusions_enabled=mode==8||mode==9;
+        prepare_execution(ctx);int expected_attempts=0,expected_pairs=0,expected_ordinary=0;
+        for(int pass=0;pass<3;++pass){
+            int rows=mode==4?3:mode==19&&pass==1?3:1;
+            ctx.runtime_seq_len=rows;for(int j=0;j<12;++j)x[j]=float(j+pass+1)*.125f;
+            inject_runtime_shapes(ctx);
+            int stop=mode==5?3:mode==7?6:(mode==6||mode==21)?8:-1;
+            if(mode==8){execute_graph_segment(ctx,0,7);check(!g.runtime.tensors[8].data,"split prefix does not precompute partner");execute_graph_segment(ctx,7,g.nodes.size());}
+            else if(mode==9||mode==10)execute_graph_segment(ctx,0,g.nodes.size());
+            else execute_graph(ctx,stop);
+            check(!ctx.execution_failed,"projection pair execution succeeds");
+            bool eligible=mode==0||mode==1||mode==9||mode==14||mode==16||mode==17||mode==18||mode==19||mode==21||(mode==23&&pass>0);
+            eligible &= rows==1;
+            expected_attempts+=int(eligible);expected_pairs+=int(eligible&&!backend.reject);
+            expected_ordinary+=(mode==5||mode==7?1:2)-2*int(eligible&&!backend.reject);
+            check(backend.ordinary==expected_ordinary,"paired projection is not dispatched twice");
+            check(backend.attempts==expected_attempts && backend.paired==expected_pairs,
+                "pair respects capability, shape, diagnostics, barriers and execution range");
+            for(int r=0;r<rows;++r){
+                for(int n=0;n<3;++n){float value=0;for(int k=0;k<4;++k)value+=x[r*4+k]*(mode==14?1.f:2.f)*w0[n*4+k];
+                    if(mode==5||mode==16)check(std::fabs(g.runtime.tensors[3].ptr<float>()[r*3+n]-value)<1e-5f,"early first projection remains materialized");
+                    if(mode!=5){float post=(mode==11?1.f:value)/(1.f+std::exp(-value))*.5f;
+                        check(std::fabs(g.runtime.tensors[6].ptr<float>()[r*3+n]-post)<1e-5f,"intervening pure chain consumes first output");}}
+                if(mode!=5&&mode!=7)for(int n=0;n<2;++n){float value=0;
+                    for(int k=0;k<4;++k)value+=x[r*4+k]*((mode==12||mode==14||mode==15)?1.f:2.f)*w1[n*4+k];
+                    if(stop==8||mode==17)check(std::fabs(g.runtime.tensors[8].ptr<float>()[r*2+n]-value)<1e-5f,"second logical output survives early materialization");
+                    if(stop<0)check(std::fabs(g.runtime.tensors[9].ptr<float>()[r*2+n]-2*value)<1e-5f,"later consumer sees paired or fallback output");}
+            }
+            if(mode==5||mode==7)check(!g.runtime.tensors[8].data,"unexecuted projection has no allocation");
+            if(mode==0||mode==1)check(!g.runtime.tensors[1].data,"pair leaves original input last-use release intact");
+        }
+    }
+    std::printf("Projection pair lifecycle: 24 modes x3 passes; prefixes, segments, state barriers, rejection and workspace reuse\n");
+}
+
 class InjectRmsCPU : public CPUBackend {
 public:
     bool enabled = true, reject = false;
@@ -857,6 +965,7 @@ int main() {
     test_segmented_execution();
     test_interleaved_segment_frames();
     test_hc_up_lifecycle();
+    test_projection_pair_lifecycle();
     {
         check(mollm_memory::fits_headroom(100, 60, 40), "memory headroom exact boundary");
         check(!mollm_memory::fits_headroom(100, 61, 40), "memory headroom rejects overshoot");

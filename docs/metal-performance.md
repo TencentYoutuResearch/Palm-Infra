@@ -30,6 +30,48 @@ normalization modes, non-unit scaling, signed zeros and NaN/Inf inputs.
 All 105 CTests pass. Raw logs, captured binaries/libraries and SHA-256 checksums
 are in the local workspace's `bench-results/metal-route-simd/` directory.
 
+## Paired single-row W4 projections
+
+The executor can pair two pure MATMUL nodes sharing an input within a bounded
+32-node window. Both weights must be constants. Unknown/stateful operators
+stop the search, and HC up/sigmoid/reduce producers retain their existing
+fusion priority. The second output is materialized early, but original input
+last-use release queues remain unchanged. Only complete pairs inside the
+executed prefix/segment can fuse. Rejection or failure of the optional early
+allocation keeps the original execution order. Executor node profiling/tracing
+also retains the original dispatches. CPU/CUDA defaults remain opt-out.
+
+Metal accepts one FP32 activation row with canonical, zero-offset W4 buffers,
+G32/G64/G128 and K>=1024. One output has 1–8 channels and the other 64–512;
+other shapes/formats keep separate projections. Both outputs retain their
+own activation range and allocation. No weight concatenation, expanded cache,
+serialized graph change or environment switch is needed. The paired kernel
+and existing single-projection kernel share the same decode/dot helper.
+
+Direct GPU checks cover 36 paired output/canary cases, while native backend
+tests cover 48 cases with reversed output order, mixed quantization groups,
+input/output offsets, odd tails and distinct activations. Rejected layouts,
+different logical inputs and overlapping outputs leave outputs untouched.
+Executor tests cover 24 modes across three passes, including prefix/segment
+boundaries, stateful barriers, multi-row fallback, exposed outputs, workspace
+reuse, dynamic shape changes, backend rejection and early-allocation failure.
+The retained row-tile benchmark's 144 independent decoded-weight oracle cases
+also pass, as do all 105 CTests.
+
+On M5 Pro, the N256+N4/K8192/G32 primitive measured 13.444 → 7.589 microseconds
+for the two projections. A separate literal-NR1 kernel showed no improvement,
+isolating the benefit to paired dispatch rather than changing that constant.
+Whole-model pp32/tg64 ABBA and BAAB checks used resident NVFP4 non-PLE weights,
+BF16 PLE offload, threads4, ctx2048, temperature0 and warmup1/repeat3.
+Decode medians were 58.265 → 61.325 tok/s (+5.25%) and
+58.435 → 61.365 tok/s (+5.01%). All 24 measured token sequences match; both
+105/467-target loss CSVs are byte-identical. A final smoke after the allocation
+fallback fix matched tokens and measured 61.35/61.30/61.08 tok/s. Prefill is
+not the target of this single-row optimization and no prefill gain is claimed.
+These are local comparisons, separate from the strict llama.cpp protocol.
+Raw logs, matching host/shader pairs and checksums are under
+`bench-results/metal-w4-projection-pair/`.
+
 ## Parallel PLE hash indices
 
 PLE_LOOKUP hashes token/head pairs in one workgroup of up to 128 threads.

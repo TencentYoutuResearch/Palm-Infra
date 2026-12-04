@@ -228,6 +228,50 @@ int main(int argc,char** argv) {
         bool padding=true;for(int row=0;row<m;++row)for(int col:{0,1,n+2,n+3})padding &= ca.ptr<float>()[row*(n+4)+col]==12345.0f;
         check(padding,"FP32 matrix tails leave output padding untouched");
     }
+    // Two canonical W4 projections share activations, preserving both output bits.
+    for(int k:{1024,8192})for(int wide:{128,255})for(int narrow:{1,4})
+    for(int group_index:{0,1,2})for(bool reverse:{false,true}) {
+        const int groups[]={32,64,128};const int widths[]={reverse?narrow:wide,reverse?wide:narrow};
+        Tensor xa=dev(b,Precision::FP32,k+8),x=xa;
+        for(int j=0;j<k+8;++j)xa.ptr<float>()[j]=std::sin(j*.17f)*.7f;
+        x.shape[0]=k;x.device.offset=4*sizeof(float);x.data=xa.ptr<float>()+4;
+        Tensor blobs[2],w[2],backs[2],out[2];std::vector<float> expected[2];
+        GraphNode nodes[2];
+        for(int j=0;j<2;++j) {
+            const int n=widths[j],gs=groups[(group_index+j)%3],gpr=k/gs;
+            const size_t codes=size_t(n)*k/2,bytes=codes+size_t(n)*gpr*4;
+            blobs[j]=dev(b,Precision::RAW_U8,bytes);w[j]=blobs[j];
+            w[j].prec=Precision::INT4;w[j].shape[0]=n;w[j].shape[1]=k;w[j].compute_strides();
+            w[j].group_size=gs;w[j].groups_per_row=gpr;w[j].num_groups=n*gpr;
+            w[j].scales=reinterpret_cast<float*>(blobs[j].ptr<uint8_t>()+codes);
+            for(size_t q=0;q<codes;++q)blobs[j].ptr<uint8_t>()[q]=uint8_t(q*37+j*13+11);
+            for(int g=0;g<n*gpr;++g)const_cast<float*>(w[j].scales)[g]=float(g%13+1)*.00317f;
+            backs[j]=dev(b,Precision::FP32,n+8);out[j]=backs[j];
+            out[j].shape[0]=n;out[j].device.offset=4*sizeof(float);out[j].data=backs[j].ptr<float>()+4;
+            std::fill_n(backs[j].ptr<float>(),n+8,12345.f);
+            nodes[j].op_type=OpType::MATMUL;nodes[j].params.i32={j,1,n-1};
+            run(b,OpType::MATMUL,{&x,&w[j]},out[j],nodes[j].params.i32);
+            expected[j].assign(backs[j].ptr<float>(),backs[j].ptr<float>()+n+8);
+            std::fill_n(backs[j].ptr<float>(),n+8,12345.f);
+        }
+        b.begin_execution();b.begin_graph();
+        bool paired=b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},&out[0],&out[1],nullptr);
+        b.end_graph();check(paired&&!b.dispatch_failed(),"native W4 projection pair accepted");
+        for(int j=0;j<2;++j)check(std::memcmp(backs[j].data,expected[j].data(),expected[j].size()*4)==0,
+            "W4 pair mixed groups, offsets, tails and activations preserve output/padding bits");
+        if(k==1024&&wide==128&&narrow==1&&group_index==0&&!reverse) {
+            for(int j=0;j<2;++j)std::fill_n(backs[j].ptr<float>(),widths[j]+8,12345.f);
+            Tensor bad_weight=w[1];bad_weight.device.offset=4;
+            Tensor other_input=x;
+            b.begin_execution();b.begin_graph();
+            check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&bad_weight},&out[0],&out[1],nullptr),"offset weight layout falls back");
+            check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&other_input,&w[1]},&out[0],&out[1],nullptr),"distinct logical inputs fall back");
+            check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},&out[0],&out[0],nullptr),"overlapping outputs fall back");
+            b.end_graph();
+            for(int j=0;j<2;++j)check(std::all_of(backs[j].ptr<float>(),backs[j].ptr<float>()+widths[j]+8,
+                [](float value){return value==12345.f;}),"pair rejection leaves outputs untouched");
+        }
+    }
     for(bool resident:{false,true})for(int m:{1,3,32,33})for(bool shared:{false,true})for(bool packed:{false,true})for(int h:{32,1024}) {
         if(m>3 && h>=1024)continue; // Boundary routing cases need only small projection widths.
         // Real storage/provider path: transfer destinations are Metal contents,

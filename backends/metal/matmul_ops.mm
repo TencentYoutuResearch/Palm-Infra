@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -754,6 +755,56 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
 
   return true; // Tuned fast paths above exit the switch with break.
 
+}
+
+bool MetalMatmulOps::dispatch_pair(const GraphNode& first,const GraphNode& second,
+    const std::vector<const Tensor*>& a,const std::vector<const Tensor*>& b,
+    Tensor* out_a,Tensor* out_b,id<MTLComputeCommandEncoder> enc) const {
+  if(first.op_type!=OpType::MATMUL || second.op_type!=OpType::MATMUL ||
+     a.size()!=2 || b.size()!=2 || !a[0] || a[0]!=b[0] || !a[1] || !b[1] ||
+     !out_a || !out_b)return false;
+  const Tensor& x=*a[0];
+  if(x.prec!=Precision::FP32 || !x.device.buffer || !x.is_contiguous() ||
+     x.shape[1]!=1 || x.shape[2]!=1 || x.shape[3]!=1 || x.shape[0]<1024 || x.shape[0]>INT_MAX)return false;
+  const auto n0=a[1]->shape[0],n1=b[1]->shape[0];
+  if(std::min(n0,n1)<1 || std::min(n0,n1)>8 ||
+     std::max(n0,n1)<64 || std::max(n0,n1)>512)return false;
+  const Tensor* weights[]={a[1],b[1]};Tensor* outputs[]={out_a,out_b};
+  const GraphNode* nodes[]={&first,&second};MatmulW8Params p[2]{};
+  for(int j=0;j<2;++j) {
+    const Tensor& w=*weights[j];const Tensor& y=*outputs[j];
+    if(w.prec!=Precision::INT4 || !w.device.buffer || w.device.offset!=0 ||
+       w.shape[1]!=x.shape[0] || w.shape[2]!=1 || w.shape[3]!=1 ||
+       (w.group_size!=32 && w.group_size!=64 && w.group_size!=128) ||
+       x.shape[0]%w.group_size || w.groups_per_row!=size_t(x.shape[0]/w.group_size) ||
+       y.prec!=Precision::FP32 || !y.device.buffer || !y.is_contiguous() ||
+       y.shape[0]!=w.shape[0] || y.shape[1]!=1 || y.shape[2]!=1 || y.shape[3]!=1)return false;
+    const size_t bytes=size_t(w.shape[0])*(size_t(w.shape[1])/2+size_t(w.groups_per_row)*4);
+    if(bytes>buffer_of(&w).length)return false;
+    for(const Tensor* input:{&x,weights[0],weights[1]})
+      if(y.device.buffer==input->device.buffer)return false;
+    if(out_a->device.buffer==out_b->device.buffer)return false;
+    p[j].M=1;p[j].N=w.shape[0];p[j].K=x.shape[0];
+    p[j].a_offset=element_offset(x);p[j].c_offset=element_offset(y);
+    p[j].a_row_stride=element_stride(x,1);p[j].c_row_stride=element_stride(y,1);
+    const auto& args=nodes[j]->params.i32;
+    const int act=args.empty()?0:args[0];p[j].activation=act>=0&&act<=4?act:0;
+    p[j].act_n_begin=args.size()>1?args[1]:0;p[j].act_n_len=args.size()>2?args[2]:-1;
+    p[j].group_size=w.group_size;p[j].groups_per_row=w.groups_per_row;
+  }
+  auto pipeline=pipelines_->pipeline("gemv_w4_pair");
+  const int nsg=std::min(mollm::metal::gemv_w4_nsg_cap(),int(pipeline.maxTotalThreadsPerThreadgroup/32));
+  if(!pipeline || nsg<1)return false;
+  [enc setComputePipelineState:pipeline];[enc setBuffer:buffer_of(&x) offset:0 atIndex:0];
+  for(int j=0;j<2;++j) {
+    [enc setBuffer:buffer_of(weights[j]) offset:0 atIndex:j?5:1];
+    [enc setBuffer:buffer_of(outputs[j]) offset:0 atIndex:j?6:2];
+    [enc setBuffer:buffer_of(weights[j]) offset:size_t(p[j].N)*(p[j].K/2) atIndex:j?7:4];
+  }
+  [enc setBytes:p length:sizeof(p) atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake((n0+n1+nsg-1)/nsg,1,1)
+      threadsPerThreadgroup:MTLSizeMake(32*nsg,1,1)];
+  commands_->chunk_graph=true;return true;
 }
 
 bool MetalMatmulOps::dispatch_project_reduce(const GraphNode& up,const GraphNode& reduce,
