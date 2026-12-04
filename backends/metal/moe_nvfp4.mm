@@ -269,11 +269,16 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
             const bool vector_rows=k>=1024 || short_vectors;
             const NSUInteger threads=vector_rows?128:32;
             bool use_adaptive=adaptive && resident->gate_adaptive_supported;
-            auto pipeline=pipelines_->pipeline(use_adaptive?"matmul_selected_nvfp4_adaptive_f32":"matmul_selected_nvfp4_f32");
+            const bool paired_routes=tokens>1 && vector_rows;
+            const char* raw_kernel=paired_routes?"matmul_selected_nvfp4_paired_routes_f32":"matmul_selected_nvfp4_f32";
+            auto pipeline=pipelines_->pipeline(use_adaptive?(paired_routes?
+                "matmul_selected_nvfp4_paired_routes_adaptive_f32":"matmul_selected_nvfp4_adaptive_f32"):raw_kernel);
             if(use_adaptive && (!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup)) {
                 resident->gate_adaptive_supported=false;use_adaptive=false;
-                pipeline=pipelines_->pipeline("matmul_selected_nvfp4_f32");
+                pipeline=pipelines_->pipeline(raw_kernel);
             }
+            if(paired_routes && (!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup))
+                pipeline=pipelines_->pipeline("matmul_selected_nvfp4_f32");
             if(!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup){dispatch_failed_=true;return;}
             [enc setComputePipelineState:pipeline];
             if(use_adaptive) {

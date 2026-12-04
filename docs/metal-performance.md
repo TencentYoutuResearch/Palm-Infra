@@ -4,6 +4,43 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Shared weight decoding for adjacent expert routes
+
+Sorted resident routes can pair two inputs assigned to the same expert. A
+workgroup loads and decodes each weight once and maintains two independent
+FP32 dots, preserving each input's original lane assignment, ordered dot,
+block scales and output/global scaling. An unpaired route uses the same
+single-input vector body; the second route of a pair is written by its partner.
+The existing raw/adaptive scale paths share one validation helper and one
+vector template. The backend enables pairing for multi-token vector projections
+and retains the existing scalar/decode and capability fallback paths. There
+is no model-name condition, prepared weight layout, new scratch buffer or
+runtime switch. Both new entry points are used by resident prefill projections.
+
+M5 Pro resident-package pp32/tg64, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB
+measured prefill **341.940 → 389.165 tok/s (+13.81%)** and
+**341.455 → 389.125 (+13.96%)**. Decode was 69.355 → 69.380 and
+69.165 → 69.205; no decode speedup is claimed. All 24 generated sequences match,
+and the 105/467-target loss CSVs remain byte-identical. The existing 106-test
+suite and the added selected-NVFP4 test pass. Its 360 exact comparisons cover
+raw/adaptive scales, both layouts, row/K tails, gathered/strided inputs, unique
+and odd-length expert runs, a 512-route run, independent classification state,
+buffer offsets and canaries. The test also passes with Metal GPU Validation
+without reported memory errors.
+
+The benefit depends on repeated routes. In rotating eight-layer synthetic
+checks, 256 uniform-random routes contained 77 pairs: gate/up latency measured
+809.393 → 693.905 microseconds and down 468.207 → 437.029. A 32-expert hot set
+contained 120 pairs and measured 802.639 → 518.363 / 468.613 → 381.520.
+A low-collision input with 23 pairs slightly regressed gate/up
+978.949 → 990.560; this is not a universal per-distribution speedup. A two-row
+variant did not improve the low-collision gate test and slowed down projection
+by approximately 12%; it was discarded. The retained four-row implementation
+reuses common code with the unpaired path. Captured matched binaries/libraries,
+raw logs, test results and rejected prototype sources are under
+`bench-results/metal-nvfp4-paired-routes/` in the workspace; generated prototype
+binaries are removed.
+
 ## Compact paired E2M1 lookup for selected vector dots
 
 Selected NVFP4 vector dots decode the two nibbles of each byte with one
