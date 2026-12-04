@@ -301,12 +301,12 @@ int main(int argc,char** argv) {
                 [](float value){return value==12345.f;}),"pair rejection leaves outputs untouched");
         }
     }
-    for(bool resident:{false,true})for(int m:{1,3,32,33})for(bool shared:{false,true})for(bool packed:{false,true})for(int h:{32,1024}) {
+    for(bool resident:{false,true})for(int m:{1,3,32,33})for(bool shared:{false,true})for(bool packed:{false,true})for(int h:{32,128,1024}) {
         if(m>3 && h>=1024)continue; // Boundary routing cases need only small projection widths.
         // Real storage/provider path: transfer destinations are Metal contents,
         // and both host reference and GPU consume those same allocations.
         constexpr int e=11,top=10;
-        const int i=h>=1024?512:32;
+        const int i=h>=1024?512:h==128?48:32;
         const float limit=h>=1024 && packed?.25f:0.0f;
         // The legacy CPU softmax router ignores non-unit route scaling.
         // Compare that reference at unit scale; test other scales against the
@@ -336,7 +336,7 @@ int main(int argc,char** argv) {
             std::memset(ptr,0x30,block_scales);
             if(resident && m==1 && h>=1024 && !shared && spec.weight_ref=="gate" && expert==e-1)
                 ptr[block_scales-1]=0x81; // A late invalid block must reject the gate's normal-scale path.
-            const bool reduction_scale_case=resident && m==1 && h>=1024 && spec.weight_ref=="down";
+            const bool reduction_scale_case=resident && m==1 && h>=128 && spec.weight_ref=="down";
             if(reduction_scale_case) {
                 // Both packed layouts exercise the validated positive-normal
                 // path and the FP16 cache fallback against raw GPU arithmetic.
@@ -390,7 +390,7 @@ int main(int argc,char** argv) {
         runner->set_operator_fallback_policy(OperatorFallbackPolicy::REQUIRE_NATIVE);
         run(*runner,OpType::MOE,inputs,out,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{route_scale,limit,-1});
         check(close(out,reference,2e-3f),"native storage MoE parity across expert waves");
-        if(resident && m==1 && h>=1024) {
+        if(resident && m==1 && h>=128) {
             // Test varied per-row/global scales against the exact unfused GPU
             // path. The CPU quantized reference is not a bitwise FP32 oracle
             // near BF16 rounding boundaries. The previous graph is complete,

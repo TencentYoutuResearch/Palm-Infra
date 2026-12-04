@@ -4,6 +4,31 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Incremental addressing in NVFP4 down/reduce
+
+The shared native down/reduce kernel computes each SIMD lane's weight and scale
+start once. Advancing by 32 K values then advances 64 bytes in four-row packing
+or 16 bytes in row-major storage, and two block scales. Nibble selection is
+also lane-invariant. This removes repeated layout arithmetic from the inner
+loop without changing weight storage, lane assignment, FP32 accumulation,
+BF16 rounding or the ordered expert sum. Both positive-normal raw scales and
+the exact FP16 scale-cache fallback use this one implementation. No alternative
+kernel, shape-specific dispatch or environment switch is added.
+
+On the M5 Pro, 48 rotating layers with real positive-normal scale bytes,
+eight selected experts, N2048/K512 and four-row packing measured
+**75.796 → 67.604 microseconds (-10.8% latency)**, with identical output bits.
+The final matched binaries in pp32/tg64 ABBA and BAAB measured decode
+**61.910 → 63.165 tok/s (+2.03%)** and
+**61.750 → 62.735 tok/s (+1.60%)**. Combined medians were
+61.860 → 63.015 tok/s (+1.87%). No prefill improvement is claimed.
+All 24 generated sequences match, and the 105/467-target loss CSVs are
+byte-identical to the previous implementation. All 105 CTests pass.
+Native storage/provider tests additionally cover K48 tails, both layouts,
+normal/raw and FP16 fallback scales, and exact fused/unfused GPU parity.
+Local artifacts are in `bench-results/metal-nvfp4-pointer-stride/`;
+`final/` and `final-model-*` identify the retained implementation.
+
 ## Adjacent multiply/activation fusion
 
 The generic executor can defer a single-use, unexposed FP32 MUL into an

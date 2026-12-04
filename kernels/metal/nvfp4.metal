@@ -86,13 +86,16 @@ inline void nvfp4_reduce_impl(constant Weights& table,device const float* x,
     device const uchar* w=table.codes[expert];auto scales=table.scales[expert];
     x+=selection*p.input_stride;
     float sum=0;
-    for(int k=lane;k<p.K;k+=32) {
-        int g=k/16;
-        ulong at=p.pair_packed?((ulong(row/4)*groups+g)*32+(row%4)*8+(k%16)/2):ulong(row)*(p.K/2)+k/2;
-        uchar code=(w[at]>>((k&1)*4))&15;
+    // A lane advances by 32 K values: 64 packed or 16 row-major bytes,
+    // and two block scales. Preserve the original accumulation order.
+    ulong at=p.pair_packed?((ulong(row/4)*groups+lane/16)*32+(row%4)*8+(lane%16)/2):ulong(row)*(p.K/2)+lane/2;
+    const uint step=p.pair_packed?64:16;
+    const uint shift=(lane&1)*4;
+    const auto sc=scales+row*groups+lane/16;
+    for(int k=lane,g=0;k<p.K;k+=32,at+=step,g+=2) {
+        uchar code=(w[at]>>shift)&15;
         float v=decode_e2m1(code);
-        float scale=NormalScales?as_type<float>(0x3c000000u+(uint(scales[row*groups+g])<<20)):
-            float(scales[row*groups+g]);
+        float scale=NormalScales?as_type<float>(0x3c000000u+(uint(sc[g])<<20)):float(sc[g]);
         sum+=x[k]*v*scale;
     }
     float value=simd_sum(sum)*table.globals[expert][row];
