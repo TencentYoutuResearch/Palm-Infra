@@ -334,7 +334,8 @@ kernel void gr_inject_rms_f32(device const float* branch [[buffer(0)]],
         carry[token*p.inject.out_row_stride+i]=round_bf16(residual[token*p.inject.residual_row_stride+i]+
             gates[token*p.inject.gate_row_stride+i/p.inject.hidden]*branch[token*p.inject.x_row_stride+i%p.inject.hidden]);
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    // Keep device carry visibility and workgroup synchronization together.
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float sum=0,scale;
     if(count==32 || tid<32) {
         for(int d=lane;d<p.norm.group_size;d+=32) {

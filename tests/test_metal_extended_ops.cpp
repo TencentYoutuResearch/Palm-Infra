@@ -364,6 +364,9 @@ int main(int argc,char** argv) {
             same_norm&=std::memcmp(out.ptr<float>()+row*(width+8),ref_out.ptr<float>()+row*(width+8),width*4)==0;
             for(int d=width;d<width+8;++d)padding&=carry.ptr<float>()[row*(width+8)+d]==12345 && out.ptr<float>()[row*(width+8)+d]==12345;
         }
+        if(!same_carry || !same_norm)
+            std::fprintf(stderr,"inject/RMS mismatch: hidden=%d rows=%d streams=%d groups=%d carry_equal=%d norm_equal=%d\n",
+                         hidden,rows,streams,norm_groups,same_carry,same_norm);
         check(same_carry && same_norm,"dual-output inject/RMS preserves both unfused GPU output bits");
         check(padding,"dual-output inject/RMS leaves output padding untouched");
         const float saved=carry.ptr<float>()[0];

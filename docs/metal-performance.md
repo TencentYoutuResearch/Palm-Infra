@@ -80,6 +80,31 @@ incorrect float-pointer reads without a weight copy or a format change. Tests
 cover odd N=133 at K=48/144, single/multiple rows, and a pitched prefill case
 with N=37,K=144, including activation ranges and output-padding canaries.
 
+## Rejected narrow W4 prefill trials
+
+After SIMD routing, the local per-op profile still showed substantial MoE
+projection time and narrow W4 prefill projections (N=4,K=8192). Per-op profiling
+isolates command buffers and changes throughput; its timings identify candidates,
+not end-to-end performance guarantees.
+
+A batched reuse of the existing FP32 W4 GEMV increased paired pp256 throughput
+from 172.020 to 188.330 tok/s (+9.5%, ABBA, six measurements per variant,
+threads4/ctx2048/tg16/warmup1/repeat3). It also replaced FP16-staged tensor
+weights with FP32 arithmetic. On the fixed short/long corpora, CE changed from
+3.543390/2.759563 to 3.528723/2.773677. These small samples do not establish a
+quality improvement; the dispatch change and its kernel edits were removed.
+
+Initializing tensor-GEMM tail rows once instead of at every K tile did not
+improve paired pp256 throughput (172.295 to 171.670 tok/s); it was removed.
+Prototypes using smaller 8/16/32-column tensor tiles compiled and executed but
+failed the model numerical check, so their entry points, cache specializations
+and dispatch changes were removed as well. The subsequent inject/RMS barrier
+failure reproduced on the unmodified baseline too; these failed trials do not
+isolate the smaller tile's correctness. No new environment switches remain.
+Captured experiments are outside the repository in the local workspace's
+`bench-results/metal-w4-thin/`, `metal-w4-tail-stage/` and
+`metal-w4-narrow-tile/` directories. Production retains the verified W4 paths.
+
 ## Scratch storage
 
 `MetalCommandContext::acquire_graph_scratch()` obtains Shared buffers from the
@@ -307,6 +332,17 @@ Raw tuning logs, regression output and captured benchmark/library files are in
 additional model speedup claim.
 
 ## Dual-output gated residual and RMSNorm
+
+The materialized carry is synchronized with both `mem_device` and
+`mem_threadgroup` scopes before normalization reads it. Local pitched-view
+regression tests reproduced matching carry values but incorrect normalized
+outputs with the device-only barrier; combining the scopes restores bitwise
+agreement with the unfused GPU operations. Three old-library runs each failed
+all 30 inject/RMS cases; three fixed-library runs passed every check. All 105
+CTests pass, and the 105/467-target model loss CSVs are byte-identical to the
+previous baseline. Logs and both libraries are captured in the local workspace's
+`bench-results/metal-inject-rms-barrier/`. Failure reports include shape and
+which output differs. This adds no runtime switch or alternate kernel.
 
 Metal implements the executor's existing `GR_INJECT -> GROUP_RMS_NORM`
 dual-output contract. Both BF16-rounded carry and FP32 normalized output remain
