@@ -68,9 +68,10 @@ their existing operator modules. PLE tables remain host-pageable; only selected
 rows are staged for GPU processing.
 
 The native NVFP4 MoE path supports softmax routing with one expert group,
-resident weights or provider leases, and shared experts. Routing arithmetic and
-expert projections run on Metal; the host groups route metadata and requests
-compressed expert weights. Unsupported routing variants fail explicitly under
+resident weights or provider leases, and shared experts. Small resident batches
+keep routing, expert buckets and projections on Metal. Larger batches and
+nonresident providers retain host grouping and compressed-weight requests.
+Unsupported routing variants fail explicitly under
 `--require-native`. Metal supplies a generic host-visible weight allocator to
 the shared cache. Transport reads fill Shared Metal buffer contents directly;
 leases expose the buffer handles and remain pinned until GPU completion. Both

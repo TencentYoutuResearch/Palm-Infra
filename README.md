@@ -155,6 +155,12 @@ context, and both runtimes keep model weights on Metal.
 [Protocols, complete tables, context scaling, CUDA measurements, and
 correctness gates](docs/performance.md)
 
+Metal also supports native NVFP4 expert compute through the shared range-backed
+provider/cache. See [Metal operator coverage and optimization evidence](docs/metal-performance.md)
+for storage ownership, numerical limits and separately scoped local experiments,
+and [BF16 checkpoint conversion with pageable PLE](docs/qwen4-cpu-offload.md)
+for the conversion and loading workflow.
+
 ### Why decode is fast
 
 - Highly optimized AArch64 GEMV kernels for FP16, W8, and W4 decode.
