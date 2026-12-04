@@ -1761,6 +1761,8 @@ if(MOLLM_BUILD_TESTS)
         add_executable(
             bench_metal_w4_gemv bench/bench_metal_w4_gemv.mm)
         target_link_libraries(bench_metal_w4_gemv PRIVATE mollm_lib)
+        add_test(NAME test_metal_w4_gemv_tails COMMAND bench_metal_w4_gemv --check-only)
+        set_tests_properties(test_metal_w4_gemv_tails PROPERTIES SKIP_RETURN_CODE 77)
         set_source_files_properties(
             bench/bench_metal_w4_gemv.mm
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

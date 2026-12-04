@@ -254,6 +254,32 @@ passes again after adding the profiler counters. Captured libraries, binaries,
 profiles, primitive timings, model logs and hashes are under the workspace's
 `bench-results/metal-vector-stage/`.
 
+## W4 GEMV scheduling and tails
+
+The rotating-weight W4 GEMV benchmark now accepts group size 32/64/128 as its
+sixth positional argument, after iterations, warmup, row tile, SIMD groups and
+layer count. It includes short-K wide outputs and long-K narrow outputs, and
+checks every output against an independent decoded-weight double-precision
+reference outside the timed region. `--check-only` covers 144 combinations of
+odd/small output counts, row tiles, SIMD group counts and quantization groups.
+
+Larger row tiles were not retained in production. At G32,N=12352,K=2048,
+NR=1/2/4 measured approximately 70.4/75.8/83.5 microseconds; at N=256,K=8192,
+13.2/23.3/39.4. A small short-K gain did not justify a new dispatch rule. These
+sequential trials are tuning evidence, not an end-to-end speedup claim. The
+forced W4 row-tile environment override was removed; production keeps NR=1,
+while the standalone benchmark can still explore row tiles.
+
+Output-tail checks now precede weight/scale reads, including SIMD groups beyond
+the final row. Partially valid row tiles skip invalid row loads, and pointer
+tables never construct an invalid-row weight view. The unused cross-SIMD
+threadgroup-memory argument and its host bindings were also removed; this
+row-parallel kernel has no cross-SIMD reduction. All 104 CTests pass, including
+the new tail check; the 105-target prefill-plus-decode loss CSV is byte-identical.
+Raw tuning logs, regression output and captured benchmark/library files are in
+`bench-results/metal-w4-row-tuning/` in the workspace. This cleanup makes no
+additional model speedup claim.
+
 ## Numerical verification
 
 Matrix tests cover both layouts, nontrivial row scales, matrix tails, pitched

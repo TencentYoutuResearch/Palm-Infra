@@ -299,7 +299,7 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
       w.groups_per_row = (int)B.groups_per_row;
       // Decoded W4 buffer layout: [ nibbles (N*K/2) | scales (N*gpr f32) ].
       size_t scales_boff = (size_t)p.N * (p.K / 2);
-      const int NR0 = mollm::metal::gemv_w4_nr0(p.N, p.K);
+      constexpr int NR0 = 1;
       const int NSG =
           std::min(mollm::metal::gemv_w4_nsg_cap(), (p.K / 2 + 63) / 64);
       id<MTLComputePipelineState> ps = pipelines_->gemv_w4(NR0);
@@ -309,8 +309,7 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
       [enc setBuffer:buffer_of(&C) offset:0 atIndex:2];
       [enc setBuffer:buffer_of(&B) offset:scales_boff atIndex:4];
       [enc setBytes:&w length:sizeof(w) atIndex:3];
-      [enc setThreadgroupMemoryLength:(NSUInteger)(NR0 * 32 * sizeof(float))
-                              atIndex:0];
+
       NSUInteger rows_per_tg = (NSUInteger)NR0 * (NSUInteger)std::max(1, NSG);
       NSUInteger tgc = ((NSUInteger)p.N + rows_per_tg - 1) / rows_per_tg;
       [enc dispatchThreadgroups:MTLSizeMake(tgc, 1, 1)

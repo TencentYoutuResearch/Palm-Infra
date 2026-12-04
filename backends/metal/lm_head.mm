@@ -383,16 +383,14 @@ void MetalLmHead::gemv_impl(void* a_device, size_t a_byte_offset,
             w.group_size = (int)weight.group_size;
             w.groups_per_row = (int)weight.groups_per_row;
             const size_t scales_boff = (size_t)N * (K / 2);
-            const int NR0 = mollm::metal::gemv_w4_nr0(N, K);
+            constexpr int NR0 = 1;
             const int NSG =
                 std::min(mollm::metal::gemv_w4_nsg_cap(), (K / 2 + 63) / 64);
             ps = pipelines_->gemv_w4(NR0);
             [enc setComputePipelineState:ps];
             [enc setBuffer:B offset:scales_boff atIndex:4];
             [enc setBytes:&w length:sizeof(w) atIndex:3];
-            [enc setThreadgroupMemoryLength:(NSUInteger)(NR0 * 32 *
-                                                         sizeof(float))
-                                    atIndex:0];
+
             const NSUInteger rows_per_tg =
                 (NSUInteger)NR0 * (NSUInteger)std::max(1, NSG);
             const NSUInteger tgcount =

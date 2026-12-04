@@ -1,7 +1,7 @@
 // Microbenchmark for decode-time dense Metal W4 GEMV.
 //
 // Rotating through one weight tensor per layer avoids measuring an unreal
-// cache-hot matrix. The layout matches regular package W4G128 tensors:
+// cache-hot matrix. The layout matches decoded package W4G32/G64/G128 tensors:
 // packed nibbles followed by per-row, per-group FP32 scales.
 
 #import <Foundation/Foundation.h>
@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,8 +43,8 @@ id<MTLBuffer> make_buffer(id<MTLDevice> device, size_t bytes,
     return buffer;
 }
 
-void initialize_weights(id<MTLBuffer> weights, const Case& c, int layers) {
-    const int groups = c.k / 128;
+void initialize_weights(id<MTLBuffer> weights, const Case& c, int layers,int group_size) {
+    const int groups = c.k / group_size;
     const size_t qbytes = static_cast<size_t>(c.n) * c.k / 2;
     const size_t scale_bytes =
         static_cast<size_t>(c.n) * groups * sizeof(float);
@@ -64,8 +65,8 @@ void initialize_weights(id<MTLBuffer> weights, const Case& c, int layers) {
 
 void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue,
               id<MTLComputePipelineState> pipeline, const Case& c,
-              int nr, int nsg, int layers, int warmup, int iterations) {
-    const int groups = c.k / 128;
+              int nr, int nsg, int layers, int warmup, int iterations,int group_size) {
+    const int groups = c.k / group_size;
     const size_t qbytes = static_cast<size_t>(c.n) * c.k / 2;
     const size_t scale_bytes =
         static_cast<size_t>(c.n) * groups * sizeof(float);
@@ -83,7 +84,7 @@ void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue,
     auto* a = static_cast<float*>(activation.contents);
     for (int i = 0; i < c.k; ++i)
         a[i] = 0.001f * static_cast<float>((i * 29) % 101 - 50);
-    initialize_weights(weights, c, layers);
+    initialize_weights(weights, c, layers,group_size);
 
     MatmulW8Params params{};
     params.M = 1;
@@ -91,7 +92,7 @@ void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue,
     params.K = c.k;
     params.a_row_stride = c.k;
     params.c_row_stride = c.n;
-    params.group_size = 128;
+    params.group_size = group_size;
     params.groups_per_row = groups;
 
     auto encode = ^(id<MTLCommandBuffer> command_buffer, int repeats) {
@@ -101,9 +102,7 @@ void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue,
         [encoder setBuffer:activation offset:0 atIndex:0];
         [encoder setBuffer:output offset:0 atIndex:2];
         [encoder setBytes:&params length:sizeof(params) atIndex:3];
-        [encoder setThreadgroupMemoryLength:
-                     static_cast<NSUInteger>(nr * 32 * sizeof(float))
-                                        atIndex:0];
+
         const int rows_per_tg = nr * nsg;
         for (int repeat = 0; repeat < repeats; ++repeat) {
             const NSUInteger layer =
@@ -148,6 +147,21 @@ void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue,
             wall_end - wall_start).count() / iterations;
     const double bandwidth =
         static_cast<double>(layer_bytes) / (gpu_us * 1.0e-6) / 1.0e9;
+    // Independently reconstruct the final dispatch, outside timed work.
+    const auto* final_weights=static_cast<const uint8_t*>(weights.contents)+
+        size_t((iterations-1)%layers)*layer_bytes;
+    const auto* final_scales=reinterpret_cast<const float*>(final_weights+qbytes);
+    const auto* result=static_cast<const float*>(output.contents);
+    for(int row=0;row<c.n;++row) {
+        double expected=0,magnitude=0;
+        for(int k=0;k<c.k;++k) {
+            const int nibble=(final_weights[size_t(row)*c.k/2+k/2]>>((k&1)*4))&15;
+            const double term=double(a[k])*(nibble-8)*final_scales[row*groups+k/group_size];
+            expected+=term;magnitude+=std::fabs(term);
+        }
+        if(!std::isfinite(result[row]) || std::fabs(double(result[row])-expected)>1e-6+2e-6*magnitude)
+            fail("GEMV differs from independent decoded-weight reference");
+    }
     const volatile float checksum =
         static_cast<const float*>(output.contents)[c.n - 1];
 
@@ -163,6 +177,7 @@ void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue,
 
 int main(int argc, char** argv) {
     @autoreleasepool {
+        const bool check_only=argc>1 && std::strcmp(argv[1],"--check-only")==0;
         const int iterations =
             argc > 1 ? std::max(1, std::atoi(argv[1])) : 300;
         const int warmup =
@@ -176,8 +191,10 @@ int main(int argc, char** argv) {
             fail("NR and NSG must be one of 1, 2, 4, or 8");
         }
 
+        const int group_size=argc>6?std::atoi(argv[6]):128;
+        if(group_size!=32 && group_size!=64 && group_size!=128)fail("group size must be 32, 64 or 128");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) fail("no Metal device");
+        if (!device) {if(check_only)return 77;fail("no Metal device");}
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!queue) fail("could not create Metal command queue");
 
@@ -189,6 +206,20 @@ int main(int argc, char** argv) {
                                error:&error];
         if (!library) fail("could not load metallib");
 
+        if(check_only) {
+            const Case tails[]={{"one",1,256},{"odd",3,256},{"tail",7,2048},{"tail",33,2048}};
+            for(int tile:{1,2,4,8}) {
+                MTLFunctionConstantValues* values=[[MTLFunctionConstantValues alloc] init];
+                [values setConstantValue:&tile type:MTLDataTypeInt atIndex:6];
+                auto function=[library newFunctionWithName:@"gemv_w4_f32a_i4b_f32c" constantValues:values error:&error];
+                if(!function)fail("could not specialize tail-check pipeline");
+                auto pipeline=[device newComputePipelineStateWithFunction:function error:&error];
+                if(!pipeline)fail("could not create tail-check pipeline");
+                for(int gs:{32,64,128})for(int groups:{1,4,8})for(const Case& c:tails)
+                    run_case(device,queue,pipeline,c,tile,groups,1,0,1,gs);
+            }
+            return 0;
+        }
         MTLFunctionConstantValues* constants =
             [[MTLFunctionConstantValues alloc] init];
         [constants setConstantValue:&nr
@@ -205,15 +236,18 @@ int main(int argc, char** argv) {
         if (!pipeline) fail("could not create W4 GEMV pipeline");
 
         std::printf(
-            "device=%s iterations=%d warmup=%d layers=%d\n",
-            device.name.UTF8String, iterations, warmup, layers);
+            "device=%s iterations=%d warmup=%d layers=%d group_size=%d\n",
+            device.name.UTF8String, iterations, warmup, layers,group_size);
         const Case cases[] = {
-            {"qkv", 6144, 2048},
+            {"qkv",6144,2048},
+            {"proj",12352,2048},
             {"out", 2048, 4096},
+            {"wide",8192,256},
+            {"thin",256,8192},
         };
         for (const Case& c : cases)
             run_case(device, queue, pipeline, c, nr, nsg, layers,
-                     warmup, iterations);
+                     warmup, iterations,group_size);
     }
     return 0;
 }

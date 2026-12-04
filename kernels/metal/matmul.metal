@@ -2178,7 +2178,6 @@ kernel void gemv_w4_f32a_i4b_f32c(
     device float*          C      [[buffer(2)]],
     device const float*    SCALES [[buffer(4)]],
     constant MatmulW8Params& p    [[buffer(3)]],
-    threadgroup float*     shmem  [[threadgroup(0)]],
     uint  tgx                     [[threadgroup_position_in_grid]],
     ushort lane                   [[thread_index_in_simdgroup]],
     ushort sgitg                  [[simdgroup_index_in_threadgroup]],
@@ -2192,14 +2191,16 @@ kernel void gemv_w4_f32a_i4b_f32c(
     // independent NR0-row tile and scans the full K dimension. This avoids
     // cross-SIMD reductions/barriers and exposes NSG*NR0 rows per threadgroup.
     const int r0 = ((int)tgx * (int)nsg + (int)sgitg) * NR0;
+    if(r0>=p.N)return;
     const int gpr = p.groups_per_row, gs = p.group_size;
     const uint row_bytes = (uint)p.K / 2;   // K/2 bytes per weight row
 
     device const uint8_t* bx[NR0MAX];
     device const float*   sc[NR0MAX];
     for (short row = 0; row < NR0; ++row) {
-        bx[row] = B + (uint)(r0 + row) * row_bytes;
-        sc[row] = SCALES + (uint)(r0 + row) * (uint)gpr;
+        const int valid_row=r0+row<p.N?r0+row:0;
+        bx[row] = B + (uint)valid_row * row_bytes;
+        sc[row] = SCALES + (uint)valid_row * (uint)gpr;
     }
     float sumf[NR0MAX]; for (short r=0;r<NR0;++r) sumf[r]=0.0f;
 
@@ -2225,6 +2226,7 @@ kernel void gemv_w4_f32a_i4b_f32c(
                 dot(av0,float4(1.0f))+dot(av1,float4(1.0f))+
                 dot(av2,float4(1.0f))+dot(av3,float4(1.0f));
             for (short r=0;r<NR0;++r) {
+                if(r0+r>=p.N)continue;
                 const uchar4 q0=*((device const uchar4*)(bx[r]+kb));
                 const uchar4 q1=*((device const uchar4*)(bx[r]+kb+4));
                 const int4 lo0=int4(q0&uchar4(15));
@@ -2256,6 +2258,7 @@ kernel void gemv_w4_f32a_i4b_f32c(
                 dot(av0, float4(1.0f)) +
                 dot(av1, float4(1.0f));
             for (short r = 0; r < NR0; ++r) {
+                if(r0+r>=p.N)continue;
                 const uchar4 q =
                     *((device const uchar4*)(bx[r] + kb));
                 const float4 lo =
@@ -2275,6 +2278,7 @@ kernel void gemv_w4_f32a_i4b_f32c(
             float ae = a[ke], ao = a[ke+1];
             int g = kb / (gs / 2);
             for (short r=0;r<NR0;++r) {
+                if(r0+r>=p.N)continue;
                 int byte = (int)bx[r][kb];
                 int lo = (byte&15)-8, hi=((byte>>4)&15)-8;
                 sumf[r] += (ae*(float)lo + ao*(float)hi)*sc[r][g];
