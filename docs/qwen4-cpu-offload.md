@@ -65,5 +65,31 @@ binary, token IDs, cache capacity and benchmark command before comparing cache
 or transport changes. The CPU baseline intentionally retains the existing
 `MoeSsdCache` implementation until the initial measurements finish.
 
+### Initial CPU measurements (2026-12-04)
+
+Before the cache rename, revision `bc194df`, Apple M5 Pro / 48 GiB RAM,
+NVFP4 max/RTN experts, BF16 PLE, W4G32 dense weights and W8PC head:
+
+| Expert cache | Prefill tokens/s | Decode tokens/s | Peak RSS (MiB) |
+|---|---:|---:|---:|
+| 512 MiB | 33.16 | 17.25 | 3266.0 |
+| 4096 MiB | 35.57 | 36.57 | 6355.3 |
+
+These are medians of three repeats **within one process**, after one warmup,
+using four CPU threads, 256 dummy input tokens, 64 generated tokens, greedy
+sampling and context 2048. They are diagnostic baselines, not five-process
+medians or real-prompt quality measurements. Generated token IDs matched across
+all repeats and both cache sizes. The larger-cache decode was nearly entirely
+warm, so its throughput does not establish cold-storage performance.
+
+The exported package is 61,876,868,164 bytes. Its 40,960,917,504-byte PLE table
+was sampled at the beginning, middle and end of all 128 source shards; all 384
+byte comparisons matched. A separate 18-input-token / 32-output-token Chinese
+prompt produced coherent text; this is a smoke check, not a model-quality score.
+
+Local commands, frozen binary, logs, token IDs, package metadata and sampled
+quantization errors are under
+`../bench-results/qwen4-nvfp4-cpu-baseline/` relative to the main repository.
+
 Reference: NVIDIA Model Optimizer
 [`NVFP4QTensor`](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/nvfp4_tensor.py).

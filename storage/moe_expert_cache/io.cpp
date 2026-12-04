@@ -1,4 +1,4 @@
-#include "storage/ssd_expert_cache/internal.h"
+#include "storage/moe_expert_cache/internal.h"
 
 #include "runtime/trace.h"
 #include "storage/mapped_file.h"
@@ -21,11 +21,11 @@
 #include <pthread/qos.h>
 #endif
 
-bool MoeSsdCache::read_exact(uint64_t offset, void* dst, size_t bytes) const {
+bool MoeExpertCache::read_exact(uint64_t offset, void* dst, size_t bytes) const {
     return transport_ && transport_->read(offset, dst, bytes);
 }
 
-const MoeSsdCache::ByteBuffer& MoeSsdCache::component_buffer(const Entry& entry,
+const MoeExpertCache::ByteBuffer& MoeExpertCache::component_buffer(const Entry& entry,
                                                               uint8_t component) {
     switch (component) {
     case 0: return entry.gate_up_data;
@@ -35,12 +35,12 @@ const MoeSsdCache::ByteBuffer& MoeSsdCache::component_buffer(const Entry& entry,
     }
 }
 
-MoeSsdCache::ByteBuffer& MoeSsdCache::component_buffer(Entry& entry, uint8_t component) {
-    return const_cast<MoeSsdCache::ByteBuffer&>(component_buffer(
+MoeExpertCache::ByteBuffer& MoeExpertCache::component_buffer(Entry& entry, uint8_t component) {
+    return const_cast<MoeExpertCache::ByteBuffer&>(component_buffer(
         static_cast<const Entry&>(entry), component));
 }
 
-uint64_t MoeSsdCache::component_offset(const Entry& entry, uint8_t component) {
+uint64_t MoeExpertCache::component_offset(const Entry& entry, uint8_t component) {
     switch (component) {
     case 0:
         return entry.gate_up->spec.data_file_offset(entry.expert);
@@ -53,7 +53,7 @@ uint64_t MoeSsdCache::component_offset(const Entry& entry, uint8_t component) {
     }
 }
 
-bool MoeSsdCache::has_contiguous_pair(const Entry& entry) {
+bool MoeExpertCache::has_contiguous_pair(const Entry& entry) {
     const auto& gate = entry.gate_up->spec;
     const auto& down = entry.down->spec;
     if (gate.precision != Precision::NVFP4 || down.precision != Precision::NVFP4) return false;
@@ -63,7 +63,7 @@ bool MoeSsdCache::has_contiguous_pair(const Entry& entry) {
            down.data_file_offset(e) + down.data_bytes == down.scales_file_offset(e);
 }
 
-void MoeSsdCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
+void MoeExpertCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
                                               bool low_priority) {
     if (entries.empty()) return;
     std::vector<Entry*> sorted = entries;
@@ -140,7 +140,7 @@ void MoeSsdCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
 
 // Fill one cache buffer with the payload at offset. A direct-capable buffer
 // receives the whole blocks that cover the payload, with no intermediate copy.
-bool MoeSsdCache::read_buffer(ByteBuffer& dst, uint64_t offset) {
+bool MoeExpertCache::read_buffer(ByteBuffer& dst, uint64_t offset) {
     if (dst.empty()) return true;
 #if !defined(__APPLE__)
     if (dst.is_view) return dst.data() != nullptr;  // Filled with the buffer it points into.
@@ -154,7 +154,7 @@ bool MoeSsdCache::read_buffer(ByteBuffer& dst, uint64_t offset) {
     return read_exact(offset, dst.data(), dst.size());
 }
 
-void MoeSsdCache::lock_read_buffer(ByteBuffer& buffer) {
+void MoeExpertCache::lock_read_buffer(ByteBuffer& buffer) {
     if (!lock_expert_pages_ || buffer.lock()) return;
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {
@@ -165,7 +165,7 @@ void MoeSsdCache::lock_read_buffer(ByteBuffer& buffer) {
 }
 
 #if !defined(__APPLE__)
-void MoeSsdCache::bind_pair_views(Entry& entry) {
+void MoeExpertCache::bind_pair_views(Entry& entry) {
     auto& gate = entry.gate_up_data;
     size_t position = gate.size();
     for (uint8_t i = 1; i < 4; ++i) {
@@ -176,7 +176,7 @@ void MoeSsdCache::bind_pair_views(Entry& entry) {
 }
 #endif
 
-bool MoeSsdCache::read_job(const IoJob& job) {
+bool MoeExpertCache::read_job(const IoJob& job) {
     if (job.entries.empty()) return false;
 #if defined(MOLLM_CUDA)
     const auto owner = component_buffer(*job.entries.front(), 0).arena;
@@ -389,7 +389,7 @@ bool MoeSsdCache::read_job(const IoJob& job) {
 // Called only as an I/O worker chooses its next operation. Queued transports
 // have one owner; blocking transports may have several workers under mutex_.
 // Each admitted logical expert is charged until its last component completes.
-void MoeSsdCache::admit_next_hint_locked() {
+void MoeExpertCache::admit_next_hint_locked() {
     if (prefetch_in_flight_ >= kPrefetchWindow ||
         (read_queue_ && !read_queue_->can_dispatch_hint()))
         return;
@@ -417,7 +417,7 @@ void MoeSsdCache::admit_next_hint_locked() {
     }
 }
 
-bool MoeSsdCache::take_io_job(IoJob& job, bool wait) {
+bool MoeExpertCache::take_io_job(IoJob& job, bool wait) {
     std::unique_lock<std::mutex> lock(mutex_);
     auto work_available = [&] {
         if (io_jobs_.empty() && low_priority_io_jobs_.empty() && !pending_predictions_.empty() && !stop_io_)
@@ -435,7 +435,7 @@ bool MoeSsdCache::take_io_job(IoJob& job, bool wait) {
     return true;
 }
 
-void MoeSsdCache::complete_io_job(const IoJob& job, bool ok, int slot) {
+void MoeExpertCache::complete_io_job(const IoJob& job, bool ok, int slot) {
     std::string trace_args;
     if (mollm_trace::enabled() && !job.entries.empty()) {
         const Entry& first = *job.entries.front();
@@ -494,7 +494,7 @@ void MoeSsdCache::complete_io_job(const IoJob& job, bool ok, int slot) {
     ready_cv_.notify_all();
 }
 
-void MoeSsdCache::io_worker_main(int worker_index) {
+void MoeExpertCache::io_worker_main(int worker_index) {
 #if defined(__APPLE__)
     // These threads unblock the foreground decode path. Explicitly keep them
     // out of the utility/background QoS classes when the compute pool is
@@ -563,7 +563,7 @@ void MoeSsdCache::io_worker_main(int worker_index) {
     }
 }
 
-void MoeSsdCache::cross_layer_worker_main() {
+void MoeExpertCache::cross_layer_worker_main() {
     if (mollm_trace::enabled()) mollm_trace::set_thread_name("ssd-predict");
     for (;;) {
         std::function<void()> task;

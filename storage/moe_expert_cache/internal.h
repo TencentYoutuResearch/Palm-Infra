@@ -1,6 +1,6 @@
 #pragma once
 
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 #include "runtime/cuda_host_memory_budget.h"
 #include "runtime/threading.h"
 
@@ -33,7 +33,7 @@ struct MoeCudaDeviceScope {
 // pread() overwrites every byte in a component. std::vector::resize() clears
 // these multi-megabyte buffers first, making request_many CPU-bound as the
 // cache grows. Allocate them uninitialized instead.
-struct MoeSsdCache::ResidentArena {
+struct MoeExpertCache::ResidentArena {
     uint8_t* base = nullptr;
     size_t capacity = 0, used = 0;
     bool locked = false;
@@ -98,7 +98,7 @@ struct MoeSsdCache::ResidentArena {
 // Pool mutation is serialized by the cache mutex, or by exclusive teardown
 // after workers stop. Only unpinned, completed entries return buffers here;
 // I/O workers access active ByteBuffers.
-struct MoeSsdCache::BufferPool {
+struct MoeExpertCache::BufferPool {
 #if defined(__APPLE__)
     struct Mapping {
         uint8_t* storage = nullptr;
@@ -163,7 +163,7 @@ struct MoeSsdCache::BufferPool {
 // these multi-megabyte buffers first, making request_many CPU-bound as the
 // cache grows. Avoid clearing the payload in userspace.
 #if defined(__APPLE__)
-struct MoeSsdCache::ByteBuffer {
+struct MoeExpertCache::ByteBuffer {
     BufferPool* pool = nullptr;
     std::shared_ptr<ResidentArena> arena;
     uint8_t* slice = nullptr;
@@ -286,7 +286,7 @@ struct MoeSsdCache::ByteBuffer {
     const uint8_t* data() const { return arena ? slice : storage ? storage + payload_offset : nullptr; }
 };
 #else
-struct MoeSsdCache::ByteBuffer {
+struct MoeExpertCache::ByteBuffer {
     struct Free { void operator()(uint8_t* p) const { std::free(p); } };
     std::unique_ptr<uint8_t, Free> storage;
     std::shared_ptr<ResidentArena> arena;
@@ -394,7 +394,7 @@ struct MoeSsdCache::ByteBuffer {
 #endif
 
 // Entry lifetime and slot allocation are serialized by the cache mutex.
-struct MoeSsdCache::DemandSlots {
+struct MoeExpertCache::DemandSlots {
     ResidentArena mapping;
     std::unique_ptr<mollm::DestinationRegistration> registration;
     size_t stride = 0, component_span = 0, file_alignment = 1;
@@ -412,12 +412,12 @@ struct MoeSsdCache::DemandSlots {
 
 // Queue and subscription state are protected by cache.mutex_. Workers hold
 // weak references so abandoning a forward never extends its lifetime.
-struct MoeSsdCache::ReadyQueue final : ExpertReadyQueue {
-    ReadyQueue(MoeSsdCache& owner, const ExpertSource* gate, const ExpertSource* down,
+struct MoeExpertCache::ReadyQueue final : ExpertReadyQueue {
+    ReadyQueue(MoeExpertCache& owner, const ExpertSource* gate, const ExpertSource* down,
                const std::vector<int>& experts)
         : ExpertReadyQueue(gate, down, experts), cache(owner) {}
     std::vector<int> next_ids(bool wait) override;
-    MoeSsdCache& cache;
+    MoeExpertCache& cache;
     std::vector<int> ready;
     std::atomic<uint64_t> generation{0};
     size_t loading = 0;
@@ -427,7 +427,7 @@ struct MoeSsdCache::ReadyQueue final : ExpertReadyQueue {
 // Producers update the queue and its generation under mutex_. Waiters poll
 // only the signal outside the lock, then retest the authoritative predicate.
 template<typename Predicate>
-void MoeSsdCache::wait_for_queue(std::unique_lock<std::mutex>& lock, std::condition_variable& cv,
+void MoeExpertCache::wait_for_queue(std::unique_lock<std::mutex>& lock, std::condition_variable& cv,
                                  const std::atomic<bool>& poll, const std::atomic<uint64_t>& generation,
                                  Predicate ready) {
     while (!ready()) {
@@ -444,7 +444,7 @@ void MoeSsdCache::wait_for_queue(std::unique_lock<std::mutex>& lock, std::condit
     }
 }
 
-struct MoeSsdCache::Entry {
+struct MoeExpertCache::Entry {
     // The pool outlives all entries, including during cache teardown.
     DemandSlots* pool = nullptr;
     uint8_t* slot = nullptr;

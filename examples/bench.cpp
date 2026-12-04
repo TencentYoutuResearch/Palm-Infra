@@ -114,13 +114,13 @@ void human_row_text(const char* key, const char* value) {
     std::printf(" %-14s %12s\n", key, value);
 }
 
-uint64_t ssd_wait_ns(const MoeSsdCache::Stats& stats) {
+uint64_t ssd_wait_ns(const MoeExpertCache::Stats& stats) {
     uint64_t total = 0;
     for (const auto& layer : stats.layers) total += layer.acquire_wait_ns;
     return total;
 }
 
-void print_kv_ssd_phase(const char* phase, const MoeSsdCache::Stats& stats,
+void print_kv_ssd_phase(const char* phase, const MoeExpertCache::Stats& stats,
                         int tokens, const char* token_kind) {
     const double divisor = tokens > 0 ? static_cast<double>(tokens) : 0.0;
     auto mb_per_token = [&](uint64_t bytes) {
@@ -183,7 +183,7 @@ void print_kv_ssd_phase(const char* phase, const MoeSsdCache::Stats& stats,
                 divisor > 0.0 ? ssd_wait_ns(stats) / 1e6 / divisor : 0.0);
 }
 
-void print_human_ssd_phase(const MoeSsdCache::Stats& stats, int tokens,
+void print_human_ssd_phase(const MoeExpertCache::Stats& stats, int tokens,
                            const char* token_kind) {
     const double divisor = tokens > 0 ? static_cast<double>(tokens) : 0.0;
     auto mb_per_token = [&](uint64_t bytes) {
@@ -229,8 +229,8 @@ void print_kv_summary(double load_ms, double load_warmup_ms, size_t load_warmup_
                       const GenerationMetrics& m,
                       const GenerationResult& result, double total_ms,
                       const LLMEngine& engine, const CliCommonOptions& opts,
-                      const MoeSsdCache::Stats& prefill_ssd,
-                      const MoeSsdCache::Stats& decode_ssd,
+                      const MoeExpertCache::Stats& prefill_ssd,
+                      const MoeExpertCache::Stats& decode_ssd,
                       double pack_ms, long long pack_calls,
                       double q8_quant_a_ms, long long q8_quant_a_calls,
                       double mm_ms) {
@@ -431,8 +431,8 @@ void print_human_summary(double load_ms, double load_warmup_ms, size_t load_warm
                          const GenerationMetrics& m,
                          const GenerationResult& result, double total_ms,
                          const LLMEngine& engine, const CliCommonOptions& opts,
-                         const MoeSsdCache::Stats& prefill_ssd,
-                         const MoeSsdCache::Stats& decode_ssd,
+                         const MoeExpertCache::Stats& prefill_ssd,
+                         const MoeExpertCache::Stats& decode_ssd,
                          double pack_ms, long long pack_calls,
                          double q8_quant_a_ms, long long q8_quant_a_calls,
                          double mm_ms) {
@@ -705,7 +705,7 @@ int main(int argc, char** argv) {
         }
 
         GenerationResult result;
-        MoeSsdCache::Stats prefill_ssd;
+        MoeExpertCache::Stats prefill_ssd;
         auto total_start = std::chrono::steady_clock::now();
         if (!generate_tokens(engine, tokenizer, prompt_ids, opts.max_new_tokens,
                              benchmark_eos_id, result, error, {}, true, nullptr, -1,
@@ -733,7 +733,7 @@ int main(int argc, char** argv) {
 
         GenerationMetrics metrics = compute_generation_metrics(prompt_ids.size(), result);
         metrics.total_ms = total_ms;
-        const MoeSsdCache::Stats decode_ssd = engine.moe_ssd_stats();
+        const MoeExpertCache::Stats decode_ssd = engine.moe_ssd_stats();
 
         // Pack-A profiling counters.
         double pack_ms = mollm_pack_a_total_ms();

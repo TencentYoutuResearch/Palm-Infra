@@ -8,7 +8,7 @@
 #include "kernels/cpu/matmul/matmul.h"
 #include "kernels/cpu/moe/moe_routing.h"
 #include "runtime/trace.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 
 #include <cstdio>
 #include <cstring>

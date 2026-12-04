@@ -9,7 +9,7 @@
 
 class ExpertProvider;
 class ExpertReadyQueue;
-class MoeSsdCache;
+class MoeExpertCache;
 
 // Stable source identity. The provider owns sources and outlives all leases.
 // Storage-specific descriptors belong to the provider, not to compute code.
@@ -64,7 +64,7 @@ public:
     void finish_use() noexcept;
 
 private:
-    friend class MoeSsdCache;
+    friend class MoeExpertCache;
     ExpertProvider* owner_ = nullptr;
     void* token_ = nullptr;
     uint64_t use_ = 0;

@@ -118,7 +118,7 @@ bool configure_weight_metadata(Tensor& tensor,
 
     // Native NVFP4 routed experts have a per-expert global scale, while a
     // graph constant describes the aggregate of every expert in a layer.
-    // They must therefore be presented through MoeSsdCache, which constructs
+    // They must therefore be presented through MoeExpertCache, which constructs
     // one Tensor per expert and can attach the correct scalar.
     if (tensor.prec == Precision::NVFP4) {
         std::fprintf(stderr,

@@ -3,7 +3,7 @@
 #include "backends/cpu/moe_ops.h"
 #include "core/fp16.h"
 #include "kernels/cpu/moe/moe.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 #include "core/tensor.h"
 #include "runtime/threading.h"
 #include "runtime/expert_provider.h"
@@ -515,7 +515,7 @@ int main() {
     ssd_down.precision = Precision::FP16;
     ssd_down.data_offset = (uint64_t)(experts_gate_up_h.size() * sizeof(__fp16));
     ssd_down.data_bytes = (uint64_t)(H * I * sizeof(__fp16));
-    MoeSsdCache ssd_cache;
+    MoeExpertCache ssd_cache;
     CHECK(ssd_cache.open(ssd_path, (size_t)(ssd_gu.data_bytes + ssd_down.data_bytes)),
           "open MoE SSD numerical cache");
     CHECK(ssd_cache.add_source(ssd_gu) && ssd_cache.add_source(ssd_down),

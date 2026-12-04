@@ -2,7 +2,7 @@
 
 #include "backends/cpu/moe_ops.h"
 #include "kernels/cpu/matmul/gguf_iq_tables.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 #include "runtime/threading.h"
 #include "runtime/trace.h"
 #import <Foundation/Foundation.h>
@@ -101,7 +101,7 @@ HostFfnResult MetalHostMoeFfn::run_ready_batch(
     if (down_input_weights || leases.size() != B || !x || !result || hidden != H ||
         intermediate != I || limit != 10.0f || !impl_->error.empty())
         return HostFfnResult::Declined;
-    auto* cache = dynamic_cast<MoeSsdCache*>(&provider);
+    auto* cache = dynamic_cast<MoeExpertCache*>(&provider);
     if (!cache) return HostFfnResult::Declined;
     mollm_trace::ScopedEvent batch_trace("compute", "moe.metal_iq_ffn_batch");
     auto& p = *impl_;

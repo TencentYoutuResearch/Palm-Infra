@@ -2,7 +2,7 @@
 #include "kernels/cpu/matmul/gguf_k.h"
 #include "storage/mapped_file.h"
 #include "engine/tokenizer.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -544,7 +544,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                                     "MoE expert storage metadata\n");
                     return false;
                 }
-                auto cache = std::make_unique<MoeSsdCache>(cfg_.device == Device::CUDA &&
+                auto cache = std::make_unique<MoeExpertCache>(cfg_.device == Device::CUDA &&
                     cfg_.moe_expert_decode_poll && cfg_.moe_ssd_io_decode_poll);
                 // Full-Metal decode uses this host cache only for short CPU
                 // prefill and for carrying expert-source metadata. Giving it

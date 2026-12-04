@@ -8,7 +8,7 @@
 #include "kernels/cpu/matmul/gguf_k.h"
 
 #include "runtime/host_compute.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 #include "runtime/trace.h"
 #include "runtime/cuda_host_memory_budget.h"
 #include <algorithm>

@@ -79,9 +79,9 @@ set(SOURCES
     storage/dual_source_transport.cpp
     storage/range_transport.cpp
     storage/byte_ranges.cpp
-    storage/ssd_expert_cache/provider.cpp
-    storage/ssd_expert_cache/cache.cpp
-    storage/ssd_expert_cache/io.cpp
+    storage/moe_expert_cache/provider.cpp
+    storage/moe_expert_cache/cache.cpp
+    storage/moe_expert_cache/io.cpp
     # graph
     graph/io.cpp
     backends/cpu/attention_ops.cpp
@@ -1780,6 +1780,8 @@ install(FILES ${PUBLIC_CPU_BACKEND_HEADERS}
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mollm/backends/cpu)
 install(FILES ${PUBLIC_STORAGE_HEADERS}
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mollm/storage)
+install(FILES storage/moe_expert_cache/cache.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mollm/storage/moe_expert_cache)
 install(FILES storage/ssd_expert_cache/cache.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mollm/storage/ssd_expert_cache)
 install(FILES ${PUBLIC_GRAPH_HEADERS}

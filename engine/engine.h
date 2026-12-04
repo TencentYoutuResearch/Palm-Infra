@@ -11,7 +11,7 @@
 #include "engine/sampler.h"
 #include "core/tensor.h"
 #include "runtime/threading.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 
 #include <array>
 #include <memory>
@@ -318,8 +318,8 @@ public:
         return metal_host_moe_backend_
             ? metal_host_moe_backend_->completed_host_moe_batches() : 0;
     }
-    MoeSsdCache::Stats moe_ssd_stats() const {
-        return moe_ssd_cache_ ? moe_ssd_cache_->stats() : MoeSsdCache::Stats{};
+    MoeExpertCache::Stats moe_ssd_stats() const {
+        return moe_ssd_cache_ ? moe_ssd_cache_->stats() : MoeExpertCache::Stats{};
     }
     void reset_moe_ssd_stats() {
         if (moe_ssd_cache_) moe_ssd_cache_->reset_stats();
@@ -377,7 +377,7 @@ private:
         mmap_weight_exclusion_ranges_;
     std::vector<std::pair<void*, size_t>> locked_dense_ranges_;
     // Optional demand-paged storage for routed MoE experts.
-    std::unique_ptr<MoeSsdCache> moe_ssd_cache_;
+    std::unique_ptr<MoeExpertCache> moe_ssd_cache_;
     // Full package-level metadata JSON fields (model_name, architecture,
     // quantization, num_layers, hidden_size, num_heads, n_ctx, vocab_size,
     // prefill_seq_len, ...). Populated in load_package(); exposed via

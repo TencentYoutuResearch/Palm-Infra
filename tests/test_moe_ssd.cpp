@@ -1,7 +1,7 @@
 #include "storage/mapped_file.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include "kernels/cpu/matmul/gguf_k.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 #include "runtime/expert_prediction.h"
 
 #include <chrono>
@@ -106,7 +106,7 @@ public:
 
 void test_layer_hints() {
     auto transport = std::make_shared<PausedReads>();
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     check(cache.open(transport, 64, 1, true, false), "open single-worker hint cache");
     auto next_gate = spec("g1", 0), next_down = spec("d1", 12);
     next_gate.layer = next_down.layer = 1;
@@ -157,7 +157,7 @@ void test_layer_hints() {
 
 void test_hint_does_not_refresh_cache() {
     auto transport = std::make_shared<PausedReads>();
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     check(cache.open(transport, 16, 1, true, false) && cache.add_source(spec("g", 0)) &&
           cache.add_source(spec("d", 12)) && cache.set_global_capacity_pool(true),
           "open two-entry hint recency cache");
@@ -176,7 +176,7 @@ void test_hint_does_not_refresh_cache() {
 }
 
 void test_consumed_active_victim() {
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     auto g1 = spec("g1", 0), d1 = spec("d1", 12);
     g1.layer = d1.layer = 1;
     check(cache.open(std::make_shared<PausedReads>(), 8, 1, true, false) &&
@@ -254,7 +254,7 @@ void test_consumed_active_victim() {
     rejected("an outstanding raw view prevents active reuse, even after a later lease");
 
     // Put a protected, older expert before a consumed one in global order.
-    MoeSsdCache pair;
+    MoeExpertCache pair;
     check(pair.open(std::make_shared<PausedReads>(), 16, 1, true, false) &&
           pair.add_source(spec("g0", 0)) && pair.add_source(spec("d0", 12)) &&
           pair.add_source(g1) && pair.add_source(d1) && pair.set_global_capacity_pool(true),
@@ -275,7 +275,7 @@ void test_consumed_active_victim() {
 
 void test_active_decode_wait() {
     auto transport = std::make_shared<ActiveQueueReads>();
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     check(cache.open(transport, 24, 2, false, false, true), "open active decode cache");
     check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
           "register active decode sources");
@@ -312,7 +312,7 @@ void test_active_decode_wait() {
 
 void test_ready_queue() {
     auto transport = std::make_shared<PausedReads>();
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     check(cache.open(transport, 24, 2, false, false), "open ready queue cache");
     check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
           "register ready queue weights");
@@ -391,7 +391,7 @@ public:
 
 void test_demand_slots() {
     auto transport = std::make_shared<RegisteredReads>();
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     check(cache.open(transport, 128, 1, false, false), "open one-slot cache");
     check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
           "register slot sources");
@@ -442,7 +442,7 @@ void test_readiness_counters() {
     const std::string path = "/tmp/mollm_test_moe_ssd_readiness.bin";
     { std::ofstream out(path, std::ios::binary);
       const uint16_t data[12] = {}; out.write(reinterpret_cast<const char*>(data), sizeof(data)); }
-    MoeSsdCache cache;
+    MoeExpertCache cache;
     check(cache.open(path, 24, 1, false, false), "open readiness counter cache");
     check(cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
           "add readiness counter sources");
@@ -502,7 +502,7 @@ void test_aligned_reads() {
         return x;
     };
     for (bool locked : {false, true}) for (bool reuse : {false, true}) {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         const size_t capacity = (reuse ? 48 : 16) * page;
         check(cache.open(path, capacity, 4, false, locked) &&
               cache.set_global_capacity_pool(true), "open aligned read cache");
@@ -562,7 +562,7 @@ void test_aligned_reads() {
               "capacity checks include read padding before allocation");
     }
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 8 * page) && cache.set_global_capacity_pool(true) &&
               cache.add_source(spec("small", 0)) && !cache.set_read_alignment(4096),
               "reject component lengths with unsupported page rounding");
@@ -601,7 +601,7 @@ int main() {
     // Resident loading uses the same expert layouts but sizes itself for the
     // complete model. Every later route must be a hit, without disk reads.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 1), "open resident expert provider");
         check(cache.add_source(spec("resident_gate", 0)) &&
                   cache.add_source(spec("resident_down", 12)),
@@ -689,7 +689,7 @@ int main() {
             const std::string saved_native = previous ? previous : "";
             setenv("MOLLM_RESIDENT_NVFP4_MMA_LAYOUT", "1", 1);
             {
-                MoeSsdCache cache;
+                MoeExpertCache cache;
                 auto native_spec = spec("native_gate", 0);
                 native_spec.num_experts = 1; native_spec.rows = 16; native_spec.cols = 64;
                 native_spec.precision = Precision::NVFP4; native_spec.group_size = 16;
@@ -770,7 +770,7 @@ int main() {
                     }
                 }
                 {std::ofstream file(code_path,std::ios::binary);file.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());}
-                MoeSsdCache cache;
+                MoeExpertCache cache;
                 check(cache.open(code_path,1)&&cache.add_source(gate_spec)&&cache.add_source(down_spec),"create bounded gate-code cache fixture");
                 const auto* gate=cache.find_source("code_gate");const auto* down=cache.find_source("code_down");
                 setenv(names[0],"1",1);
@@ -822,7 +822,7 @@ int main() {
             std::remove(code_path.c_str());
         }
         {
-            MoeSsdCache cache;
+            MoeExpertCache cache;
             check(cache.open(path, 1) && cache.add_source(spec("device_gate", 0)) &&
                 cache.add_source(spec("device_down", 12)), "create device-resident cache");
             const auto* gate = cache.find_source("device_gate");
@@ -871,7 +871,7 @@ int main() {
 
     // Leases protect resident payloads independently of cache-retention policy.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16), "open two-pair lease cache");
         check(cache.add_source(spec("lease_gate", 0)) &&
                   cache.add_source(spec("lease_down", 12)), "register lease sources");
@@ -924,7 +924,7 @@ int main() {
             out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
         for (bool locked : {false, true}) {
-            MoeSsdCache cache;
+            MoeExpertCache cache;
             check(cache.open(resized_path, 16 * page, 2, false, locked),
                   "open mixed-size expert cache");
             check(cache.set_global_capacity_pool(true), "share mixed-size cache");
@@ -1014,8 +1014,8 @@ int main() {
         { std::ofstream out(path, std::ios::binary);
           out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
         for (bool locked : {false, true}) {
-            MoeSsdCache cache, other;
-            auto configure = [&](MoeSsdCache& c) {
+            MoeExpertCache cache, other;
+            auto configure = [&](MoeExpertCache& c) {
                 check(c.open(path, 40 * page, 2, false, locked) &&
                       c.set_global_capacity_pool(true), "open per-instance buffer pool");
                 auto part = [&](const char* name, int layer, size_t offset, size_t size) {
@@ -1128,7 +1128,7 @@ int main() {
     // Reject corrupt package metadata during registration, before an I/O
     // worker can turn it into a short read or an overflowing allocation.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16), "open metadata-validation cache");
         auto past_end = spec("past_end", sizeof(contents));
         check(!cache.add_source(past_end), "reject expert data beyond package");
@@ -1175,7 +1175,7 @@ int main() {
             out.data_bytes = 34;
             return out;
         };
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(gguf_path, bytes.size()), "open native GGUF cache");
         check(cache.add_source(gguf_spec("gguf_gate", 0)) &&
                   cache.add_source(gguf_spec("gguf_down", 68)),
@@ -1226,7 +1226,7 @@ int main() {
             return out;
         };
 
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(bg128_path, 2 * block_bytes),
               "open embedded-scale BG128 cache");
         check(cache.add_source(bg128_spec("bg128_gate", 0)) &&
@@ -1284,7 +1284,7 @@ int main() {
             out.scales_bytes = 1;
             return out;
         };
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(mxfp4_path, bytes.size()),
               "open MXFP4 cache");
         check(cache.add_source(mx_spec("mx_gate", 0, 32)) &&
@@ -1360,7 +1360,7 @@ int main() {
             return out;
         };
 
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(nvfp4_path, 2 * (data_bytes + scale_bytes)),
               "open pair-packed NVFP4 cache");
         auto calibrated_gate = nv_spec("nvfp4_gate", 0, 2 * data_bytes);
@@ -1459,7 +1459,7 @@ int main() {
             "interleaved_down", 12 * sizeof(uint16_t));
         gate_spec.expert_stride = 4 * sizeof(uint16_t);
         down_spec.expert_stride = 4 * sizeof(uint16_t);
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(interleaved_path, 8),
               "open expert-interleaved cache");
         check(cache.add_source(gate_spec) && cache.add_source(down_spec),
@@ -1475,7 +1475,7 @@ int main() {
     }
 
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16), "open cache");  // holds exactly two expert pairs
         check(cache.add_source(spec("./gate", 0)), "add gate source");
         check(cache.add_source(spec("./down", 6 * sizeof(uint16_t))), "add down source");
@@ -1499,7 +1499,7 @@ int main() {
         check(cache.acquire(gate, down, 1, gu, dw), "cache hit expert one");
         check(cache.acquire(gate, down, 2, gu, dw), "load expert two");
         check(cache.acquire(gate, down, 0, gu, dw), "load expert zero and evict LRU");
-        MoeSsdCache::Stats stats = cache.stats();
+        MoeExpertCache::Stats stats = cache.stats();
         check(stats.hits == 1 && stats.misses == 3, "hit/miss accounting");
         check(stats.evictions == 1, "LRU eviction accounting");
         check(stats.resident_bytes == 16, "cache capacity accounting");
@@ -1522,7 +1522,7 @@ int main() {
     // A bounded route window can release a consumed pair and immediately make
     // room for the next expert without invalidating the still-needed entries.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16, 2), "open sliding-window cache");
         check(cache.add_source(spec("gate", 0)), "add sliding-window gate source");
         check(cache.add_source(spec("down", 6 * sizeof(uint16_t))),
@@ -1552,7 +1552,7 @@ int main() {
     // With room for all three pairs, request adjacent experts together and
     // verify independent expert-pair jobs preserve every tensor slice.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 8), "open coalesced async cache");
         check(cache.add_source(spec("gate", 0)), "add coalesced gate source");
         check(cache.add_source(spec("down", 6 * sizeof(uint16_t))),
@@ -1574,7 +1574,7 @@ int main() {
               "coalesced expert two bytes match");
         check(cache.acquire(gate, down, 1, gu, dw),
               "finish adjacent expert-pair requests");
-        MoeSsdCache::Stats stats = cache.stats();
+        MoeExpertCache::Stats stats = cache.stats();
         check(stats.misses == 3 && stats.bytes_read == 24,
               "coalesced reads preserve miss and byte accounting");
     }
@@ -1583,7 +1583,7 @@ int main() {
     // that the deferred requests are scheduled as earlier reads complete,
     // rather than blocking the caller before any compute can overlap them.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 8, 2), "open one-entry async cache");
         check(cache.add_source(spec("gate", 0)), "add async gate source");
         check(cache.add_source(spec("down", 6 * sizeof(uint16_t))), "add async down source");
@@ -1596,7 +1596,7 @@ int main() {
         check(cache.acquire(gate, down, 0, gu, dw), "acquire queued expert zero");
         check(cache.acquire(gate, down, 1, gu, dw), "acquire deferred expert one");
         check(cache.acquire(gate, down, 2, gu, dw), "acquire deferred expert two");
-        MoeSsdCache::Stats stats = cache.stats();
+        MoeExpertCache::Stats stats = cache.stats();
         check(stats.misses == 3, "deferred requests issue one read each");
         check(stats.evictions == 2, "one-entry cache evicts between deferred requests");
     }
@@ -1605,7 +1605,7 @@ int main() {
     // that the cross-layer helper schedules only that lookup-table route and
     // that ordinary demand feedback records both ranks as useful.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 2, true),
               "open exact hash-prefetch cache");
         check(cache.add_source(spec("hash_gate", 0)) &&
@@ -1660,7 +1660,7 @@ int main() {
     // Restore the backing file and verify that the next acquire removes the
     // failed entry, queues a fresh read, and succeeds.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 8, 1), "open retry cache");
         check(cache.add_source(spec("retry_gate", 0)), "add retry gate source");
         check(cache.add_source(spec("retry_down", 6 * sizeof(uint16_t))),
@@ -1695,7 +1695,7 @@ int main() {
     // layers need 8 bytes each for that baseline; layer zero gets the other
     // 16 bytes and can retain all three of its expert pairs.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 32, 2), "open shallow-favoring cache");
         auto gate0 = spec("gate0", 0);
         auto down0 = spec("down0", 6 * sizeof(uint16_t));
@@ -1725,7 +1725,7 @@ int main() {
     // evicts the global LRU rather than failing because layer one has no local
     // quota left.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 2), "open global-pool cache");
         auto gate0 = spec("global_gate0", 0);
         auto down0 = spec("global_down0", 6 * sizeof(uint16_t));
@@ -1763,7 +1763,7 @@ int main() {
     // layer's cached route and a cache smaller than one full forward pass
     // collapses to zero hits.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 2),
               "open forward-aware global cache");
         auto gate0 = spec("forward_gate0", 0);
@@ -1816,7 +1816,7 @@ int main() {
     // changed early-layer route should sacrifice the farthest future layer,
     // not the immediately following layer.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 2),
               "open retained-route global cache");
         auto gate0 = spec("retained_gate0", 0);
@@ -1873,7 +1873,7 @@ int main() {
     // not reserve the previous token's route. Clearing cross-token retention
     // must make the oldest former route entry evictable again.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 2),
               "open exact-route retention cache");
         auto gate0 = spec("exact_retain_gate0", 0);
@@ -1918,7 +1918,7 @@ int main() {
     {
         auto run_pressure_case = [&](size_t capacity, bool expect_left_eviction,
                                      const char* label, bool refill = false) {
-            MoeSsdCache cache;
+            MoeExpertCache cache;
             check(cache.open(path, capacity, 2), label);
             auto gate0 = spec("pressure_gate0", 0);
             auto down0 = spec("pressure_down0", 6 * sizeof(uint16_t));
@@ -2001,7 +2001,7 @@ int main() {
     // Otherwise the leading miss can evict expert zero before request_many()
     // reaches the trailing hit.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16, 2), "open route-protection cache");
         check(cache.add_source(spec("route_gate", 0)) &&
                   cache.add_source(
@@ -2029,7 +2029,7 @@ int main() {
     // A backend handoff may discard CPU-resident payloads while retaining the
     // registered package sources and I/O workers for later prefill calls.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16, 1), "open clear-resident cache");
         check(cache.add_source(spec("clear_gate", 0)) &&
               cache.add_source(spec("clear_down", 6 * sizeof(uint16_t))),
@@ -2053,7 +2053,7 @@ int main() {
     // tail rank. Use a zero-entry prefetch window so this test exercises the
     // policy without generating irrelevant I/O.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16, 1), "open adaptive-prediction cache");
         check(cache.add_source(spec("adaptive_gate", 0)) &&
               cache.add_source(spec("adaptive_down", 6 * sizeof(uint16_t))),
@@ -2083,7 +2083,7 @@ int main() {
     // Logical load origin and eventual usefulness are independent events: a
     // prefill-interval prefetch can be consumed during a later decode interval.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 8, 1), "open useful-prefetch cache");
         check(cache.add_source(spec("useful_gate", 0)) &&
                   cache.add_source(spec("useful_down", 6 * sizeof(uint16_t))),
@@ -2107,7 +2107,7 @@ int main() {
     // Track cache pollution separately from useful demand residency, and flag
     // an expert which has to be reloaded immediately after eviction.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 16, 1), "open cache-statistics cache");
         check(cache.add_source(spec("stats_gate", 0)) &&
               cache.add_source(spec("stats_down", 6 * sizeof(uint16_t))),
@@ -2146,7 +2146,7 @@ int main() {
     // A layer with a completely hot route need not copy/score activations.
     // A confirmed speculative first use is still a saved read.
     {
-        MoeSsdCache cache;
+        MoeExpertCache cache;
         check(cache.open(path, 24, 1, true) &&
               cache.add_source(spec("hot_gate", 0)) &&
               cache.add_source(spec("hot_down", 6 * sizeof(uint16_t))), "set up hot-layer policy");

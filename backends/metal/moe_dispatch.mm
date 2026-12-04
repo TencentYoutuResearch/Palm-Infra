@@ -10,7 +10,7 @@
 #include "kernels/cpu/moe/moe_routing.h"
 #include "kernels/metal/metal_common.h"
 #include "runtime/trace.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 
 #include <algorithm>
 #include <cassert>

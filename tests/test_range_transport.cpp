@@ -1,7 +1,7 @@
 // Ranged-read transports and an expert cache served from memory instead of a file.
 #include "storage/range_transport.h"
 #include "storage/dual_source_transport.h"
-#include "storage/ssd_expert_cache/cache.h"
+#include "storage/moe_expert_cache/cache.h"
 
 #include <atomic>
 #include <cstdint>
@@ -82,7 +82,7 @@ MoeSsdTensorSpec spec(const char* name, uint64_t offset) {
 }
 
 // The cache hands out the same expert payloads whichever transport serves the package.
-bool borrow_all(MoeSsdCache& cache, const uint16_t* package) {
+bool borrow_all(MoeExpertCache& cache, const uint16_t* package) {
     auto* gate = cache.find_source("g");
     auto* down = cache.find_source("d");
     if (!gate || !down) return false;
@@ -278,7 +278,7 @@ int main() {
             MoeSsdTensorSpec down = spec("d", 5000 + 3 * 70000);
             gate.cols = down.cols = 35000;
             gate.data_bytes = down.data_bytes = 35000 * sizeof(uint16_t);
-            MoeSsdCache cache;
+            MoeExpertCache cache;
             check(cache.open(direct, 16 * 70000, 2, false, false) && cache.add_source(gate) &&
                   cache.add_source(down), "open a cache on a direct transport");
             const uint64_t cached_before = direct->cached_reads();
@@ -345,7 +345,7 @@ int main() {
             fp4_down.scales_offset = fp4_down.data_offset + fp4_down.data_bytes;
             const size_t pair_size = 2 * (fp4_gate.data_bytes + fp4_gate.scales_bytes);
             fp4_gate.expert_stride = fp4_down.expert_stride = pair_size;
-            MoeSsdCache packed;
+            MoeExpertCache packed;
             const bool opened = packed.open(direct, pair_size, 2, false, false, true) &&
                 packed.add_source(fp4_gate) && packed.add_source(fp4_down);
             check(opened, "register packed NVFP4 expert pair");
@@ -427,13 +427,13 @@ int main() {
         out.write(reinterpret_cast<const char*>(package), sizeof(package));
     }
     {
-        MoeSsdCache from_file;
+        MoeExpertCache from_file;
         check(from_file.open(package_path, 24, 1, false, false) &&
               from_file.add_source(spec("g", 0)) && from_file.add_source(spec("d", 12)) &&
               borrow_all(from_file, package), "cache served from a file");
     }
     {
-        MoeSsdCache from_memory;
+        MoeExpertCache from_memory;
         check(from_memory.open(std::make_shared<mollm::MemoryRangeTransport>(package, sizeof(package)),
                                24, 1, false, false) &&
               from_memory.add_source(spec("g", 0)) && from_memory.add_source(spec("d", 12)) &&
@@ -445,7 +445,7 @@ int main() {
         check(!from_memory.add_source(spec("past", 24)), "source beyond the transport is rejected");
     }
     {
-        MoeSsdCache closed;
+        MoeExpertCache closed;
         check(!closed.open(std::shared_ptr<mollm::RangeTransport>(), 24, 1, false, false),
               "null transport is rejected");
         check(!closed.open(package_path + ".missing", 24, 1, false, false), "missing package is rejected");

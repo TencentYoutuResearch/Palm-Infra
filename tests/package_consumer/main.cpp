@@ -15,7 +15,11 @@
 #include <runtime/expert_provider.h>
 #include <storage/mapped_file.h>
 #include <storage/byte_ranges.h>
+#include <storage/moe_expert_cache/cache.h>
 #include <storage/ssd_expert_cache/cache.h>
+#include <type_traits>
+
+static_assert(std::is_same_v<MoeSsdCache, MoeExpertCache>);
 
 int main() {
     EngineConfig config;
