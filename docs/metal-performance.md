@@ -4,6 +4,32 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## SIMD softmax/top-k routing
+
+The generic NVFP4 MoE route kernel uses one 32-lane SIMD group per token,
+instead of one thread serially scanning every expert. SIMD maximum/index
+reductions choose each expert; ties still prefer the lowest expert index.
+Weight exponentiation, denominator summation and scaling retain their serial
+order. Top-k above 32 and non-finite logits use a bounded-storage compatibility
+path. Selection depends on routing inputs, without a model-name check or a
+new environment switch. The old standalone scalar dispatch is removed.
+
+On Apple M5 Pro 48 GiB, the resident 35B NVFP4 package with BF16 PLE offload
+was measured with pp32/tg64, threads4, ctx2048, temperature0, warmup1 and
+repeat3 per process. ABBA followed by BAAB produced 12 measurements per
+variant. Median decode throughput was **23.710 → 40.580 tok/s
+(+71.2%)**; prefill was 151.840 → 166.990 tok/s
+(+10.0%). These are paired local measurements, separate from the
+repository's strict llama.cpp comparison protocol. All 24 generated token
+sequences match. Both fixed-target loss CSVs (105 and 467 targets) are
+byte-identical to the previous implementation.
+
+`test_metal_routing` compares IDs and weight bits against serial GPU arithmetic
+for 1,470 cases, including partial SIMD widths, ties, top-k above 32, both
+normalization modes, non-unit scaling, signed zeros and NaN/Inf inputs.
+All 105 CTests pass. Raw logs, captured binaries/libraries and SHA-256 checksums
+are in the local workspace's `bench-results/metal-route-simd/` directory.
+
 ## NVFP4 matrix multiplication
 
 The generic matmul backend consumes compressed E2M1 codes, E4M3 block scales
