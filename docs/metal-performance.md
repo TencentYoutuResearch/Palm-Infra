@@ -342,7 +342,12 @@ all 30 inject/RMS cases; three fixed-library runs passed every check. All 105
 CTests pass, and the 105/467-target model loss CSVs are byte-identical to the
 previous baseline. Logs and both libraries are captured in the local workspace's
 `bench-results/metal-inject-rms-barrier/`. Failure reports include shape and
-which output differs. This adds no runtime switch or alternate kernel.
+which output differs. In the final pp32/tg64 comparison the old library produced
+all-zero greedy sequences, while all six fixed-library sequences matched the
+previous verified routing benchmark's outputs. Consequently these old/fixed
+throughput samples are not a valid performance comparison; no additional speedup
+is claimed for this correctness fix. This adds no runtime switch or alternate
+kernel.
 
 Metal implements the executor's existing `GR_INJECT -> GROUP_RMS_NORM`
 dual-output contract. Both BF16-rounded carry and FP32 normalized output remain
