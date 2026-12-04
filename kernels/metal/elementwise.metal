@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include "metal_common.h"
+#include "numeric.h"
 
 using namespace metal;
 
@@ -176,4 +177,33 @@ kernel void swiglu_f32(
     float g = M[base + (uint)i];
     float u = M[base + (uint)(I + i)];
     O[p.out_offset + gid] = (g / (1.0f + exp(-g))) * u;
+}
+
+kernel void gr_reduce_f32(device const float* x [[buffer(0)]], device const float* g [[buffer(1)]],
+    device float* o [[buffer(2)]], constant GatedResidualParams& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    if (i >= uint(p.rows*p.hidden)) return;
+    int t=i/p.hidden, d=i%p.hidden; float sum=0;
+    for(int s=0;s<p.streams;++s) sum+=x[t*p.x_row_stride+s*p.hidden+d]*g[t*p.residual_row_stride+s*p.hidden+d];
+    o[t*p.out_row_stride+d]=round_bf16(sum/float(p.streams));
+}
+kernel void gr_inject_f32(device const float* b [[buffer(0)]], device const float* r [[buffer(1)]],
+    device const float* g [[buffer(2)]], device float* o [[buffer(3)]],
+    constant GatedResidualParams& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.rows*(p.hidden*p.streams)))return;
+    int t=i/(p.hidden*p.streams), d=i%(p.hidden*p.streams);
+    o[t*p.out_row_stride+d]=round_bf16(r[t*p.residual_row_stride+d]+g[t*p.gate_row_stride+d/p.hidden]*b[t*p.x_row_stride+d%p.hidden]);
+}
+
+// Generic sigmoid gate plus ordered gated-residual reduction. Preserve the
+// intermediate gate's FP32 value and the established BF16 output boundary.
+kernel void gr_reduce_sigmoid_f32(device const float* x [[buffer(0)]],
+    device const float* logits [[buffer(1)]],device float* o [[buffer(2)]],
+    constant GatedResidualParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.rows*p.hidden))return;
+    int t=i/p.hidden,d=i%p.hidden;float sum=0;
+    for(int s=0;s<p.streams;++s) {
+        float gate=1.0f/(1.0f+exp(-logits[t*p.residual_row_stride+s*p.hidden+d]));
+        sum+=x[t*p.x_row_stride+s*p.hidden+d]*gate;
+    }
+    o[t*p.out_row_stride+d]=round_bf16(sum/float(p.streams));
 }

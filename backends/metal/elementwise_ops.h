@@ -17,6 +17,9 @@ public:
                   const std::vector<const Tensor*>& inputs, Tensor* output,
                   id<MTLComputeCommandEncoder> encoder) const;
 
+    bool dispatch_sigmoid_gr_reduce(const GraphNode&,const std::vector<const Tensor*>&,
+        Tensor*,id<MTLComputeCommandEncoder>) const;
+
 private:
     MetalPipelineCache* pipelines_ = nullptr;
 };

@@ -226,6 +226,13 @@ bool MoeExpertCache::borrow_resident_layer(
         leases.emplace_back(*this, entry,
             make_tensor(*gate, entry->gate_up_data.data(), entry->gate_up_scales.data()),
             make_tensor(*down, entry->down_data.data(), entry->down_scales.data()));
+#if defined(__APPLE__)
+        auto& lease=leases.back();
+        entry->gate_up_data.bind_data(lease.gate_up);
+        entry->gate_up_scales.bind_scales(lease.gate_up);
+        entry->down_data.bind_data(lease.down);
+        entry->down_scales.bind_scales(lease.down);
+#endif
     }
     return true;
 }

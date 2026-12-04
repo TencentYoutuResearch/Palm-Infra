@@ -6,6 +6,57 @@ using namespace metal;
 inline float apply_activation(float v, int act);
 inline float apply_activation_at(float v, int act, int n, int begin, int len);
 
+kernel void matmul_f32_reference(device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],device float* c [[buffer(2)]],
+    constant MatmulParams& p [[buffer(3)]],uint2 pos [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    int row=pos.y,col=pos.x;float sum=0;
+    for(int k=lane;k<p.K;k+=32)
+        sum+=a[p.a_offset+row*p.a_row_stride+k]*b[col*p.b_row_stride+k];
+    float value=simd_sum(sum);
+    if(!lane)c[p.c_offset+row*p.c_row_stride+col]=apply_activation_at(value,p.activation,col,p.act_n_begin,p.act_n_len);
+}
+
+// Full-precision counterpart of the weight-only tiled kernels. Neither input
+// is narrowed to half; large BF16/FP32 values retain their representable range.
+kernel void matmul_f32_tiled(device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],device float* out [[buffer(2)]],
+    constant MatmulParams& p [[buffer(3)]],uint2 tile [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int BM=16,BN=32,BK=32;
+    threadgroup float a[BM*BK],b[BN*BK],scratch[4*64];
+    int m0=tile.y*BM,n0=tile.x*BN,sm=(sg&1)*8,sn=(sg>>1)*16;
+    simdgroup_float8x8 acc[2];
+    for(int n=0;n<2;++n)acc[n]=make_filled_simdgroup_matrix<float,8>(0);
+    for(int k0=0;k0<p.K;k0+=BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(int i=tid;i<BM*BK;i+=128) {
+            int row=m0+i/BK,k=k0+i%BK;
+            a[i]=row<p.M && k<p.K?x[p.a_offset+row*p.a_row_stride+k]:0;
+        }
+        for(int i=tid;i<BN*BK;i+=128) {
+            int row=n0+i/BK,k=k0+i%BK;
+            b[i]=row<p.N && k<p.K?w[row*p.b_row_stride+k]:0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(int kk=0;kk<BK;kk+=8) {
+            simdgroup_float8x8 ma,mb;simdgroup_load(ma,a+sm*BK+kk,BK,0,false);
+            for(int n=0;n<2;++n){simdgroup_load(mb,b+(sn+8*n)*BK+kk,BK,0,true);
+                simdgroup_multiply_accumulate(acc[n],ma,mb,acc[n]);}
+        }
+    }
+    for(int n=0;n<2;++n) {
+        simdgroup_store(acc[n],scratch+sg*64,8,0,false);simdgroup_barrier(mem_flags::mem_threadgroup);
+        for(int i=lane;i<64;i+=32) {
+            int row=m0+sm+i/8,col=n0+sn+8*n+i%8;
+            if(row<p.M && col<p.N)out[p.c_offset+row*p.c_row_stride+col]=
+                apply_activation_at(scratch[sg*64+i],p.activation,col,p.act_n_begin,p.act_n_len);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void matmul_cast_f32_to_f16(
     device const float* A [[buffer(0)]],
     device half* AH [[buffer(2)]],

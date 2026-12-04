@@ -170,6 +170,7 @@ set(PUBLIC_RUNTIME_HEADERS
     runtime/expert_prediction.h
     runtime/backend.h
     runtime/accelerator_backend.h
+    runtime/weight_storage.h
     runtime/threading.h
     runtime/trace.h
     runtime/host_buffer_pool.h
@@ -366,6 +367,8 @@ if(MOLLM_METAL)
 
     # Compile each shader domain independently, then link one metallib.
     set(MOLLM_METAL_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/ple.metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/nvfp4.metal
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/matmul.metal
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/gguf_matmul.metal
         ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/iq_moe_ffn.metal
@@ -409,7 +412,9 @@ if(MOLLM_METAL)
         # Q5 host delegation preserves the CPU FMA/reduction order.
         set(MOLLM_METAL_DOMAIN_FLAGS ${MOLLM_METAL_FLAGS})
         if(MOLLM_METAL_DOMAIN STREQUAL "gguf_matmul" OR
-           MOLLM_METAL_DOMAIN STREQUAL "iq_moe_ffn")
+           MOLLM_METAL_DOMAIN STREQUAL "iq_moe_ffn" OR
+           MOLLM_METAL_DOMAIN STREQUAL "ple" OR
+           MOLLM_METAL_DOMAIN STREQUAL "nvfp4")
             list(APPEND MOLLM_METAL_DOMAIN_FLAGS -fno-fast-math)
         endif()
         add_custom_command(
@@ -420,6 +425,7 @@ if(MOLLM_METAL)
                     -o ${MOLLM_METAL_DOMAIN_AIR}
             DEPENDS ${MOLLM_METAL_SOURCE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/metal_common.h
+                    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/metal/numeric.h
             COMMENT "Compiling Metal shader domain: ${MOLLM_METAL_DOMAIN}"
             VERBATIM)
         list(APPEND MOLLM_METAL_AIR_FILES ${MOLLM_METAL_DOMAIN_AIR})
@@ -435,6 +441,8 @@ if(MOLLM_METAL)
     add_dependencies(mollm_lib mollm_metallib)
 
     target_sources(mollm_lib PRIVATE
+        backends/metal/ple_ops.mm
+        backends/metal/moe_nvfp4.mm
         backends/metal/attention_ops.mm
         backends/metal/backend.mm
         backends/metal/buffer_pool.mm
@@ -457,6 +465,8 @@ if(MOLLM_METAL)
         backends/metal/ssd_shared_expert.mm)
     # The Objective-C++ sources use ARC bridge-cast ownership semantics.
     set_source_files_properties(
+        backends/metal/ple_ops.mm
+        backends/metal/moe_nvfp4.mm
         backends/metal/attention_ops.mm
         backends/metal/backend.mm backends/metal/buffer_pool.mm
         backends/metal/command_context.mm
@@ -1734,6 +1744,8 @@ if(MOLLM_BUILD_TESTS)
                 -P ${CMAKE_CURRENT_BINARY_DIR}/RunPackageConsumer.cmake)
 
     if(MOLLM_METAL)
+        add_mollm_test(test_metal_extended_ops tests/test_metal_extended_ops.cpp)
+        set_tests_properties(test_metal_extended_ops PROPERTIES SKIP_RETURN_CODE 77)
         add_mollm_test(test_metal_ops tests/test_metal_ops.cpp)
         set_tests_properties(test_metal_ops PROPERTIES SKIP_RETURN_CODE 77)
 

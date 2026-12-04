@@ -1,0 +1,344 @@
+# Metal inference performance
+
+Optimizations belong to the backend's operators, storage formats and provider
+capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
+local validation package; its name is not a kernel-selection condition.
+
+## NVFP4 matrix multiplication
+
+The generic matmul backend consumes compressed E2M1 codes, E4M3 block scales
+(16 weights per block), and FP32 row globals. Both row-major and four-row pair
+packing are supported. Weights stay compressed in device storage.
+
+The backend selects among a reference row reduction, vectorized multi-row QMV,
+and a 16x32 output-tile GEMM. GEMM decodes a weight tile once and reuses it across
+16 activation rows. Activations and decoded tiles remain FP32, including values
+outside FP16 range; globals are applied after accumulation. The epilogue reuses
+the existing generic activation-range operator.
+
+Current measured dispatch thresholds are M>=8 for K<1024 and M>=32 for K>=1024,
+with N>=16 and K>=128. Smaller matrices use QMV or the reference kernel. These
+are shape-based choices, not model-specific geometry checks. The thresholds
+were measured on this Apple Silicon machine; they are not universal hardware
+performance guarantees.
+
+Retained diagnostic controls, set before backend construction:
+
+- `MOLLM_METAL_NVFP4_UNFUSED_REDUCE=1`: GPU reference used by bitwise regression tests.
+- `MOLLM_METAL_GROUP_RMS_SINGLE_SIMD=1`: GPU reference used by normalization bitwise tests.
+- `MOLLM_METAL_LIBRARY=/path/default.metallib`: load a captured, host-ABI-compatible
+  library for controlled comparisons. An explicit backend constructor path
+  takes precedence. Primitive benchmarks also accept a library path.
+
+The old reference/legacy/QMV-only matmul overrides, forced host routing,
+experimental device-prefill switch and unfused sigmoid/reduce switch have been
+removed. Shape/capability checks select the retained paths automatically.
+Historical comparison scripts use their captured binaries and matching shader
+libraries, which retain the switches that existed when those runs were made.
+Existing scheduling/per-op profiling remains available; no new performance
+switch is required for normal operation.
+
+`test_metal_extended_ops --bench-nvfp4` measures resident primitive dispatches
+at M=1,4,8,16,32,64 and K=256,512,2048. The current harness warms its first shape
+for at least 500 ms, then uses seven batches of 100 dispatches; subsequent
+shapes have one warmup batch. Earlier captured runs used only one warmup batch
+for every shape, which allowed startup variation in the first measurement.
+This includes batch encoding/completion overhead, and excludes
+expert I/O, routing and model state.
+
+FP32 row globals immediately follow E4M3 scale bytes. For odd output counts
+and some K values, that byte offset is not float-aligned. The backend detects
+this layout and uses a byte-addressed global load with the reference dot
+kernel; aligned weights retain the existing optimized dispatch. This avoids
+incorrect float-pointer reads without a weight copy or a format change. Tests
+cover odd N=133 at K=48/144, single/multiple rows, and a pitched prefill case
+with N=37,K=144, including activation ranges and output-padding canaries.
+
+## Scratch storage
+
+`MetalCommandContext::acquire_graph_scratch()` obtains Shared buffers from the
+existing bucketed Metal buffer pool. MoE and PLE use this common lifetime rule.
+Buffers cannot recycle until `end_graph()` has completed queue work, including
+asynchronously submitted prefixes. This avoids per-forward Metal allocations
+without allowing CPU route writes or GPU intermediates to overwrite live data.
+Staged expert weight copies, when a host-only provider requires them, retain
+their separate bounded-wave lifetime.
+
+## Resident weight storage
+
+The generic backend allocation interface distinguishes independently evictable
+weights from model-lifetime weights. Metal resident expert weights use 64 MiB
+Shared-buffer arenas with 256-byte-aligned views. CPU transport writes directly
+into each view; GPU tensors bind the same buffer plus its byte offset. Views
+retain the backing allocation, while the allocator itself keeps only a weak
+reference, so clearing a cache releases storage even if its factory survives.
+Bounded demand caches retain independent allocations for individual eviction.
+
+Resident argument tables deduplicate backing resources and declare them once
+per compute encoder. On the local 35B package, the sum of per-layer resource
+counts falls from 40,960 to 313. This reduces API scheduling work without
+changing the projection kernels. Tests cover arena rollover, nonzero offsets,
+lease ownership, cache clearing and shared CPU/GPU views.
+
+Native-capable Metal expert packages without PLE can use ordinary resident
+loading without SSD-cache or PLE flags. Provider selection checks backend
+precision capabilities and package storage metadata. Packages containing PLE
+still require the explicit PLE-offload choice for this loading mode. A small
+non-PLE Qwen3 fixture exercises the generic resident package entry point.
+
+An ABBA comparison on Apple M5 Pro used pp32/tg64, threads4, ctx2048, warmup1
+and repeat3 per process, with the same shader library. Median decode throughput
+was 23.655 -> 23.850 tokens/s (+0.8%). Inclusive CPU MoE encoding time fell
+from approximately 484 to 89 ms over 10,080 calls per process (81.5%). This is
+primarily a CPU scheduling improvement; end-to-end throughput remains dominated
+by GPU work. All 12 measured generated sequences match. After the subsequent
+FP32 matmul fix, the 105-target prefill-plus-decode loss CSV also remains
+byte-identical to the earlier decode-fusion checkpoint (CE 3.543818).
+Raw logs, captured executables/libraries and hashes are in the workspace's
+`bench-results/metal-resource-declaration/`.
+
+## Unquantized FP32 matrix multiplication
+
+FP32 weights have explicit FP32 reference and tiled matmul kernels; they must
+never be interpreted as FP16 storage. The tiled path uses FP32 staging and
+16x32 output tiles for M>=8, N>=16 and K>=32. Tests compare against an independent
+double-precision oracle, including values beyond FP16 range, pitched views,
+weight offsets, matrix tails, fused activation ranges and padding canaries.
+
+## Group RMSNorm output parallelism
+
+Large normalization groups (group_size>=1024) use 256 threads per workgroup.
+The first SIMD group computes the established 32-lane sum of squares and
+broadcasts its normalization scale through threadgroup memory. All threads
+then apply the independent output transform. Smaller groups keep 32 threads.
+An earlier attempt to distribute the sum itself changed model loss through
+BF16 rounding; that version was discarded. The retained path preserves the
+sum order. Tests check output bits against the single-SIMD path for group sizes
+1024, 2048, 2049 and 4096, in both decode and multi-row operation, alongside
+an independent CPU reference and smaller/tail group coverage.
+
+`MOLLM_METAL_GROUP_RMS_SINGLE_SIMD=1` selects the previous 32-thread behavior;
+set it before constructing the backend. `test_metal_extended_ops
+--bench-group-rms [metallib-path]` measures repeated resident dispatches. For
+group_size=2048, four groups per row and rows=1, two process-order comparisons
+measured approximately 15.9/16.0 -> 10.0/10.3 microseconds per dispatch.
+
+On Apple M5 Pro, an ABBA comparison with pp32/tg64, threads4, ctx2048 and
+warmup1/repeat3 per process measured median decode 22.660 -> 23.605 tokens/s
+(+4.2%). All twelve generated sequences match, and the fixed 105-target loss
+CSV is byte-identical. All 103 CTests pass, including the new bitwise checks.
+Captured matching binaries/libraries, raw logs, the rejected sum experiment's
+loss data, hashes and a rerun script are under the workspace's
+`bench-results/metal-group-rms/`.
+
+## Sigmoid and gated-residual reduction
+
+Metal implements the executor's existing optional `SIGMOID -> GR_REDUCE`
+interface. The fused kernel computes FP32 gates and the original ordered stream
+sum, then applies the same BF16 output rounding. It removes the gate temporary
+and one dispatch. The ordinary operators remain available for fallback and
+diagnostics. Both paths share the backend's command completion, profiling and
+prefix-submission bookkeeping.
+
+Backend capabilities explicitly declare the minimum row count and whether
+ordinary prefix execution can fuse. Metal accepts one row and bounded prefixes;
+other backends retain their defaults. The executor checks that the adjacent
+consumer lies inside the executed prefix before deferring sigmoid. It retains
+exclusive-consumer, graph-output, diagnostic and BF16-emulation guards.
+
+Tests compare fused/unfused GPU output bits for hidden sizes 7, 256 and 2048,
+stream counts 1, 4 and 7, single/multiple rows, pitched input/output views,
+nonzero offsets and output-padding canaries. Rejected shapes leave output
+untouched. Generic lifecycle tests cover single-row opt-in, prefix stops at
+sigmoid/reduce, backend rejection and reconstruction of the original chain.
+
+The fused kernel uses 64-thread workgroups. The resident primitive benchmark
+`test_metal_extended_ops --bench-gr-reduce` covers hidden sizes 256/2048 and
+rows 1/32, with four streams. At hidden=2048, rows=1, measured unfused/fused
+dispatches were approximately 6.45/4.30 microseconds. These batch measurements
+include encoding/completion overhead and exclude model computation.
+
+A same-binary BAAB comparison on Apple M5 Pro, pp32/tg64, threads4, ctx2048,
+warmup1/repeat3 per process, measured median decode 25.690 -> 25.745 tokens/s.
+The approximately 0.2% difference and overlapping samples do not establish a
+meaningful end-to-end speedup. The earlier 256-thread ABBA trial also had
+substantial variation and did not establish an improvement. Do not combine
+the two trials into a throughput claim. The retained change reduces operator
+work while preserving outputs. All twelve generated sequences in each trial
+match. A scheduling-profile fixed-target pass confirms 5,994 fused calls over
+74 prefill/decode passes; the 105-target loss CSV remains byte-identical.
+Raw logs, captured matching binaries/libraries, numerical corpora, primitive
+measurements and a same-binary rerun script are in the workspace's
+`bench-results/metal-sigmoid-gr-reduce/`.
+
+## Rejected output-row packing experiments
+
+A two-row selected-expert down/reduce kernel retained output bits but did not
+establish a throughput improvement. An ABBA pp32/tg64 comparison measured
+median 25.46 -> 25.22 tokens/s, with substantial variation in the final baseline
+process. It was removed. Four serial short GEMV dots and four independent SIMD
+groups per short-dot workgroup were also removed after primitive comparisons
+failed to show an improvement. With the added startup warmup, N=8192,K=256,M=1
+measured 30.052 microseconds for the established single-SIMD path and 31.573
+for packed SIMD groups; these sequential process measurements do not establish
+a hardware-independent regression, but provide no reason to enable the change.
+
+Raw rejected trials and captured binaries/libraries are under the workspace's
+`bench-results/metal-down-two-rows-rejected/` and
+`bench-results/metal-short-gemv-rejected/`. The retained MoE tests now exercise
+intermediate width 512 for hidden width 1024, including exact fused/unfused
+checks with both layouts, clipping, shared experts and non-unit route scales.
+
+## Resident prefill routing and expert buckets
+
+Small resident batches now keep routing, expert grouping and projections on the
+GPU. Each token's routes are sorted by expert ID. A stable GPU bucket pass then
+groups routes across tokens by expert, recording both the source token/top-k
+slot and its inverse permutation. Gate/up projection gathers the corresponding
+activation; SwiGLU reads the original route weight. Down projection uses the
+four-row QMV path, and inverse gathering restores ordered per-token accumulation.
+The bounds are tokens<=32 and at most 512 selected routes. Larger batches and
+nonresident providers retain the bounded grouped scheduling path. Decode keeps
+its existing short-dot reduction and fused down/reduce behavior.
+
+Both grouping and vectorized down projection matter. The first per-token
+device-only trial measured about 105 tokens/s versus 132 for host grouping;
+GPU bucketing alone did not recover the loss. Reusing the batch QMV down
+projection removed that bottleneck. Rejected intermediate versions and their
+switches are not retained in production.
+
+On Apple M5 Pro, a captured-binary/library ABBA comparison used pp256/tg16,
+threads4, ctx2048, warmup1/repeat3 per process, with six measurements per variant.
+Median prefill changed from 131.360 to 161.715 tokens/s (+23.1%), with no overlap
+between sample ranges. The prompt and prefill work match; greedy continuations
+differ, so decode rates are not used as an isolated speedup claim. Each variant
+is deterministic across its six measured continuations.
+
+Selected-vector projections and the previous grouped matmul can accumulate
+FP32 products differently before BF16 boundaries. On the 105-target
+prefill-plus-decode sample CE changed 3.543818 -> 3.543390; on the 467-target
+chunked-prefill sample it changed 2.786562 -> 2.759563. These samples do not
+establish quality equivalence. Operator and lifecycle tests cover resident and
+demand providers, both layouts, shared experts, small multi-row batches and the
+32/33-row selection boundary. All 103 CTests pass. Logs, captured binaries,
+matching libraries, fixed-target data and hashes are under the workspace's
+`bench-results/metal-resident-prefill/`.
+
+## Numerical verification
+
+Matrix tests cover both layouts, nontrivial row scales, matrix tails, pitched
+input/output views, fused activation ranges and output-padding canaries. FP32
+dot-product error is checked against independently reconstructed absolute term
+sums and a relative L2 bound; comparison solely relative to a cancelled output
+would overstate accumulation-order errors. Inputs beyond FP16 range detect
+accidental narrowing. E4M3 decoding is exhaustively checked over all 256 codes,
+including subnormals and NaNs, against the independent CPU implementation.
+The E2M1 helper constructs FP32 representations directly and is checked against
+all 16 independent scalar code values. This removes a dynamically indexed value
+table without changing format semantics.
+
+Matrix instructions and vector reductions change the order of FP32 additions.
+In a model with BF16 rounding boundaries, this can change later greedy tokens
+despite passing operator error bounds. Generation consistency and fixed-target
+cross entropy must be evaluated separately; finite or coherent output alone is
+not evidence of equivalent model quality.
+
+On a fixed 105-target sample, earlier versus optimized dispatch measured mean
+CE 3.549543 versus 3.560583. On a separate mixed-language 467-target sample it
+measured 2.793024 versus 2.786562. Targets and positions match in each pair.
+These small samples move in opposite directions and do not establish equivalent
+quality or a systematic quality change. The 105-target CPU reference measured
+3.411109, so baseline Metal/CPU differences also remain. Greedy continuations
+changed while remaining deterministic across repeats; do not report token-ID
+equivalence for this GEMM update. All 103 CTests pass with the added primitive,
+view, range, format and state-lifetime coverage.
+
+## Local performance evidence
+
+With the same resident NVFP4 package, threads4, ctx2048, a synthetic 256-token
+prompt, 64 generated tokens, warmup1 and repeat3, measured median prefill changed
+from 51.32 to 122.34 tokens/s (2.38x). The prompt is identical before first-token
+generation, so this compares the same prefill work. Generated token sequences
+changed after the matrix dispatch update, so the observed decode rates (20.43
+and 21.47 tokens/s) are not an isolated measurement of scratch-pool improvement.
+The reference's third decode run was substantially slower; these observations
+do not establish a stable decode speedup.
+
+Primitive examples with N=1024,K=2048: reference versus optimized dispatch
+measured 952.33 versus 179.46 microseconds at M=32, and 1895.45 versus 260.65 at
+M=64. The reference and optimized paths were measured sequentially; these are
+local measurements, not hardware-independent claims.
+
+The tiled kernel subsequently increased its K staging depth from 32 to 64,
+halving workgroup barriers while preserving the 8-wide matrix accumulation
+sequence. A same-host-binary, captured-library ABBA comparison on Apple M5 Pro
+used pp256/tg16, threads4, ctx2048 and warmup1/repeat3 per process. Median
+prefill was 129.57 -> 132.04 tokens/s (+1.9%); decode was effectively unchanged
+(23.665 -> 23.725). All 12 generated sequences match, and a separate 105-target
+prefill-plus-decode loss CSV is byte-identical. All 103 CTests pass. Captured
+libraries, binaries, primitive timings, logs and hashes are stored under
+`bench-results/metal-nvfp4-bk64/` in the workspace. The synchronized per-op
+profile there identifies hotspots but inserts waits and must not be used as
+an end-to-end throughput measurement.
+
+Scheduling profiles independently show the scratch change: average decode
+scratch acquisition went from approximately 6.04 microseconds (359.230 ms over
+59520 calls) to 0.234 microseconds (13.051 ms over 55680 calls). Different greedy
+continuations change the call counts; the per-call diagnostic is not a model
+throughput claim.
+
+Raw logs, frozen binaries/metallib and numerical corpora are stored under the
+workspace's `bench-results/metal-generic-gemm/`. The earlier native-storage and
+device-routing comparisons are recorded in `qwen4-cpu-offload.md`.
+
+## Decode reduction fusion
+
+The resident selected-expert path can now combine down projection, BF16 rounding
+and ordered top-k accumulation. Each SIMD group computes one selected expert;
+groups cooperate through a small threadgroup buffer to write the final output
+channel directly. This removes the selected-output temporary and its reduction
+dispatch. Shape/capability guards require K<1024, N>=128, top-k<=16 and enough
+threads per threadgroup; other cases keep the existing device path. This is a
+generic NVFP4 MoE optimization with no model-name condition.
+
+Tests compare fused and unfused GPU output bits across both packing layouts,
+shared experts, clipping, distinct per-row globals, non-unit route scaling and
+both normalization settings. The legacy CPU softmax router ignores non-unit
+scaling; those cases use the exact unfused GPU reference without changing CPU
+semantics. Gate/up/SwiGLU fusion was also measured with two tile sizes and removed
+because it slowed decode despite matching output tokens.
+
+On Apple M5 Pro, a same-binary ABBA process-order comparison measured median
+decode 22.26 -> 22.98 tokens/s (+3.2%). Each process used pp32/tg64, threads4,
+ctx2048, resident non-PLE weights, warmup1 and repeat3: six measurements per
+variant. The baseline loaded the captured LUT-decoder library and separate
+reduction; the optimized path combined bit decoding and reduction fusion. All
+12 measured token sequences are identical. This is a modest local improvement,
+with overlapping sample ranges, rather than a broad speedup guarantee.
+
+A separate fixed-target test prefills 32 tokens and then scores through decode.
+All 105 target cross-entropy rows are byte-identical between configurations.
+This supports no observed additional numerical change from these decode
+optimizations; it does not resolve the earlier GEMM accumulation differences.
+All 103 CTests pass. Logs, loss CSVs, captured libraries, the executable and SHA256
+metadata are under `bench-results/metal-decode-fusion/` in the workspace.
+The captured `run_compare.py --package <path>` repeats that ABBA comparison with
+the saved executable/libraries and rejects token mismatches. It preserves the
+recorded logs by writing separate `rerun-*` artifacts.
+
+## Selected-expert workgroup packing
+
+The resident long-dot projection (K>=1024) packs four independent SIMD groups
+into each 128-thread workgroup, covering sixteen output rows. Each group retains
+the previous four-row lane mapping and FP32 accumulation order. Short dots and
+the fused down/reduce kernel retain their existing dispatch. This reduces the
+number of workgroups without adding synchronization or changing weight layout.
+
+On Apple M5 Pro, ABBA followed by BAAB process-order comparisons used pp32/tg64,
+threads4, ctx2048 and warmup1/repeat3 per process. Across twelve measurements per
+variant, median decode was 23.145 -> 23.330 tokens/s (+0.8%). Both rounds moved
+in the same direction, but sample ranges overlap substantially; this supports
+only a small local improvement. All 24 generated sequences match, the separate
+105-target loss CSV is byte-identical, and all 103 CTests pass. Captured host
+binaries and their matching shader libraries, raw logs, hashes and a rerun
+script are in `bench-results/metal-selected-simdgroups/` in the workspace.

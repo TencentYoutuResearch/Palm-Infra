@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "runtime/expert_provider.h"
+#include "runtime/weight_storage.h"
 #include "storage/range_transport.h"
 
 #include <atomic>
@@ -205,6 +206,9 @@ public:
               int io_workers = 8, bool enable_cross_layer_worker = false,
               bool lock_expert_pages = false, bool paired_demand = false);
     bool add_source(const MoeSsdTensorSpec& spec);
+    // Configure after open(), before any expert I/O. Allocator owns native
+    // storage; the cache writes directly through its host-visible view.
+    bool set_weight_storage_allocator(HostVisibleWeightAllocator allocator);
     // Startup-only resident mode. Size the pool for every registered expert,
     // eagerly read and lock all pairs, and fail if any page cannot be locked.
     // Reuses the same per-expert layouts/scales as demand-paged execution.
@@ -328,6 +332,7 @@ private:
     struct BufferPool;
     struct ResidentArena;
     std::shared_ptr<ResidentArena> resident_arena_;
+    HostVisibleWeightAllocator weight_storage_allocator_;
     struct LayerLayout {
         int num_experts = 0;
         size_t pair_bytes = 0;

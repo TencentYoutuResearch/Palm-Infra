@@ -253,6 +253,7 @@ bool MoeExpertCache::open(std::shared_ptr<mollm::RangeTransport> transport, size
         buffer_reserve_bytes_ = 0;
         read_alignment_ = 0;
         resident_arena_.reset();
+        weight_storage_allocator_={};
         entry_locations_.clear();
         layer_entries_.clear();
         layer_resident_bytes_.clear();
@@ -508,6 +509,16 @@ bool MoeExpertCache::configure_shallow_favoring(int shallow_layers) {
     return true;
 }
 
+bool MoeExpertCache::set_weight_storage_allocator(HostVisibleWeightAllocator allocator) {
+    std::lock_guard<std::mutex> lock(mutex_);
+#if !defined(__APPLE__)
+    if(allocator)return false;
+#endif
+    if(!entries_.empty() || resident_arena_ || demand_slots_ || buffer_pool_ || read_alignment_)return false;
+    weight_storage_allocator_=std::move(allocator);
+    return true;
+}
+
 bool MoeExpertCache::set_global_capacity_pool(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (demand_slots_ || !entries_.empty()) {
@@ -526,6 +537,7 @@ bool MoeExpertCache::set_global_capacity_pool(bool enabled) {
 
 bool MoeExpertCache::set_read_alignment(size_t alignment) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if(weight_storage_allocator_)return false;
     if (!entries_.empty() || !io_jobs_.empty() || !low_priority_io_jobs_.empty() ||
         buffer_pool_) return false;
 #if defined(__APPLE__)
@@ -555,6 +567,7 @@ bool MoeExpertCache::set_read_alignment(size_t alignment) {
 
 bool MoeExpertCache::set_buffer_reuse_capacity(size_t bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if(weight_storage_allocator_)return false;
     if (!entries_.empty() || !io_jobs_.empty() || !low_priority_io_jobs_.empty())
         return false;
     if (bytes == 0) {
@@ -785,7 +798,7 @@ bool MoeExpertCache::load_resident(const std::vector<std::pair<
     }
     // Gate-code resident preparation also owns the sole gate SF payload.
     const bool gate_scales_kmajor=gate_codes_kmajor;
-    if (arena_option && (std::strcmp(arena_option, "1") == 0 || device_arena)) {
+    if (!weight_storage_allocator_ && arena_option && (std::strcmp(arena_option, "1") == 0 || device_arena)) {
         auto arena = std::make_shared<ResidentArena>();
         if (!arena->create(arena_bytes, device_arena)) {
             std::fprintf(stderr, "MoE: could not allocate %s resident arena\n",
@@ -1069,7 +1082,16 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
             buffer.slice = buffer.length ? entry->slot + prefix + demand_slots_->offsets[j] : nullptr;
         }
 #endif
-    } else if (resident_arena_) {
+    }
+#if defined(__APPLE__)
+    else if(weight_storage_allocator_) {
+        if(!entry->gate_up_data.resize_native(gate_up->spec.data_bytes,weight_storage_allocator_) ||
+           !entry->gate_up_scales.resize_native(gate_up->spec.scales_bytes,weight_storage_allocator_) ||
+           !entry->down_data.resize_native(down->spec.data_bytes,weight_storage_allocator_) ||
+           !entry->down_scales.resize_native(down->spec.scales_bytes,weight_storage_allocator_))return nullptr;
+    }
+#endif
+    else if (resident_arena_) {
         if (!entry->gate_up_data.resize_in_arena(gate_up->spec.data_bytes, resident_arena_) ||
             !entry->gate_up_scales.resize_in_arena(gate_up->spec.scales_bytes, resident_arena_) ||
             !entry->down_data.resize_in_arena(down->spec.data_bytes, resident_arena_) ||
@@ -1725,6 +1747,13 @@ bool MoeExpertCache::acquire_impl(const MoeSsdTensorSource* gate_up,
         *gate_up, entry->gate_up_data.data(), entry->gate_up_scales.data());
     down_out = make_tensor(
         *down, entry->down_data.data(), entry->down_scales.data());
+#if defined(__APPLE__)
+    auto bind_native=[](Tensor& tensor,const ByteBuffer& data,const ByteBuffer& scales) {
+        data.bind_data(tensor);scales.bind_scales(tensor);
+    };
+    bind_native(gate_up_out,entry->gate_up_data,entry->gate_up_scales);
+    bind_native(down_out,entry->down_data,entry->down_scales);
+#endif
     LayerCounters& layer_counters = layer_stats_[gate_up->spec.layer];
     ++layer_counters.demand_acquires;
     if (ready_at_lookup) ++layer_counters.acquires_ready_at_lookup;

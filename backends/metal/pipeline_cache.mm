@@ -22,6 +22,11 @@ MetalPipelineCache::MetalPipelineCache(void* device, void* library)
 
 MetalPipelineCache::~MetalPipelineCache() = default;
 
+id<MTLArgumentEncoder> MetalPipelineCache::argument_encoder(const char* name,NSUInteger index) {
+    id<MTLFunction> function=[impl_->library newFunctionWithName:@(name)];
+    return function?[function newArgumentEncoderWithBufferIndex:index]:nil;
+}
+
 id<MTLComputePipelineState> MetalPipelineCache::pipeline(const char* name) {
     const std::string key(name);
     auto found = impl_->ordinary.find(key);

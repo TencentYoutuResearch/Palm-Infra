@@ -165,6 +165,7 @@ struct MoeExpertCache::BufferPool {
 #if defined(__APPLE__)
 struct MoeExpertCache::ByteBuffer {
     BufferPool* pool = nullptr;
+    HostVisibleWeightStorage native;
     std::shared_ptr<ResidentArena> arena;
     uint8_t* slice = nullptr;
     uint8_t* storage = nullptr;
@@ -184,6 +185,7 @@ struct MoeExpertCache::ByteBuffer {
     ~ByteBuffer() { reset(); }
 
     void reset() {
+        native={};
         if (storage) {
             if (pool) {
                 pool->put({storage, mapped_bytes, active_bytes, locked_bytes,
@@ -266,7 +268,15 @@ struct MoeExpertCache::ByteBuffer {
         length = bytes;
         return bytes == 0 || slice != nullptr;
     }
+    bool resize_native(size_t bytes,const HostVisibleWeightAllocator& allocate) {
+        reset();
+        if(!bytes)return true;
+        native=allocate(bytes);
+        if(!native || native.bytes<bytes){native={};return false;}
+        length=bytes;active_bytes=bytes;return true;
+    }
     bool lock() {
+        if(native)return true; // Driver-owned non-purgeable Shared allocation.
         if (arena) return arena->locked;
         if (locked_bytes == active_bytes) return true;
         if (mlock(storage + locked_bytes, active_bytes - locked_bytes) != 0)
@@ -278,12 +288,18 @@ struct MoeExpertCache::ByteBuffer {
         if (locked_bytes) munlock(storage, locked_bytes);
         locked_bytes = 0;
     }
-    bool is_locked() const { return arena ? arena->locked : locked_bytes == active_bytes; }
+    bool is_locked() const { return native || (arena ? arena->locked : locked_bytes == active_bytes); }
+    void bind_data(Tensor& tensor) const {
+        if(native){tensor.device.buffer=native.device_buffer;tensor.device.offset=native.device_offset;}
+    }
+    void bind_scales(Tensor& tensor) const {
+        if(native){tensor.device.scales_buffer=native.device_buffer;tensor.device.scales_offset=native.device_offset;}
+    }
     bool empty() const { return length == 0; }
     size_t size() const { return length; }
     size_t capacity_bytes() const { return !arena && read_alignment ? active_bytes : length; }
-    uint8_t* data() { return arena ? slice : storage ? storage + payload_offset : nullptr; }
-    const uint8_t* data() const { return arena ? slice : storage ? storage + payload_offset : nullptr; }
+    uint8_t* data() { return native ? static_cast<uint8_t*>(native.data) : arena ? slice : storage ? storage + payload_offset : nullptr; }
+    const uint8_t* data() const { return native ? static_cast<const uint8_t*>(native.data) : arena ? slice : storage ? storage + payload_offset : nullptr; }
 };
 #else
 struct MoeExpertCache::ByteBuffer {

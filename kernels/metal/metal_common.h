@@ -473,4 +473,48 @@ struct SdpaParams {
     int   mask_stride_row; // mask stride[1] in elements (row = query pos)
 };
 
+// Generic GR, PLE and NVFP4 operator contracts.
+struct GroupRmsNormParams {
+    int width, group_size, rows, x_row_stride, out_row_stride;
+    float eps;
+};
+struct GatedResidualParams {
+    int hidden, streams, rows;
+    int x_row_stride, residual_row_stride, gate_row_stride, out_row_stride;
+};
+struct PleGateParams {
+    int hidden, streams, tokens, q_row_stride, k_row_stride, v_row_stride, out_row_stride;
+};
+struct PleConvParams {
+    int channels, tokens, real_tokens, kernel_size, dilation, x_row_stride, out_row_stride;
+};
+struct PleLookupParams {
+    int ngram_size, heads_per_ngram, layer_index, tokens, real_tokens;
+    int eos_token_id, vocab_size, seed_low, seed_high;
+    int row_bytes, row_dim, table_bf16;
+    float table_scale;
+};
+struct Nvfp4MatmulParams {
+    int M, N, K, pair_packed, a_row_stride, c_row_stride;
+};
+struct Nvfp4SelectedParams {
+    int N,K,selections,pair_packed,input_repeat,input_stride;
+    int gather_route_input,vector_short_dots;
+};
+
+struct MoeRouteParams {
+    int tokens, experts, top_k, normalize;
+    float scaling;
+};
+struct MoeFfnParams {
+    int rows, hidden, intermediate, top_k;
+    int x_row_stride, out_row_stride, apply_route_weights, has_shared_gate;
+    float limit;
+};
+
+struct TileParams {
+    int source_shape[4], source_stride[4], output_shape[4];
+    int elements;
+};
+
 #endif

@@ -35,6 +35,9 @@ class FusionCPU : public CPUBackend {
 public:
     bool enabled = true, reject = false;
     int fused_calls = 0, sigmoid_calls = 0;
+    int minimum_rows=2;bool prefix_fusion=false;
+    int sigmoid_gr_reduce_min_rows() const override { return minimum_rows; }
+    bool supports_sigmoid_gr_reduce_prefix_fusion() const override { return prefix_fusion; }
     bool supports_sigmoid_gr_reduce_fusion() const override { return enabled; }
     void dispatch(const GraphNode& node, const std::vector<const Tensor*>& inputs,
                   Tensor* output, ThreadPool* pool) override {
@@ -393,11 +396,11 @@ void test_inject_rms_lifecycle() {
 
 void test_gate_fusion_lifecycle() {
     constexpr int hidden = 19, streams = 4, wide = hidden * streams;
-    for (int mode = 0; mode < 19; ++mode) {
+    for (int mode = 0; mode < 24; ++mode) {
         const bool shared_gate = mode == 4;
         const bool borrowed_logits = mode == 9;
         const bool expect_fusion = mode == 0 || mode == 9 || mode == 10 || mode == 11 || mode == 13 ||
-            mode == 16 || mode == 17;
+            mode == 16 || mode == 17 || mode == 19 || mode == 20 || mode == 22;
         Graph graph; graph.nodes.resize(shared_gate ? 6 : 5);
         graph.runtime.tensors.resize(graph.nodes.size());
         for (size_t i = 0; i < graph.nodes.size(); ++i) {
@@ -421,7 +424,8 @@ void test_gate_fusion_lifecycle() {
         if (shared_gate) graph.graph_outputs.push_back(5);
         std::vector<float> x(wide * 5), logits(wide * 5);
         FusionCPU backend; BufferPool pool; ExecContext ctx;
-        backend.reject = mode == 1; backend.enabled = mode != 8;
+        backend.reject = mode == 1 || mode == 23; backend.enabled = mode != 8;
+        backend.minimum_rows=mode>=19?1:2;backend.prefix_fusion=mode>=20;
         ctx.graph = &graph; ctx.pool = &pool; ctx.backend = &backend;
         ctx.profile_enabled = mode == 2;
         ctx.reuse_same_shape_workspace = mode == 10;
@@ -434,7 +438,7 @@ void test_gate_fusion_lifecycle() {
             // Same-shape calls can switch back to liveness-managed outputs
             // after retaining an earlier execution's workspace.
             if (mode == 13) ctx.reuse_same_shape_workspace = pass < 2;
-            const int rows = mode == 6 ? 1 : mode == 11 ? 3 :
+            const int rows = (mode == 6 || (mode>=19 && mode!=22)) ? 1 : mode == 11 ? 3 :
                 mode == 13 ? 3 : mode == 10 ? (pass < 2 ? 3 : 5) : (pass == 1 ? 5 : 3);
             for (size_t i = 0; i < x.size(); ++i) {
                 x[i] = std::sin(float(i) * .17f + pass);
@@ -446,20 +450,21 @@ void test_gate_fusion_lifecycle() {
                 MemoryType::EXTERNAL, wide, rows, 1, 1, logits.data());
             ctx.runtime_seq_len = mode == 11 ? -1 : rows;
             if (mode != 11) inject_runtime_shapes(ctx);
-            if (mode >= 14) {
+            if (mode >= 14 && mode < 19) {
                 const int cut = mode == 17 ? 2 : (mode == 14 || mode == 16) ? 3 : 4;
                 execute_graph_segment(ctx, 0, cut);
                 execute_graph_segment(ctx, cut, 5);
-            } else execute_graph(ctx, mode == 3 ? 3 : -1);
+            } else execute_graph(ctx, (mode == 3 || mode == 21) ? 3 :
+                (mode == 20 || mode == 22 || mode == 23) ? 4 : -1);
             check(!ctx.execution_failed, "fusion lifecycle execution succeeds");
             if (mode == 13) {
                 check((graph.runtime.tensors[2].data != nullptr) == (pass == 1),
                       "same-shape retention keeps producer only while reuse is enabled");
             }
-            const int result_id = mode == 3 ? 3 : 4;
+            const int result_id = (mode == 3 || mode == 21) ? 3 : 4;
             const auto& result = graph.runtime.tensors[result_id];
             check(result.data != nullptr, "fusion/partial result materialized");
-            if (mode == 3) {
+            if (mode == 3 || mode == 21) {
                 check(backend.fused_calls == 0 && backend.sigmoid_calls == pass + 1,
                       "early stop retains sigmoid semantics");
             } else {
@@ -474,9 +479,9 @@ void test_gate_fusion_lifecycle() {
                 check(result.data && std::memcmp(result.data, expected.data(), expected.size() * sizeof(float)) == 0,
                       "fused/fallback repeated dynamic output matches original graph");
                 check(backend.fused_calls == (expect_fusion ? pass + 1 : 0),
-                      "only eligible exclusive prefill fuses");
+                      "only eligible exclusive gate fuses");
                 check(backend.sigmoid_calls == (expect_fusion ? 0 : pass + 1),
-                      "fallback/diagnostics/decode materialize gate");
+                      "ineligible and diagnostic paths materialize gate");
                 if (expect_fusion) check(!graph.runtime.tensors[3].data, "exclusive fused gate has no allocation");
             }
         }

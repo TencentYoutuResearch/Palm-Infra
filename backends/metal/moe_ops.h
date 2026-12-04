@@ -16,6 +16,8 @@ class MetalPipelineCache;
 class MetalSsdExpertCache;
 class MetalSsdSharedExpert;
 class ThreadPool;
+class MetalMatmulOps;
+struct ExpertSource;
 struct MoeSsdTensorSource;
 namespace mollm::detail {
 struct MoeRoutingParams;
@@ -26,7 +28,7 @@ class MetalMoeOps {
 public:
     MetalMoeOps(void* device, MetalPipelineCache* pipelines,
                 MetalBufferPool* pool, MetalCommandContext* commands,
-                bool& dispatch_failed);
+                bool& dispatch_failed, MetalMatmulOps* matmul);
     ~MetalMoeOps();
 
     bool configure_ssd_io(const std::string& package_path,
@@ -40,11 +42,20 @@ public:
                   bool has_tensor, std::string& profile_label,
                   bool& abort_dispatch);
 
+    void set_native_only(bool value) { native_only_ = value; }
+
     bool dispatch_host(const GraphNode& node,
                        const std::vector<const Tensor*>& inputs,
                        Tensor* output, ThreadPool* thread_pool, bool& success);
 
 private:
+    struct Nvfp4ResidentLayer;
+    std::unordered_map<const ExpertSource*,std::shared_ptr<Nvfp4ResidentLayer>> nvfp4_resident_layers_;
+    std::shared_ptr<Nvfp4ResidentLayer> nvfp4_resident_layer(const ExpertSource*,const ExpertSource*,int);
+    bool dispatch_nvfp4(const GraphNode&, const std::vector<const Tensor*>&, Tensor&, bool);
+    id<MTLDevice> device_ = nil;
+    MetalMatmulOps* matmul_ = nullptr;
+    bool native_only_ = false;
     struct SsdMoeLayerInfo {
         const Tensor* router = nullptr;
         const Tensor* bias = nullptr;

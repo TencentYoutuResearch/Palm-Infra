@@ -51,6 +51,11 @@ bool MetalMoeOps::dispatch(
         ThreadPool* thread_pool, bool has_tensor, std::string& profile_label,
         bool& abort_dispatch) {
     abort_dispatch = false;
+    if(node.op_type==OpType::MOE && inputs.size()>3 && inputs[2]->prec==Precision::NVFP4) {
+        if(!output || !dispatch_nvfp4(node,inputs,*output,has_tensor))dispatch_failed_=true;
+        abort_dispatch=dispatch_failed_;
+        return true;
+    }
     const OpParams& params = node.params;
     id<MTLComputeCommandEncoder> enc = encoder;
     auto grid1d = [&](int n) {
@@ -240,6 +245,7 @@ bool MetalMoeOps::dispatch(
             void* resident_sx_h = nullptr;
 
             if (ssd_w4) {
+                if(native_only_){dispatch_failed_=true;abort_dispatch=true;return true;}
                 // Direct MTLIO submission needs host-visible route IDs. On
                 // UMA, routing this tiny GEMV on the CPU avoids a separate GPU
                 // router command and writes directly into the Shared buffers
@@ -2060,6 +2066,8 @@ bool MetalMoeOps::dispatch(
             break;
         }
 
+        // Native-only execution must not enter a CPU reference kernel.
+        if(native_only_){dispatch_failed_=true;abort_dispatch=true;return true;}
         // Generic correctness fallback for FP16/W8/shared-expert variants.
         if (commands_->enc) { [commands_->enc endEncoding]; commands_->enc = nil; }
         if (commands_->cmd) {

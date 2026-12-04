@@ -295,3 +295,26 @@ kernel void layer_norm_f32(
     for (int i = int(tid); i < p.dim0; i += int(tcount))
         o[i] = (x[i] - mean) * scale * W[i] + B[i];
 }
+
+kernel void group_rms_norm_f32(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+    device float* o [[buffer(2)]], constant GroupRmsNormParams& p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]], uint count [[threads_per_threadgroup]]) {
+    int groups = p.width / p.group_size, token = row / groups, group = row % groups;
+    float sum = 0,scale;
+    // Keep the established 32-lane sum order; wider groups only parallelize
+    // the independent output transform after broadcasting the same scale.
+    if(count==32 || tid<32) {
+        for(int d=lane;d<p.group_size;d+=32) {float v=x[token*p.x_row_stride+group*p.group_size+d];sum+=v*v;}
+        scale=rsqrt(simd_sum(sum)/float(p.group_size)+p.eps);
+    }
+    if(count>32) {
+        threadgroup float shared_scale;
+        if(!tid)shared_scale=scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scale=shared_scale;
+    }
+    for (int d = tid; d < p.group_size; d += count) {
+        int i=group*p.group_size+d; o[token*p.out_row_stride+i]=x[token*p.x_row_stride+i]*scale*w[i];
+    }
+}

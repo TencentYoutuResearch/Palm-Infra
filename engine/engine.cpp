@@ -1087,7 +1087,7 @@ void LLMEngine::release_prefill_buffers() {
 }
 
 bool LLMEngine::decode_uses_metal_expert_cache() const {
-    return cfg_.metal_ssd_full ||
+    return (!native_expert_provider_ && cfg_.metal_ssd_full) ||
            (cfg_.device == Device::METAL && accelerator_backend_ &&
             exec_ctx_decode_.moe_backend == accelerator_backend_.get());
 }
@@ -1156,7 +1156,7 @@ int LLMEngine::prefill(const std::vector<int>& token_ids) {
         switchable_ssd_accelerator &&
         accelerator_backend_->has_weight_copies();
     short_ssd_cpu_prefill =
-        switchable_ssd_accelerator &&
+        switchable_ssd_accelerator && !native_expert_provider_ &&
         (n < metal_ssd_prefill_min_tokens() ||
          (!metal_weights_ready && !metal_ssd_reload_weights()));
     if (short_ssd_cpu_prefill) {
@@ -1257,7 +1257,7 @@ Tensor LLMEngine::prefill_hidden(const std::vector<int>& token_ids,
         switchable_ssd_accelerator &&
         accelerator_backend_->has_weight_copies();
     short_ssd_cpu_prefill =
-        switchable_ssd_accelerator &&
+        switchable_ssd_accelerator && !native_expert_provider_ &&
         (n < metal_ssd_prefill_min_tokens() ||
          (!metal_weights_ready && !metal_ssd_reload_weights()));
     if (short_ssd_cpu_prefill) {

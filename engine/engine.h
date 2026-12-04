@@ -378,6 +378,7 @@ private:
     std::vector<std::pair<void*, size_t>> locked_dense_ranges_;
     // Optional demand-paged storage for routed MoE experts.
     std::unique_ptr<MoeExpertCache> moe_ssd_cache_;
+    bool native_expert_provider_ = false;
     // Full package-level metadata JSON fields (model_name, architecture,
     // quantization, num_layers, hidden_size, num_heads, n_ctx, vocab_size,
     // prefill_seq_len, ...). Populated in load_package(); exposed via

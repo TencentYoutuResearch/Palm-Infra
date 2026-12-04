@@ -13,6 +13,7 @@ MetalCommandContext::MetalCommandContext(void* queue_handle,
                                          MetalBufferPool* pool)
     : queue((__bridge id<MTLCommandQueue>)queue_handle),
       profile(std::getenv("MOLLM_METAL_PROFILE") != nullptr),
+      schedule_profile(std::getenv("MOLLM_METAL_SCHEDULE_PROFILE") != nullptr),
       pool_(pool),
       signpost_log_(os_log_create("com.mollm.metal", "profiling")) {}
 
@@ -44,6 +45,7 @@ id<MTLComputeCommandEncoder> MetalCommandContext::ensure_encoder() {
 }
 
 void MetalCommandContext::synchronize_for_host_read(bool& dispatch_failed) {
+    ScheduleScope scope(this,"command.host_read_wait");
     if (enc) {
         [enc endEncoding];
         enc = nil;
@@ -51,6 +53,7 @@ void MetalCommandContext::synchronize_for_host_read(bool& dispatch_failed) {
     if (!cmd) return;
     [cmd commit];
     [cmd waitUntilCompleted];
+    record_completed_command(cmd);
     if (cmd.status == MTLCommandBufferStatusError) {
         NSError* error = cmd.error;
         std::fprintf(stderr, "MetalBackend: host-read sync failed: %s\n",
@@ -83,6 +86,13 @@ void MetalCommandContext::sync_point(bool& dispatch_failed) {
 }
 
 void MetalCommandContext::dump_profile() {
+    if(schedule_profile && !schedule_stats.empty()) {
+        std::fprintf(stderr,"\n=== Metal scheduling profile (inclusive wall times; GPU samples separate) ===\n");
+        for(const auto& [name,stat]:schedule_stats)
+            std::fprintf(stderr,"schedule %-30s ms=%12.3f calls=%llu\n",name.c_str(),stat.gpu_ms,
+                static_cast<unsigned long long>(stat.calls));
+        schedule_stats.clear();
+    }
     if (!profile || op_stats.empty()) return;
     double total = 0.0;
     for (const auto& item : op_stats) total += item.second.gpu_ms;
@@ -111,6 +121,7 @@ void MetalCommandContext::dump_profile() {
 }
 
 void MetalCommandContext::end_graph(bool& dispatch_failed) {
+    ScheduleScope scope(this,"command.end_graph");
     if (enc) {
         [enc endEncoding];
         enc = nil;
@@ -118,6 +129,7 @@ void MetalCommandContext::end_graph(bool& dispatch_failed) {
     if (cmd) {
         [cmd commit];
         [cmd waitUntilCompleted];
+        record_completed_command(cmd);
         if (cmd.status == MTLCommandBufferStatusError) {
             NSError* error = cmd.error;
             std::fprintf(stderr, "MetalBackend: command buffer error: %s\n",
@@ -144,10 +156,26 @@ void MetalCommandContext::end_graph(bool& dispatch_failed) {
         signpost_log_, OS_SIGNPOST_ID_EXCLUSIVE, "graph");
 }
 
+void MetalCommandContext::record_schedule(const char* name,double milliseconds) {
+    if(!schedule_profile)return;
+    auto& stat=schedule_stats[name];stat.gpu_ms+=milliseconds;++stat.calls;
+}
+
+void MetalCommandContext::record_completed_command(id<MTLCommandBuffer> command) {
+    if(schedule_profile && command.status==MTLCommandBufferStatusCompleted)
+        record_schedule("command.sampled_gpu_execution",(command.GPUEndTime-command.GPUStartTime)*1000);
+}
+
 void MetalCommandContext::release_or_defer(void* buffer, size_t bytes) {
     if (!buffer) return;
     if (cmd)
         pending_free.push_back({buffer, bytes});
     else
         pool_->release(buffer, bytes);
+}
+
+void* MetalCommandContext::acquire_graph_scratch(size_t bytes) {
+    void* buffer=pool_->acquire(bytes);
+    if(buffer)pending_free.push_back({buffer,bytes});
+    return buffer;
 }

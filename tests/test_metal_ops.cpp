@@ -589,7 +589,7 @@ int main() {
 
     // ---- Decode ShortConv + GDN fusion: compare against the two-op path ----
     // Cover both Qwen3.5 head layouts: one and two value heads per key head.
-    for (int repeat : {1, 2}) {
+    for (int repeat : {1, 2}) for (bool sigmoid_gate : {false, true}) {
         const int H = 2, VH = H*repeat, K = 128, Vd = 128, ks = 4;
         const int qkv_dim = H*K;
         const int qkv_total = 2*qkv_dim + VH*Vd;
@@ -633,7 +633,7 @@ int main() {
 
         metal_op(mb, OpType::SHORTCONV, {&QKV,&CW,&CSref}, QKVC,
                  {ks, 1});
-        std::vector<int> i32 = {H, K, Vd, 1, 1, ks, 0, VH};
+        std::vector<int> i32 = {H, K, Vd, 1, 1 | (sigmoid_gate ? 2 : 0), ks, 0, VH};
         std::vector<float> f32 = {1e-6f, 1e-6f, scale};
         metal_op(mb, OpType::GATED_DELTANET_DECODE,
                  {&QKVC,&A,&B,&Z,&ALG,&DTB,&NRM,&STref},
@@ -644,7 +644,7 @@ int main() {
 
         char label[96];
         snprintf(label, sizeof(label),
-                 "GDN_CONV_DECODE repeat=%d output/state parity", repeat);
+                 "GDN_CONV_DECODE repeat=%d sigmoid=%d output/state parity", repeat, int(sigmoid_gate));
         const bool ok_out =
             close((const float*)Ofused.data, (const float*)Oref.data,
                   zdim, 4e-3f, 4e-3f);

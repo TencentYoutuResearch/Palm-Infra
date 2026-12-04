@@ -571,8 +571,10 @@ kernel void gdn_conv_decode_f32(
     rms = simd_shuffle(rms, 0);
     const float normed = attn*rms*NORMW[p.norm_offset + (uint)dv];
     const float z = Z[p.z_offset + (uint)(vh*V+dv)];
+    const float sigmoid_z = 1.0f / (1.0f + exp(-z));
+    const float output_gate = p.output_gate_type == 1 ? sigmoid_z : z * sigmoid_z;
     O[p.out_offset + (uint)(vh*V+dv)] =
-        normed * (z/(1.0f + exp(-z)));
+        normed * output_gate;
     (void)qkv_total;
 }
 

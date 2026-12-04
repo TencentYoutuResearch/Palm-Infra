@@ -33,6 +33,15 @@ public:
 
     /// True if a Metal device was found and the metallib loaded.
     bool available() const override;
+    HostVisibleWeightAllocator weight_storage_allocator(
+        WeightStorageLifetime = WeightStorageLifetime::INDEPENDENT) const override;
+    bool set_operator_fallback_policy(OperatorFallbackPolicy) override;
+    bool supports_provider_moe(Precision precision) const override { return precision==Precision::NVFP4; }
+    bool supports_sigmoid_gr_reduce_fusion() const override;
+    int sigmoid_gr_reduce_min_rows() const override { return 1; }
+    bool supports_sigmoid_gr_reduce_prefix_fusion() const override { return true; }
+    bool dispatch_sigmoid_gr_reduce(const GraphNode&,const std::vector<const Tensor*>&,
+        Tensor*,ThreadPool*) override;
 
     // --- Backend interface ---
     ShapeMode shape_mode() const override { return ShapeMode::DYNAMIC; }
@@ -179,6 +188,7 @@ private:
     /// Debug: flush the current command buffer (commit+wait) so intermediate
     /// device buffers become host-readable. No-op unless MOLLM_METAL_SYNC_EACH.
     void sync_point();
+    void finish_dispatch(const std::string& profile_label,bool encoded_gpu_work);
 
     /// Print the accumulated per-op-type GPU time table (MOLLM_METAL_PROFILE)
     /// to stderr and reset the counters. No-op if profiling is disabled.

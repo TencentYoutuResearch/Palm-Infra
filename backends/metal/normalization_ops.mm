@@ -4,6 +4,7 @@
 #include "kernels/metal/metal_common.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace {
 
@@ -29,13 +30,34 @@ NSUInteger reduction_threads(id<MTLComputePipelineState> pipeline) {
 }  // namespace
 
 MetalNormalizationOps::MetalNormalizationOps(MetalPipelineCache* pipelines)
-    : pipelines_(pipelines) {}
+    : pipelines_(pipelines), group_rms_single_simd_(
+        std::getenv("MOLLM_METAL_GROUP_RMS_SINGLE_SIMD")!=nullptr) {}
 
 bool MetalNormalizationOps::dispatch(
         const GraphNode& node, const std::vector<const Tensor*>& inputs,
         Tensor* output, id<MTLComputeCommandEncoder> encoder) const {
     const OpParams& op_params = node.params;
     switch (node.op_type) {
+    case OpType::GROUP_RMS_NORM: {
+        if(!output || inputs.size()!=2 || inputs[0]->prec!=Precision::FP32 ||
+           inputs[1]->prec!=Precision::FP32 || output->prec!=Precision::FP32 ||
+           !inputs[0]->device.buffer || !inputs[1]->device.buffer || !output->device.buffer)return false;
+        const Tensor& x=*inputs[0];const Tensor& w=*inputs[1];
+        GroupRmsNormParams p{};p.width=x.shape[0];p.rows=x.shape[1];
+        p.group_size=op_params.i32.empty()?p.width:op_params.i32[0];
+        if(p.group_size<=0 || p.width%p.group_size)return false;
+        p.x_row_stride=element_stride(x,1);p.out_row_stride=element_stride(*output,1);
+        p.eps=op_params.f32.empty()?1e-6f:op_params.f32[0];
+        [encoder setComputePipelineState:pipelines_->pipeline("group_rms_norm_f32")];
+        [encoder setBuffer:buffer_of(&x) offset:x.device.offset atIndex:0];
+        [encoder setBuffer:buffer_of(&w) offset:w.device.offset atIndex:1];
+        [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:2];
+        [encoder setBytes:&p length:sizeof(p) atIndex:7];
+        [encoder dispatchThreadgroups:MTLSizeMake(p.rows*(p.width/p.group_size),1,1)
+            threadsPerThreadgroup:MTLSizeMake(p.group_size>=1024 && !group_rms_single_simd_?256:32,1,1)];
+        return true;
+    }
+
     case OpType::RMS_NORM: {
         const Tensor& input = *inputs[0];
         const Tensor& weight = *inputs[1];

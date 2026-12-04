@@ -34,6 +34,11 @@ int main() {
         if(!mollm_bench::apply_prompt_prefix(ids,prefix,error)||ids!=std::vector<int>({41,17}))return 1;
     }
     CliCommonOptions defaults;
+#ifdef MOLLM_METAL
+    if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple"},1,true))return 1;
+    if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple","--mmap"},1,false))return 1;
+    if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple","--ssd-cache-mb","512"},1,false))return 1;
+#endif
     if (!make_engine_config(defaults).moe_expert_decode_poll) return 1;
     if (make_engine_config(defaults).moe_ssd_io_decode_poll) return 1;
     if(defaults.cuda_prefill_logical_batch||make_engine_config(defaults).cuda_prefill_logical_batch)return 1;

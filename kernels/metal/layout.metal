@@ -101,3 +101,11 @@ kernel void concat_dim0_f32(
              + (uint)i2 * (uint)p.out_shape0 * (uint)s1;
     OUT[dst] = IN[src];
 }
+
+kernel void tile_f32(device const float* source [[buffer(0)]],device float* output [[buffer(2)]],
+    constant TileParams& p [[buffer(3)]],uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.elements))return;
+    int flat=i,offset=0;
+    for(int axis=0;axis<4;++axis){int c=flat%p.output_shape[axis];flat/=p.output_shape[axis];offset+=(c%p.source_shape[axis])*p.source_stride[axis];}
+    output[i]=source[offset];
+}

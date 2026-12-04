@@ -118,9 +118,35 @@ bool MetalResourceStore::locate_weight(const void* pointer, size_t bytes,
 
 void MetalResourceStore::wrap_weight(Tensor& tensor) {
     if (!tensor.data) return;
+    if(tensor.device.buffer) {
+        if(tensor.prec==Precision::INT8 && !tensor.device.scales_buffer)wrap_weight_int8(tensor);
+        return;
+    }
+    // Large raw lookup tables are gathered a row at a time by MetalPleOps.
+    if(tensor.prec==Precision::RAW_U8 && tensor.nbytes()>impl_->device.maxBufferLength)return;
+    if(tensor.prec==Precision::NVFP4) {
+        if(!tensor.nvfp4_scales || !tensor.nvfp4_row_scales || tensor.device.scales_buffer)return;
+        size_t rows=tensor.shape[0],columns=tensor.shape[1];
+        size_t bytes=rows*columns/2,scale_bytes=rows*(columns/16),globals=rows*sizeof(float);
+        const void* src=tensor.nvfp4_q8_pair_data?tensor.nvfp4_q8_pair_data:tensor.data;
+        id<MTLBuffer> data=[impl_->device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> scales=[impl_->device newBufferWithLength:scale_bytes+globals options:MTLResourceStorageModeShared];
+        if(!data || !scales)return;
+        std::memcpy(scales.contents,tensor.nvfp4_scales,scale_bytes);
+        std::memcpy(static_cast<uint8_t*>(scales.contents)+scale_bytes,tensor.nvfp4_row_scales,globals);
+        impl_->weight_copies.push_back(data);impl_->weight_copies.push_back(scales);
+        tensor.device.buffer=(__bridge void*)data;tensor.device.offset=0;
+        tensor.device.scales_buffer=(__bridge void*)scales;tensor.device.scales_offset=0;
+        tensor.data=data.contents;
+        if(tensor.nvfp4_q8_pair_data)tensor.nvfp4_q8_pair_data=static_cast<const uint8_t*>(data.contents);
+        tensor.nvfp4_scales=static_cast<const uint8_t*>(scales.contents);
+        tensor.nvfp4_row_scales=reinterpret_cast<const float*>(tensor.nvfp4_scales+scale_bytes);
+        return;
+    }
     if (impl_->weight_regions.empty()) {
         if (!impl_->copy_weights) return;
-        if (tensor.prec == Precision::FP16 || tensor.prec == Precision::FP32) {
+        if (tensor.prec == Precision::FP16 || tensor.prec == Precision::FP32 || tensor.prec==Precision::INT8 ||
+            tensor.prec == Precision::INT32 || (tensor.prec==Precision::RAW_U8 && tensor.nbytes()<1024*1024)) {
             void* source = tensor.data;
             const size_t bytes = tensor.nbytes();
             auto found = impl_->copied_weights.find(source);
@@ -132,6 +158,7 @@ void MetalResourceStore::wrap_weight(Tensor& tensor) {
                     id<MTLBuffer> buffer =
                         [impl_->device newBufferWithLength:bytes
                                                    options:MTLResourceStorageModeShared];
+                    if(!buffer)return;
                     std::memcpy([buffer contents], source, bytes);
                     impl_->weight_copies.push_back(buffer);
                     impl_->copied_weights[source] = buffer;
@@ -139,6 +166,9 @@ void MetalResourceStore::wrap_weight(Tensor& tensor) {
                     tensor.device.offset = 0;
                 }
             }
+            tensor.data=[(__bridge id<MTLBuffer>)tensor.device.buffer contents];
+            if(tensor.rowmajor_data==source)tensor.rowmajor_data=tensor.data;
+            if(tensor.prec==Precision::INT8)wrap_weight_int8(tensor);
         }
         return;
     }
@@ -196,6 +226,7 @@ void MetalResourceStore::wrap_weight_int8(Tensor& tensor) {
         impl_->persistent.push_back(buffer);
         tensor.device.scales_buffer = (__bridge void*)buffer;
         tensor.device.scales_offset = 0;
+        tensor.scales=static_cast<float*>(buffer.contents);
     }
 }
 

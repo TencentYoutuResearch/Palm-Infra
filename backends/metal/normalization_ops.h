@@ -19,4 +19,5 @@ public:
 
 private:
     MetalPipelineCache* pipelines_ = nullptr;
+    bool group_rms_single_simd_ = false;
 };

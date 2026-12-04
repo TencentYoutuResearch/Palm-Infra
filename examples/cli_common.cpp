@@ -329,11 +329,10 @@ bool parse_common_args(int argc, char** argv, CliCommonOptions& opts,
     if (!validate_sampling_params(opts.sampling, &error))
         return false;
     if (opts.offload_ple &&
-        (opts.device == Device::METAL ||
-         opts.weight_loading != WeightLoadingMode::RESIDENT ||
+        (opts.weight_loading != WeightLoadingMode::RESIDENT ||
          opts.ssd_cache_mb > 0)) {
-        error = "--offload-ple requires CPU/CUDA resident mode; incompatible with "
-                "--mmap, --ssd-cache-mb and Metal";
+        error = "--offload-ple requires resident mode; incompatible with "
+                "--mmap and --ssd-cache-mb";
         return false;
     }
     if (!opts.qsa_companion_dir.empty() &&
@@ -394,7 +393,7 @@ void print_common_usage(const char* program_name, const char* extra_usage) {
     std::printf("  --device <cpu|metal|cuda> Compute backend (GPU backends require their build option)\n");
     std::printf("  --require-native         Reject accelerator operator fallback\n");
     std::printf("  --mmap                  Use mmap-backed package weights (default: resident)\n");
-    std::printf("  --offload-ple           CPU/CUDA resident mode: page PLE only; lock all other weights in RAM\n");
+    std::printf("  --offload-ple           Resident mode: page PLE only; lock other weights (Metal: native provider MoE)\n");
     std::printf("  --cuda-prefill-reclaim  Opt-in CUDA resident+PLE temporary reclamation; without logical batching: ctx<=4096, chunk<=1024; requires MOLLM_CUDA_HOST_HEADROOM_MB>=24576\n");
     std::printf("  --cuda-prefill-logical-batch  Experimental Qwen3.8 batching; independent --n-ctx, chunk 0..2048 (0 defaults to 2048); short prompts/tail chunks are not padded; requires reclaim and bounded pool; decode segments are suspended during prefill\n");
     std::printf("  --ssd-cache-mb <int>    CPU MoE SSD cache; pins dense weights by default\n");

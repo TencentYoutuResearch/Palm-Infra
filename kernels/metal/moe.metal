@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include "metal_common.h"
+#include "numeric.h"
 
 using namespace metal;
 
@@ -3239,3 +3240,93 @@ kernel void moe_down_combine_w8_precise(
     }
 }
 
+
+// Format-independent MoE routing/gather/activation/scatter primitives.
+// Stable expert-ID order preserves the accumulation order of host scheduling.
+kernel void moe_sort_routes(device int* ids [[buffer(0)]],device float* weights [[buffer(1)]],
+    constant MoeFfnParams& p [[buffer(7)]],uint tid [[thread_position_in_grid]]) {
+    if(tid>=uint(p.rows))return;
+    ids+=tid*p.top_k;weights+=tid*p.top_k;
+    for(int i=1;i<p.top_k;++i) {
+        int id=ids[i];float weight=weights[i];int j=i;
+        while(j>0 && ids[j-1]>id){ids[j]=ids[j-1];weights[j]=weights[j-1];--j;}
+        ids[j]=id;weights[j]=weight;
+    }
+}
+kernel void moe_reduce_selected_bf16(device const float* selected [[buffer(0)]],
+    device float* out [[buffer(1)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.rows*p.hidden))return;
+    int token=i/p.hidden,d=i%p.hidden;
+    float sum=0;for(int rank=0;rank<p.top_k;++rank)sum+=round_bf16(selected[(token*p.top_k+rank)*p.hidden+d]);
+    out[token*p.out_row_stride+d]=sum;
+}
+kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
+    device int* ids [[buffer(1)]], device float* weights [[buffer(2)]],
+    constant MoeRouteParams& p [[buffer(7)]], uint token [[thread_position_in_grid]]) {
+    if(token>=uint(p.tokens))return;
+    device const float* x=logits+token*p.experts;
+    float maximum=-INFINITY;for(int e=0;e<p.experts;++e)maximum=max(maximum,x[e]);
+    float denominator=0;
+    if(!p.normalize)for(int e=0;e<p.experts;++e)denominator+=exp(x[e]-maximum);
+    for(int rank=0;rank<p.top_k;++rank) {
+        int best=-1;float score=-INFINITY;
+        for(int e=0;e<p.experts;++e) {
+            bool used=false;for(int j=0;j<rank;++j)used|=ids[token*p.top_k+j]==e;
+            if(!used && (best<0 || x[e]>score)){best=e;score=x[e];}
+        }
+        ids[token*p.top_k+rank]=best;
+        float weight=exp(score-maximum);weights[token*p.top_k+rank]=weight;
+        if(p.normalize)denominator+=weight;
+    }
+    for(int j=0;j<p.top_k;++j)weights[token*p.top_k+j]=weights[token*p.top_k+j]/denominator*p.scaling;
+}
+kernel void moe_gather_rows_f32(device const float* x [[buffer(0)]],device const int* slots [[buffer(1)]],
+    device float* out [[buffer(2)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i<uint(p.rows*p.hidden))out[i]=x[(slots[i/p.hidden]/p.top_k)*p.x_row_stride+i%p.hidden];
+}
+kernel void moe_swiglu_bf16(device const float* gate [[buffer(0)]],device const float* up [[buffer(1)]],
+    device const float* weights [[buffer(2)]],device const int* slots [[buffer(3)]],device float* out [[buffer(4)]],
+    constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.rows*p.intermediate))return;
+    int t=i/p.intermediate,d=i%p.intermediate;
+    float g=round_bf16(gate[t*p.x_row_stride+d]),u=round_bf16(up[t*p.x_row_stride+d]);
+    if(p.limit>0){g=min(g,p.limit);u=clamp(u,-p.limit,p.limit);}
+    float value=g/(1+exp(-g))*u;
+    if(p.apply_route_weights)value*=weights[slots[t]];
+    out[i]=round_bf16(value);
+}
+kernel void moe_zero_f32(device float* out [[buffer(0)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i<uint(p.rows*p.hidden))out[(i/p.hidden)*p.out_row_stride+i%p.hidden]=0;
+}
+kernel void moe_scatter_add_bf16(device const float* x [[buffer(0)]],device const int* slots [[buffer(1)]],
+    device float* out [[buffer(2)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i<uint(p.rows*p.hidden))out[(slots[i/p.hidden]/p.top_k)*p.out_row_stride+i%p.hidden]+=round_bf16(x[i]);
+}
+kernel void moe_add_shared_bf16(device const float* x [[buffer(0)]],device const float* gate [[buffer(1)]],
+    device float* out [[buffer(2)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.rows*p.hidden))return;
+    int t=i/p.hidden;float value=round_bf16(x[i]);
+    if(p.has_shared_gate)value/=1+exp(-round_bf16(gate[t]));
+    out[t*p.out_row_stride+i%p.hidden]+=value;
+}
+
+// Small resident batches: stable expert buckets improve weight locality.
+// Each original route has a unique rank (expert ID, original route index),
+// so parallel writers need no atomics. The inverse restores token/top-k order.
+kernel void moe_bucket_routes_small(device const int* ids [[buffer(0)]],
+    device int* sorted_ids [[buffer(1)]],device int* slots [[buffer(2)]],
+    device int* inverse [[buffer(3)]],constant MoeFfnParams& p [[buffer(7)]],
+    uint i [[thread_position_in_grid]]) {
+    int count=p.rows*p.top_k;if(i>=uint(count))return;
+    int expert=ids[i],rank=0;
+    for(int j=0;j<count;++j)rank+=ids[j]<expert || (ids[j]==expert && j<int(i));
+    sorted_ids[rank]=expert;slots[rank]=i;inverse[i]=rank;
+}
+kernel void moe_reduce_bucketed_bf16(device const float* selected [[buffer(0)]],
+    device const int* inverse [[buffer(1)]],device float* out [[buffer(2)]],
+    constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    if(i>=uint(p.rows*p.hidden))return;
+    int token=i/p.hidden,d=i%p.hidden;float sum=0;
+    for(int rank=0;rank<p.top_k;++rank)sum+=round_bf16(selected[inverse[token*p.top_k+rank]*p.hidden+d]);
+    out[token*p.out_row_stride+d]=sum;
+}

@@ -17,13 +17,18 @@
 
 MetalMoeOps::MetalMoeOps(
         void* device, MetalPipelineCache* pipelines, MetalBufferPool* pool,
-        MetalCommandContext* commands, bool& dispatch_failed)
-    : pipelines_(pipelines), pool_(pool), commands_(commands),
+        MetalCommandContext* commands, bool& dispatch_failed, MetalMatmulOps* matmul)
+    : device_((__bridge id<MTLDevice>)device), matmul_(matmul), pipelines_(pipelines), pool_(pool), commands_(commands),
       dispatch_failed_(dispatch_failed),
       ssd_cache_(new MetalSsdExpertCache(device)),
       ssd_shared_expert_(new MetalSsdSharedExpert(device, pool, pipelines)) {}
 
-MetalMoeOps::~MetalMoeOps() = default;
+MetalMoeOps::~MetalMoeOps() {
+    if(!nvfp4_resident_layers_.empty()) {
+        commands_->synchronize_for_host_read(dispatch_failed_);
+        nvfp4_resident_layers_.clear();
+    }
+}
 
 bool MetalMoeOps::configure_ssd_io(
         const std::string& package_path, size_t capacity_bytes,

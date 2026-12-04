@@ -1,4 +1,7 @@
 #include "engine/engine.h"
+#ifdef MOLLM_METAL
+#include "backends/metal/backend.h"
+#endif
 #ifdef MOLLM_CUDA
 #include "backends/cuda/backend.h"
 #endif
@@ -226,6 +229,20 @@ int main(int argc, char** argv) {
         config.package_path = argv[2];
         CHECK(engine.load(config) && engine.prefill({1, 2}) >= 0,
               "calibrated package recovers after rejected loads");
+#ifdef MOLLM_METAL
+        MetalBackend probe;
+        if(probe.available()) {
+            LLMEngine metal;
+            EngineConfig native=config;
+            native.device=Device::METAL;native.moe_ssd_cache_bytes=0;
+            native.weight_loading=WeightLoadingMode::RESIDENT;
+            native.device_fallback=DeviceFallbackPolicy::REQUIRE_REQUESTED;
+            native.operator_fallback=OperatorFallbackPolicy::REQUIRE_NATIVE;
+            CHECK(metal.load(native),"native resident expert storage loads without PLE or SSD flags");
+            if(!failures)CHECK(metal.prefill({1,2})>=0 && metal.decode(3)>=0,
+                "non-PLE Qwen3 fixture executes native Metal prefill and decode");
+        }
+#endif
         return failures ? 1 : 0;
     }
     if (argc == 4 && std::strcmp(argv[1], "--ple-offload") == 0) {
@@ -266,7 +283,7 @@ int main(int argc, char** argv) {
         CHECK(!engine.load(config), "reject PLE offload with bounded expert cache");
         config.moe_ssd_cache_bytes = 0;
         config.device = Device::METAL;
-        CHECK(!engine.load(config), "reject PLE offload with Metal");
+        CHECK(!engine.load(config), "reject Metal PLE offload without native provider experts");
         config.device = Device::CPU;
         rlimit old_limit{};
         CHECK(getrlimit(RLIMIT_MEMLOCK, &old_limit) == 0, "read memlock limit");

@@ -1,4 +1,5 @@
 #include "backends/metal/backend.h"
+#include "backends/metal/ple_ops.h"
 #include "backends/metal/attention_ops.h"
 #include "backends/metal/buffer_pool.h"
 #include "backends/metal/command_context.h"
@@ -23,6 +24,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <limits>
+#include <mutex>
 
 #ifndef MOLLM_METALLIB_PATH
 #define MOLLM_METALLIB_PATH ""
@@ -45,6 +48,7 @@ struct MetalBackend::Impl {
     std::unique_ptr<MetalLmHead> lm_head;
     std::unique_ptr<MetalMatmulOps> matmul_ops;
     std::unique_ptr<MetalMoeOps> moe_ops;
+    std::unique_ptr<MetalPleOps> ple_ops;
     std::unique_ptr<MetalNormalizationOps> normalization_ops;
     std::unique_ptr<MetalRecurrentOps> recurrent_ops;
     std::unique_ptr<MetalRotaryOps> rotary_ops;
@@ -99,8 +103,9 @@ MetalBackend::MetalBackend(const std::string& metallib_path) : impl_(new Impl) {
         id<MTLCommandQueue> queue = [impl_->device newCommandQueue];
 
         NSError* err = nil;
-        std::string path = metallib_path.empty() ? std::string(MOLLM_METALLIB_PATH)
-                                                  : metallib_path;
+        const char* library_override=std::getenv("MOLLM_METAL_LIBRARY");
+        std::string path = !metallib_path.empty()?metallib_path:
+            library_override && *library_override?library_override:std::string(MOLLM_METALLIB_PATH);
         if (!path.empty()) {
             NSString* p = @(path.c_str());
             impl_->library = [impl_->device newLibraryWithURL:[NSURL fileURLWithPath:p]
@@ -139,10 +144,12 @@ MetalBackend::MetalBackend(const std::string& metallib_path) : impl_(new Impl) {
         impl_->matmul_ops.reset(new MetalMatmulOps(
             impl_->pipeline_cache.get(), impl_->pool.get(),
             impl_->commands.get(), impl_->resources.get()));
+        impl_->ple_ops.reset(new MetalPleOps(impl_->pipeline_cache.get(),
+            impl_->pool.get(),impl_->commands.get(),impl_->dispatch_failed));
         impl_->moe_ops.reset(new MetalMoeOps(
             (__bridge void*)impl_->device, impl_->pipeline_cache.get(),
             impl_->pool.get(), impl_->commands.get(),
-            impl_->dispatch_failed));
+            impl_->dispatch_failed,impl_->matmul_ops.get()));
 
         // Enable the tensor-API GEMM only if the kernel was compiled (metallib
         // built with -DMOLLM_METAL_TENSOR) AND the GPU is M5/A19+ (MTLGPUFamily
@@ -171,6 +178,7 @@ MetalBackend::~MetalBackend() {
     if (impl_) {
         dump_profile();  // report per-op GPU time table if MOLLM_METAL_PROFILE
         impl_->moe_ops.reset();
+        impl_->ple_ops.reset();
         impl_->lm_head.reset();
         impl_->matmul_ops.reset();
         impl_->attention_ops.reset();
@@ -184,6 +192,51 @@ MetalBackend::~MetalBackend() {
         impl_->resources.reset();
         impl_->pool.reset();
     }
+}
+
+HostVisibleWeightAllocator MetalBackend::weight_storage_allocator(WeightStorageLifetime lifetime) const {
+    id<MTLDevice> device=impl_->device;
+    if(lifetime==WeightStorageLifetime::MODEL) {
+        struct ArenaState {
+            std::mutex mutex;
+            std::weak_ptr<void> current;
+            size_t used=0,capacity=0;
+        };
+        auto arena=std::make_shared<ArenaState>();
+        return [device,arena](size_t bytes) -> HostVisibleWeightStorage {
+            constexpr size_t alignment=256,chunk_bytes=size_t{64}*1024*1024;
+            if(!bytes || bytes>std::numeric_limits<size_t>::max()-(alignment-1))return {};
+            const size_t padded=(bytes+alignment-1)&~(alignment-1);
+            if(padded>device.maxBufferLength)return {};
+            std::lock_guard<std::mutex> lock(arena->mutex);
+            auto owner=arena->current.lock();
+            if(!owner || padded>arena->capacity-arena->used) {
+                const size_t capacity=std::max(padded,std::min(chunk_bytes,size_t(device.maxBufferLength)));
+                id<MTLBuffer> buffer=[device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+                if(!buffer || !buffer.contents)return {};
+                owner=std::shared_ptr<void>((__bridge_retained void*)buffer,[](void* p){CFRelease(p);});
+                arena->current=owner;arena->capacity=capacity;arena->used=0;
+            }
+            id<MTLBuffer> buffer=(__bridge id<MTLBuffer>)owner.get();
+            HostVisibleWeightStorage result;
+            result.owner=std::move(owner);result.device_buffer=(__bridge void*)buffer;
+            result.device_offset=arena->used;result.bytes=bytes;
+            result.data=static_cast<uint8_t*>(buffer.contents)+arena->used;
+            arena->used+=padded;
+            // Only allocation views own the backing. Keeping the allocator
+            // alive after cache clear must not retain a model-sized arena.
+            return result;
+        };
+    }
+    return [device](size_t bytes) -> HostVisibleWeightStorage {
+        if(!bytes || bytes>device.maxBufferLength)return {};
+        id<MTLBuffer> buffer=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if(!buffer || !buffer.contents)return {};
+        HostVisibleWeightStorage result;
+        result.data=buffer.contents;result.device_buffer=(__bridge void*)buffer;result.bytes=bytes;
+        result.owner=std::shared_ptr<void>((__bridge_retained void*)buffer,[](void* p){CFRelease(p);});
+        return result;
+    };
 }
 
 bool MetalBackend::available() const { return impl_ && impl_->ok; }
@@ -251,6 +304,11 @@ int MetalBackend::lm_head_argmax_device_and_end_graph(
 // weight region + persistent buffers
 // ===========================================================================
 
+bool MetalBackend::set_operator_fallback_policy(OperatorFallbackPolicy policy) {
+    if(impl_->moe_ops)impl_->moe_ops->set_native_only(policy==OperatorFallbackPolicy::REQUIRE_NATIVE);
+    return true;
+}
+
 bool MetalBackend::has_tensor_path() const {
     return impl_->has_tensor;
 }
@@ -285,8 +343,10 @@ void MetalBackend::wrap_weight_int8(Tensor& t) {
 }
 
 void MetalBackend::wrap_weight_int4(Tensor& t, bool keep_native_experts) {
-    if (impl_->resources)
-        impl_->resources->wrap_weight_int4(t, keep_native_experts);
+    if (impl_->resources) {
+        if(t.prec==Precision::NVFP4)impl_->resources->wrap_weight(t);
+        else impl_->resources->wrap_weight_int4(t, keep_native_experts);
+    }
 }
 
 void MetalBackend::alloc_persistent(
@@ -387,6 +447,7 @@ void MetalBackend::dispatch(const GraphNode& node,
     // buffer. Resume GPU encoding lazily for the next device operation.
     id<MTLComputeCommandEncoder> enc = impl_->commands->ensure_encoder();
     const OpType op = node.op_type;
+    MetalCommandContext::ScheduleScope schedule_scope(impl_->commands.get(),op_type_name(op));
     std::string profile_label = op_type_name(op);
     bool encoded_gpu_work = true;
 
@@ -411,6 +472,11 @@ void MetalBackend::dispatch(const GraphNode& node,
         handled = impl_->attention_ops->dispatch(
             node, inputs, output, enc, profile_label);
     }
+    if (!handled && impl_->ple_ops) {
+        handled=impl_->ple_ops->dispatch(node,inputs,output);
+        enc=impl_->commands->enc;
+        if(impl_->dispatch_failed)return;
+    }
     if (!handled && impl_->matmul_ops) {
         handled = impl_->matmul_ops->dispatch(
             node, inputs, output, enc, impl_->has_tensor, profile_label);
@@ -424,9 +490,15 @@ void MetalBackend::dispatch(const GraphNode& node,
     if (abort_dispatch)
         return;
     if (!handled) {
-        fprintf(stderr, "MetalBackend: unsupported op %d\n", (int)op);
-        assert(false && "unsupported metal op");
+        fprintf(stderr, "MetalBackend: unsupported op %d (inputs=%zu, weight_precision=%d)\n",
+            (int)op,inputs.size(),inputs.size()>1?(int)inputs[1]->prec:-1);
+        impl_->dispatch_failed=true;
+        return;
     }
+    finish_dispatch(profile_label,encoded_gpu_work);
+}
+
+void MetalBackend::finish_dispatch(const std::string& profile_label,bool encoded_gpu_work) {
     // Per-op flush: debug diffing (MOLLM_METAL_SYNC_EACH) and/or per-op GPU
     // timing (MOLLM_METAL_PROFILE). Both need each op in its own command buffer.
     if (impl_->commands->profile) {
@@ -460,6 +532,19 @@ void MetalBackend::dispatch(const GraphNode& node,
             impl_->commands->ops_in_cmd = 0;
         }
     }
+}
+
+bool MetalBackend::supports_sigmoid_gr_reduce_fusion() const {
+    return available();
+}
+
+bool MetalBackend::dispatch_sigmoid_gr_reduce(const GraphNode& node,
+    const std::vector<const Tensor*>& inputs,Tensor* output,ThreadPool*) {
+    if(!supports_sigmoid_gr_reduce_fusion() || !impl_->elementwise_ops)return false;
+    MetalCommandContext::ScheduleScope scope(impl_->commands.get(),"SIGMOID_GR_REDUCE");
+    if(!impl_->elementwise_ops->dispatch_sigmoid_gr_reduce(node,inputs,output,
+        impl_->commands->ensure_encoder()))return false;
+    finish_dispatch("SIGMOID_GR_REDUCE",true);return true;
 }
 
 bool MetalBackend::dispatch_host_moe(

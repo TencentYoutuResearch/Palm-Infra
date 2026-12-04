@@ -3,6 +3,8 @@
 #include "backends/metal/pipeline_cache.h"
 #include "kernels/metal/metal_common.h"
 
+#include <algorithm>
+
 namespace {
 
 id<MTLBuffer> buffer_of(const Tensor* tensor) {
@@ -39,6 +41,30 @@ bool MetalElementwiseOps::dispatch(
         const GraphNode& node, const std::vector<const Tensor*>& inputs,
         Tensor* output, id<MTLComputeCommandEncoder> encoder) const {
     switch (node.op_type) {
+    case OpType::GR_REDUCE:
+    case OpType::GR_INJECT: {
+        const bool inject=node.op_type==OpType::GR_INJECT;
+        if(!output || inputs.size()!=size_t(inject?3:2) || output->prec!=Precision::FP32)return false;
+        for(const Tensor* t:inputs)if(!t || t->prec!=Precision::FP32 || !t->device.buffer || t->stride[0]!=sizeof(float))return false;
+        GatedResidualParams p{};p.rows=output->shape[1];
+        p.hidden=node.params.i32.empty()?output->shape[0]:node.params.i32[0];
+        p.streams=node.params.i32.size()>1?node.params.i32[1]:4;
+        if(p.hidden<=0 || p.streams<=0 || inputs[0]->shape[0]!=(inject?p.hidden:p.hidden*p.streams) ||
+            output->shape[0]!=(inject?p.hidden*p.streams:p.hidden))return false;
+        p.x_row_stride=element_stride(*inputs[0],1);
+        p.residual_row_stride=element_stride(*inputs[1],1);
+        p.gate_row_stride=inject?element_stride(*inputs[2],1):p.residual_row_stride;
+        p.out_row_stride=element_stride(*output,1);
+        auto pipeline=pipelines_->pipeline(inject?"gr_inject_f32":"gr_reduce_f32");
+        [encoder setComputePipelineState:pipeline];
+        for(int i=0;i<(inject?3:2);++i)
+            [encoder setBuffer:buffer_of(inputs[i]) offset:inputs[i]->device.offset atIndex:i];
+        [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:inject?3:2];
+        [encoder setBytes:&p length:sizeof(p) atIndex:7];
+        dispatch_1d(encoder,pipeline,p.rows*p.hidden*(inject?p.streams:1));
+        return true;
+    }
+
     case OpType::ADD:
     case OpType::MUL:
     case OpType::SIGMOID_MUL: {
@@ -154,4 +180,31 @@ bool MetalElementwiseOps::dispatch(
     default:
         return false;
     }
+}
+
+bool MetalElementwiseOps::dispatch_sigmoid_gr_reduce(const GraphNode& node,
+    const std::vector<const Tensor*>& inputs,Tensor* output,id<MTLComputeCommandEncoder> encoder) const {
+    if(node.op_type!=OpType::GR_REDUCE || inputs.size()!=2 || !output)return false;
+    for(const Tensor* t:{inputs[0],inputs[1],static_cast<const Tensor*>(output)})
+        if(!t || t->prec!=Precision::FP32 || !t->device.buffer || t->stride[0]!=sizeof(float) ||
+           t->shape[2]!=1 || t->shape[3]!=1)return false;
+    const auto& x=*inputs[0];const auto& logits=*inputs[1];
+    GatedResidualParams p{};p.hidden=node.params.i32.empty()?output->shape[0]:node.params.i32[0];
+    p.streams=node.params.i32.size()>1?node.params.i32[1]:4;p.rows=output->shape[1];
+    if(p.hidden<=0 || p.streams<=0 || p.rows<=0 || x.shape[0]!=int64_t(p.hidden)*p.streams ||
+       logits.shape[0]!=x.shape[0] || logits.shape[1]!=p.rows || x.shape[1]!=p.rows ||
+       output->shape[0]!=p.hidden)return false;
+    p.x_row_stride=element_stride(x,1);p.residual_row_stride=element_stride(logits,1);
+    p.out_row_stride=element_stride(*output,1);
+    if(p.x_row_stride<x.shape[0] || p.residual_row_stride<logits.shape[0] || p.out_row_stride<p.hidden)return false;
+    auto pipeline=pipelines_->pipeline("gr_reduce_sigmoid_f32");if(!pipeline)return false;
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:buffer_of(&x) offset:x.device.offset atIndex:0];
+    [encoder setBuffer:buffer_of(&logits) offset:logits.device.offset atIndex:1];
+    [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:2];
+    [encoder setBytes:&p length:sizeof(p) atIndex:7];
+    const NSUInteger threads=std::min(NSUInteger(64),pipeline.maxTotalThreadsPerThreadgroup);
+    [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger(p.rows)*p.hidden+threads-1)/threads,1,1)
+        threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+    return true;
 }

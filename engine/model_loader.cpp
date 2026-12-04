@@ -1385,6 +1385,7 @@ bool LLMEngine::load(const EngineConfig& cfg) {
 
 bool LLMEngine::load_impl(const EngineConfig& cfg) {
     cfg_ = cfg;
+    native_expert_provider_ = false;
     if (cfg_.moe_expert_transport &&
         ((!cfg_.moe_ssd_cache_bytes && !cfg_.offload_ple) || cfg_.metal_ssd_full)) {
         std::fprintf(stderr, "Engine: an expert transport requires host expert offload\n");
@@ -1444,10 +1445,9 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         return false;
     }
     if (cfg_.offload_ple &&
-        (cfg_.device == Device::METAL ||
-         cfg_.weight_loading != WeightLoadingMode::RESIDENT ||
+        (cfg_.weight_loading != WeightLoadingMode::RESIDENT ||
          cfg_.moe_ssd_cache_bytes != 0)) {
-        std::fprintf(stderr, "Engine: PLE offload requires CPU/CUDA resident mode "
+        std::fprintf(stderr, "Engine: PLE offload requires resident mode "
                              "without an SSD expert cache\n");
         return false;
     }
@@ -1666,6 +1666,10 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             cfg_.chat_template_path = jinja_tmp;
         }
     }
+    if(cfg.device==Device::METAL && cfg_.offload_ple && !native_expert_provider_) {
+        std::fprintf(stderr,"Engine: Metal PLE offload requires native provider-supported experts\n");
+        return false;
+    }
     if (!cfg_.mtp_companion_dir.empty() && !mtp_path.empty()) {
         std::fprintf(stderr, "Engine: cannot combine packaged MTP and an MTP companion\n");
         return false;
@@ -1674,6 +1678,13 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         fprintf(stderr,
                 "Engine: --mtp-draft-tokens requires a package with an MTP graph\n");
         return false;
+    }
+    if(native_expert_provider_) {
+        exec_ctx_prefill_.backend=accelerator_backend_.get();
+        exec_ctx_decode_.backend=accelerator_backend_.get();
+        exec_ctx_mtp_.backend=accelerator_backend_.get();
+        exec_ctx_decode_.moe_cross_layer_prefetch=cfg_.moe_ssd_global_cache && cfg_.moe_ssd_cross_layer_prefetch;
+        exec_ctx_decode_.moe_hash_cross_layer_prefetch=exec_ctx_decode_.moe_cross_layer_prefetch;
     }
     const auto quantization_it = package_metadata_.find("quantization");
     if (cfg_.pin_gguf_dense_weights &&
@@ -1758,7 +1769,9 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             const bool dsv4_hybrid =
                 architecture == "deepseek-v4" &&
                 cfg_.device == Device::METAL;
-            if (cfg_.metal_ssd_full || dsv4_hybrid) {
+            if (native_expert_provider_) {
+                fprintf(stderr,"Engine: native GPU expert compute uses shared provider/cache transport\n");
+            } else if (cfg_.metal_ssd_full || dsv4_hybrid) {
                 if (!accelerator_backend_->configure_moe_ssd_io(
                              cfg_.package_path, cfg_.moe_ssd_cache_bytes,
                              cfg_.moe_ssd_io_workers,

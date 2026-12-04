@@ -163,13 +163,18 @@ bool MetalLayoutOps::dispatch(
         }
         if (repetitions[0] != 1 || repetitions[1] != 1 ||
             repetitions[2] < 1 || repetitions[3] != 1) {
-            std::fprintf(
-                stderr,
-                "MetalBackend: TILE only supports dim-2 broadcast "
-                "(reps=%d,%d,%d,%d)\n",
-                repetitions[0], repetitions[1], repetitions[2],
-                repetitions[3]);
-            assert(false && "metal TILE: dim-2 only");
+            TileParams p{};p.elements=output->nelements();
+            for(int axis=0;axis<4;++axis) {
+                if(repetitions[axis]<1 || source.shape[axis]<1)return false;
+                p.source_shape[axis]=source.shape[axis];
+                p.source_stride[axis]=element_stride(source,axis);
+                p.output_shape[axis]=output->shape[axis];
+            }
+            [encoder setComputePipelineState:pipelines_->pipeline("tile_f32")];
+            [encoder setBuffer:buffer_of(&source) offset:source.device.offset atIndex:0];
+            [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:2];
+            [encoder setBytes:&p length:sizeof(p) atIndex:3];
+            dispatch_1d(encoder,p.elements);
             return true;
         }
         TensorDesc descriptor{};

@@ -490,10 +490,11 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
     const bool fusion_range = (!segmented && stop_after_node_index < 0) ||
         (segmented && ctx.segment_fusions_enabled);
     auto within_segment = [&](int consumer) {
-        return !segmented || consumer <= stop_after_node_index;
+        return stop_after_node_index < 0 || consumer <= stop_after_node_index;
     };
     const bool gate_fusion_enabled = ctx.backend->supports_sigmoid_gr_reduce_fusion() &&
-        fusion_range && !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
+        (fusion_range || (!segmented && ctx.backend->supports_sigmoid_gr_reduce_prefix_fusion())) &&
+        !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
         !mollm_trace::enabled() && !getenv("MOLLM_DUMP_NODES") &&
         ctx.sigmoid_gr_reduce_producers.size() == nodes.size();
     int32_t pending_sigmoid = -1;
@@ -687,7 +688,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             (gate_fusion_enabled && i + 1 < nodes.size() &&
             within_segment(int(i + 1)) &&
             ctx.sigmoid_gr_reduce_producers[i + 1] == static_cast<int32_t>(i) &&
-            out.shape[1] > 1);
+            out.shape[1] >= ctx.backend->sigmoid_gr_reduce_min_rows());
         const bool inject_rms_consumer = pending_inject >= 0 &&
             ctx.gr_inject_rms_producers[i] == pending_inject;
         const bool defer_inject = inject_rms_enabled &&

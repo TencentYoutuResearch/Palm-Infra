@@ -15,6 +15,7 @@ public:
     MetalPipelineCache& operator=(const MetalPipelineCache&) = delete;
 
     id<MTLComputePipelineState> pipeline(const char* name);
+    id<MTLArgumentEncoder> argument_encoder(const char* name,NSUInteger buffer_index);
     id<MTLComputePipelineState> fa2(int dk, int dv, int nsg, int query_tile);
     id<MTLComputePipelineState> gemv2(int rows_per_group);
     id<MTLComputePipelineState> gemv_w4(int rows_per_group);

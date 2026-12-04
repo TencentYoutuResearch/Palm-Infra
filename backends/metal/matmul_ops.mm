@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -61,6 +62,7 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
   switch (node.op_type) {
   case OpType::MATMUL:
   case OpType::GEMV_SPARSE_A: {
+    if(inputs.size()<2 || !inputs[0] || !inputs[1] || !output)return false;
     const Tensor &A = *inputs[0];
     const Tensor &B = *inputs[1];
     Tensor &C = *output;
@@ -97,6 +99,55 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
       [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
       return result;
     };
+    if(B.prec==Precision::FP32) {
+      if(A.prec!=Precision::FP32 || C.prec!=Precision::FP32 || !A.device.buffer ||
+         !B.device.buffer || !C.device.buffer || p.K<1 || p.M<1 || p.N<1 || B.shape[1]!=p.K)return false;
+      const bool tiled=p.M>=8 && p.N>=16 && p.K>=32;
+      p.b_offset=0;
+      [enc setComputePipelineState:pipelines_->pipeline(tiled?"matmul_f32_tiled":"matmul_f32_reference")];
+      [enc setBuffer:buffer_of(&A) offset:0 atIndex:0];
+      [enc setBuffer:buffer_of(&B) offset:B.device.offset atIndex:1];
+      [enc setBuffer:buffer_of(&C) offset:0 atIndex:2];
+      [enc setBytes:&p length:sizeof(p) atIndex:3];
+      [enc dispatchThreadgroups:MTLSizeMake(tiled?(p.N+31)/32:p.N,tiled?(p.M+15)/16:p.M,1)
+          threadsPerThreadgroup:MTLSizeMake(tiled?128:32,1,1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      profile_label="MATMUL_FP32";return true;
+    }
+    if(B.prec!=Precision::FP16 && B.prec!=Precision::INT8 &&
+       B.prec!=Precision::INT4 && B.prec!=Precision::NVFP4)return false;
+    if (B.prec == Precision::NVFP4) {
+      if (!A.device.buffer || !B.device.buffer || !B.device.scales_buffer ||
+          !C.device.buffer || !B.nvfp4_row_scales || p.K % 16 || B.shape[1]!=p.K ||
+          A.prec!=Precision::FP32 || C.prec!=Precision::FP32)
+        return false;
+      Nvfp4MatmulParams n{};n.M=p.M;n.N=p.N;n.K=p.K;
+      n.pair_packed=B.nvfp4_q8_pair_data?1:0;
+      n.a_row_stride=p.a_row_stride;n.c_row_stride=p.c_row_stride;
+      const bool unaligned_globals=(B.device.scales_offset+size_t(n.N)*(n.K/16))%alignof(float)!=0;
+      const bool tiled=!unaligned_globals && p.M>=(p.K>=1024?32:8) && p.N>=16 && p.K>=128;
+      const bool qmv4=!unaligned_globals && !tiled && p.N>=4 && (p.K>=1024 || p.M>1);
+      [enc setComputePipelineState:pipelines_->pipeline(unaligned_globals?"matmul_nvfp4_unaligned_f32":tiled?"matmul_nvfp4_tiled_f32":qmv4?"matmul_nvfp4_qmv4_f32":"matmul_nvfp4_f32")];
+      [enc setBuffer:buffer_of(&A) offset:A.device.offset atIndex:0];
+      [enc setBuffer:buffer_of(&B) offset:B.device.offset atIndex:1];
+      [enc setBuffer:scales_buffer_of(&B) offset:B.device.scales_offset atIndex:2];
+      [enc setBuffer:scales_buffer_of(&B)
+          offset:B.device.scales_offset+(unaligned_globals?0:size_t(n.N)*(n.K/16)) atIndex:3];
+      [enc setBuffer:buffer_of(&C) offset:C.device.offset atIndex:4];
+      [enc setBytes:&n length:sizeof(n) atIndex:7];
+      [enc dispatchThreadgroups:MTLSizeMake(tiled?(n.N+31)/32:qmv4?(n.N+3)/4:n.N,tiled?(n.M+15)/16:n.M,1)
+          threadsPerThreadgroup:MTLSizeMake(tiled?128:32,1,1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      if(p.activation!=0 && p.act_n_len!=0) {
+        [enc setComputePipelineState:pipelines_->pipeline("matmul_activation_range_f32")];
+        [enc setBuffer:buffer_of(&C) offset:0 atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        grid1d(p.M*p.N);
+      }
+      profile_label="NVFP4_MATMUL";
+      return true;
+    }
+
     // Decode graphs use M=1 throughout. Enable prefix submission only
     // after observing that invariant; large-M prefill benefits from one
     // command buffer and does not need CPU/GPU encoding overlap.
@@ -697,5 +748,7 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
   default:
     return false;
   }
+
+  return true; // Tuned fast paths above exit the switch with break.
 
 }
