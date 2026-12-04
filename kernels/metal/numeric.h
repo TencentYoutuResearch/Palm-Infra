@@ -13,8 +13,11 @@ inline float decode_e4m3(uchar code) {
     float value=float(mantissa)*(1.0f/512.0f);
     return as_type<float>(as_type<uint>(value)|sign);
 }
+// E2M1 signed-magnitude code order, including an explicit negative zero.
+namespace {
+constant float e2m1_values[16]={0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f,
+    -0.f,-.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f};
+}
 inline float decode_e2m1(uchar code) {
-    uint magnitude=code&7;
-    uint bits=magnitude<2?magnitude*0x3f000000u:0x3f000000u+(magnitude<<22);
-    return as_type<float>(bits | (uint(code&8)<<28));
+    return e2m1_values[code&15];
 }

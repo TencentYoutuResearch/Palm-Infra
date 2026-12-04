@@ -4,6 +4,37 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Read-only E2M1 decode values
+
+The shared Metal E2M1 conversion now reads its canonical signed-magnitude FP32
+value from a 64-byte program-scope constant table. All 16 bit patterns,
+including negative zero, are preserved; the index masks the low four bits.
+This directly replaces integer bit construction in the existing format helper.
+It changes no weight format, cache, kernel entry point or environment switch.
+The earlier decoder comparisons used different kernel scheduling; the table
+was remeasured after incremental addressing and the retained four-step
+reduction loop.
+
+On M5 Pro with the resident package and pp32/tg64 protocol, ABBA and BAAB
+measured prefill **273.535 → 326.685 tok/s (+19.43%)** and
+**274.755 → 326.965 tok/s (+19.00%)**. Decode medians were
+**68.270 → 69.070 tok/s (+1.17%)** and
+**68.615 → 69.105 tok/s (+0.71%)**. All 24 generated sequences match, both
+105/467-target loss CSVs are byte-identical, and all 105 CTests pass.
+
+The independent GPU decoder check covers all 256 masked byte inputs, including
+signed zero. Further exact GPU comparisons cover 160 reduction cases across
+K tails, expert counts, layouts, scale representations, strides and canaries.
+Gate/up rotating-weight trials measured 47.790 → 44.433 microseconds and
+47.694 → 44.773 microseconds; vector-down measured 26.984 → 22.586.
+The ordered fused reduction itself was slightly slower, 40.266 → 40.493
+microseconds, so no primitive improvement is claimed for that path.
+A supplementary same-binary ABBA trial of the existing uniform-code NVFP4
+matmul benchmark checked 18 M/K shapes; observed wall-time medians all improved,
+by approximately 2–29%. These are operator checks, not additional model
+throughput estimates. Matched binaries/libraries and raw evidence are in
+`bench-results/metal-nvfp4-constant-lut/`.
+
 ## Four-step NVFP4 down/reduce loop
 
 The shared selected-expert down/reduce helper uses `#pragma unroll 4` after
@@ -889,9 +920,9 @@ sums and a relative L2 bound; comparison solely relative to a cancelled output
 would overstate accumulation-order errors. Inputs beyond FP16 range detect
 accidental narrowing. E4M3 decoding is exhaustively checked over all 256 codes,
 including subnormals and NaNs, against the independent CPU implementation.
-The E2M1 helper constructs FP32 representations directly and is checked against
-all 16 independent scalar code values. This removes a dynamically indexed value
-table without changing format semantics.
+The E2M1 helper uses canonical read-only FP32 values and is checked against
+all 16 independent scalar code values. A direct GPU check additionally verifies
+all 256 masked byte inputs and signed-zero bits.
 
 Matrix instructions and vector reductions change the order of FP32 additions.
 In a model with BF16 rounding boundaries, this can change later greedy tokens
