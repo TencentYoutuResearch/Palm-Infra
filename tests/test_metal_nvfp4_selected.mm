@@ -32,7 +32,7 @@ int main() {@autoreleasepool {
         auto globals=[device newBufferWithLength:(4+experts*n)*4 options:MTLResourceStorageModeShared];
         auto input=[device newBufferWithLength:(4+rows*stride)*4 options:MTLResourceStorageModeShared];
         auto ids=[device newBufferWithLength:(selections+4)*4 options:MTLResourceStorageModeShared];
-        auto slots=[device newBufferWithLength:(selections+4)*4 options:MTLResourceStorageModeShared];
+        auto slots=[device newBufferWithLength:(2*selections+4)*4 options:MTLResourceStorageModeShared];
         auto table=[device newBufferWithLength:arguments.encodedLength options:MTLResourceStorageModeShared];
         for(size_t i=0;i<experts*qb;++i)static_cast<uint8_t*>(codes.contents)[64+i]=uint8_t(i*37+11);
         constexpr uint8_t values[]={0,1,7,8,126,128,129,135,136,176,184};
@@ -40,9 +40,13 @@ int main() {@autoreleasepool {
             static_cast<uint8_t*>(scales.contents)[16+i]=normal?uint8_t(8+i%119):values[i%sizeof(values)];
         for(int i=0;i<experts*n;++i)static_cast<float*>(globals.contents)[4+i]=.001f+float(i%31)/32768;
         for(int i=0;i<rows*stride;++i)static_cast<float*>(input.contents)[4+i]=std::sin(i*.17f)*.2f;
+        int group_start=0;
         for(int i=0;i<selections;++i) {
-            static_cast<int*>(ids.contents)[4+i]=pattern==0?i:pattern==1?i/3:0;
+            int expert=pattern==0?i:pattern==1?i/3:0;
+            if(!i || static_cast<int*>(ids.contents)[3+i]!=expert)group_start=i;
+            static_cast<int*>(ids.contents)[4+i]=expert;
             static_cast<int*>(slots.contents)[4+i]=selections-1-i;
+            static_cast<int*>(slots.contents)[4+selections+i]=i-group_start;
         }
         [arguments setArgumentBuffer:table offset:0];
         for(int e=0;e<experts;++e) {

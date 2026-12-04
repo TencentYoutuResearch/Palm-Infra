@@ -255,7 +255,8 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         }
         launch("moe_sort_routes",{&ids,&weights},&p,sizeof(p),tokens);
         const int selections=top*tokens;
-        Tensor mid=temporary(inter,selections),routes=temporary(selections,1,Precision::INT32);
+        // Prefill routes carry original indices and within-expert ordinals.
+        Tensor mid=temporary(inter,selections),routes=temporary(selections*(tokens>1?2:1),1,Precision::INT32);
         Tensor sorted_ids,inverse;
         const Tensor* projection_ids=&ids;
         if(tokens>1) {

@@ -99,8 +99,9 @@ int main() {@autoreleasepool {
         auto input=static_cast<int*>(ids.contents)+4;
         for(int i=0;i<n;++i)input[i]=pattern==0?(i*37+11)%256:pattern==1?7:pattern==2?i/8:(n-i)/8;
         id<MTLBuffer> outputs[3];
-        for(int j=0;j<3;++j){outputs[j]=[device newBufferWithLength:(n+8)*4 options:MTLResourceStorageModeShared];
-            std::fill_n(static_cast<int*>(outputs[j].contents),n+8,-12345);}
+        for(int j=0;j<3;++j){int size=(j==1?2*n:n)+8;
+            outputs[j]=[device newBufferWithLength:size*4 options:MTLResourceStorageModeShared];
+            std::fill_n(static_cast<int*>(outputs[j].contents),size,-12345);}
         auto command=[queue commandBuffer];auto encoder=[command computeCommandEncoder];
         [encoder setComputePipelineState:bucket];[encoder setBuffer:ids offset:16 atIndex:0];
         for(int j=0;j<3;++j)[encoder setBuffer:outputs[j] offset:16 atIndex:j+1];
@@ -110,19 +111,27 @@ int main() {@autoreleasepool {
         if(command.error){NSLog(@"%@",command.error);return 1;}
         std::vector<int> order(n);for(int i=0;i<n;++i)order[i]=i;
         std::stable_sort(order.begin(),order.end(),[&](int a,int b){return input[a]<input[b];});
-        for(int j=0;j<3;++j)for(int i=0;i<n+8;++i) {
-            int expected=-12345;
-            if(i>=4 && i<n+4) {
-                const int rank=i-4;
-                expected=j==0?input[order[rank]]:j==1?order[rank]:
-                    int(std::find(order.begin(),order.end(),rank)-order.begin());
-            }
-            if(static_cast<int*>(outputs[j].contents)[i]!=expected) {
-                std::fprintf(stderr,"bucket mismatch: rows=%d top=%d pattern=%d output=%d index=%d\n",rows,top,pattern,j,i);return 1;
+        for(int j=0;j<3;++j) {
+            int size=j==1?2*n:n;
+            for(int i=0;i<size+8;++i) {
+                int expected=-12345;
+                if(i>=4 && i<size+4) {
+                    const int rank=i-4;
+                    if(rank<n)expected=j==0?input[order[rank]]:j==1?order[rank]:
+                        int(std::find(order.begin(),order.end(),rank)-order.begin());
+                    else {
+                        int at=rank-n,first=at;
+                        while(first>0 && input[order[first-1]]==input[order[at]])--first;
+                        expected=at-first;
+                    }
+                }
+                if(static_cast<int*>(outputs[j].contents)[i]!=expected) {
+                    std::fprintf(stderr,"bucket mismatch: rows=%d top=%d pattern=%d output=%d index=%d\n",rows,top,pattern,j,i);return 1;
+                }
             }
         }
         ++bucket_cases;
     }}
-    std::printf("PASS %d bucket cases: CPU stable order, inverse and offset canaries\n",bucket_cases);
+    std::printf("PASS %d bucket cases: CPU stable order, expert ordinals, inverse and offset canaries\n",bucket_cases);
     return 0;
 }}

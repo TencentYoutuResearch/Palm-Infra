@@ -3364,11 +3364,15 @@ kernel void moe_bucket_routes_small(device const int* ids [[buffer(0)]],
     // A whole SIMD group owns each stable rank; the tail exit is uniform.
     uint i=gid/32;
     int count=p.rows*p.top_k;if(i>=uint(count))return;
-    int expert=ids[i],rank=0;
-    for(int j=lane;j<count;j+=32)rank+=ids[j]<expert || (ids[j]==expert && j<int(i));
-    rank=simd_sum(rank);
+    int expert=ids[i],rank=0,within_expert=0;
+    for(int j=lane;j<count;j+=32) {
+        int other=ids[j];bool earlier=other==expert && j<int(i);
+        rank+=other<expert || earlier;within_expert+=earlier;
+    }
+    rank=simd_sum(rank);within_expert=simd_sum(within_expert);
     if(lane)return;
-    sorted_ids[rank]=expert;slots[rank]=i;inverse[i]=rank;
+    // slots holds original indices followed by ordinals within each expert.
+    sorted_ids[rank]=expert;slots[rank]=i;slots[count+rank]=within_expert;inverse[i]=rank;
 }
 kernel void moe_reduce_bucketed_bf16(device const float* selected [[buffer(0)]],
     device const int* inverse [[buffer(1)]],device float* out [[buffer(2)]],

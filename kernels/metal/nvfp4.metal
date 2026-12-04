@@ -251,10 +251,11 @@ template<bool NormalScales>
 inline void nvfp4_selected_paired_impl(constant Nvfp4ExpertWeights& table,device const float* x,
  device const int* ids,device float* out,device const int* slots,constant Nvfp4SelectedParams& p,
  uint2 pos,uint lane,uint sg) {
-    int selection=pos.y,expert=ids[selection],start=selection;
-    if(!lane)while(start>0 && ids[start-1]==expert)--start;
-    start=simd_shuffle(start,0);
-    if((selection-start)&1)return;
+    int selection=pos.y,expert=ids[selection],rank=0;
+    // The bucket pass stores each route's ordinal within its expert group.
+    if(!lane)rank=slots[p.selections+selection];
+    rank=simd_shuffle(rank,0);
+    if(rank&1)return;
     int partner=selection+1;
     if(partner<p.selections && ids[partner]==expert)
         nvfp4_selected_vector_impl<NormalScales,true>(table,x,ids,out,slots,p,pos,lane,sg,partner);

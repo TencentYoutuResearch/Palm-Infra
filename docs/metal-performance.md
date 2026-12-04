@@ -4,6 +4,36 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Reuse within-expert ordinals from route bucketing
+
+The stable route bucket pass now records each route's ordinal within its
+expert group while computing the stable rank. It reuses the same expert-ID
+loads and adds a SIMD integer reduction. The existing route buffer holds the
+original route indices followed by these ordinals. Both selected projections
+read the ordinal to decide pair ownership, replacing their repeated backward
+search for the expert-group start. The old GPU search is removed. Prefill
+scratch grows by one integer per route in the existing buffer; there is no
+extra dispatch or runtime switch. Decode retains its original route-buffer
+size and does not consume the metadata.
+
+M5 Pro pp32/tg64, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB prefill medians
+were **389.925 → 416.825 tok/s (+6.90%)** and
+**388.320 → 416.030 (+7.14%)**. Decode was 69.285 → 69.375 and
+69.255 → 69.015; no decode improvement is claimed. All 24 generated sequences
+match and both 105/467-target loss CSVs are byte-identical. All 107 CTests pass.
+The 80 stable-bucket CPU-oracle cases now check ordinals as well as original
+indices, inverse order and offset canaries; 360 exact paired-projection cases
+consume the metadata across layouts, gathers, odd expert runs and 512-route
+runs. Both tests pass with Metal GPU Validation without reported errors.
+
+Synthetic projection-only timings do not include the extra bucket work:
+random-route gate/up was 694.781 → 697.102 microseconds and down
+436.632 → 427.112; a 32-expert hot set measured
+503.797 → 507.453 / 393.908 → 361.184. These are not universal kernel wins;
+the complete-model comparison above includes the metadata producer and added
+scratch. Matched host/shader pairs, raw logs and verification results are
+under `bench-results/metal-nvfp4-route-ranks/` in the workspace.
+
 ## Shared weight decoding for adjacent expert routes
 
 Sorted resident routes can pair two inputs assigned to the same expert. A
