@@ -119,12 +119,10 @@ kernel void nvfp4_selected_reduce_normal_scales_bf16(constant Nvfp4ExpertWeights
     threadgroup float partials[16];
     nvfp4_reduce_impl<Nvfp4ExpertWeights,true>(table,x,ids,out,p,partials,row,tid,selection,lane);
 }
-kernel void matmul_selected_nvfp4_f32(constant Nvfp4ExpertWeights& table [[buffer(0)]],
-    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
-    device float* out [[buffer(3)]],device const int* slots [[buffer(4)]],
-    constant Nvfp4SelectedParams& p [[buffer(7)]],
-    uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+template<bool NormalScales>
+inline void nvfp4_selected_impl(constant Nvfp4ExpertWeights& table,device const float* x,
+ device const int* ids,device float* out,device const int* slots,constant Nvfp4SelectedParams& p,
+ uint2 pos,uint lane,uint sg) {
     // Four independent SIMD groups cover sixteen rows per long-dot workgroup.
     // Each row keeps the original lane assignment and accumulation order.
     int first=(pos.x*4+sg)*4,selection=pos.y,expert=ids[selection],groups=p.K/16;
@@ -140,7 +138,7 @@ kernel void matmul_selected_nvfp4_f32(constant Nvfp4ExpertWeights& table [[buffe
             ulong at=p.pair_packed?((ulong(row/4)*groups+g)*32+(row%4)*8+(k%16)/2):ulong(row)*(p.K/2)+k/2;
             uchar code=(w[at]>>((k&1)*4))&15;
             float v=decode_e2m1(code);
-            sum+=x[k]*v*decode_e4m3(scales[row*groups+g]);
+            sum+=x[k]*v*(NormalScales?as_type<float>(0x3c000000u+(uint(scales[row*groups+g])<<20)):decode_e4m3(scales[row*groups+g]));
         }
         float value=simd_sum(sum)*table.globals[expert][row];
         if(!lane)out[selection*p.N+row]=value;
@@ -158,7 +156,7 @@ kernel void matmul_selected_nvfp4_f32(constant Nvfp4ExpertWeights& table [[buffe
                 uchar code=(bytes[j/2]>>((j&1)*4))&15;
                 dot+=(j<4?a[j]:b[j-4])*decode_e2m1(code);
             }
-            sums[r]+=dot*decode_e4m3(scales[row*groups+k/16]);
+            sums[r]+=dot*(NormalScales?as_type<float>(0x3c000000u+(uint(scales[row*groups+k/16])<<20)):decode_e4m3(scales[row*groups+k/16]));
         }
     }
     for(int r=0;r<4;++r) {
@@ -167,6 +165,40 @@ kernel void matmul_selected_nvfp4_f32(constant Nvfp4ExpertWeights& table [[buffe
     }
 }
 
+kernel void matmul_selected_nvfp4_f32(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
+    device float* out [[buffer(3)]],device const int* slots [[buffer(4)]],
+    constant Nvfp4SelectedParams& p [[buffer(7)]],
+    uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    nvfp4_selected_impl<false>(table,x,ids,out,slots,p,pos,lane,sg);
+}
+kernel void matmul_selected_nvfp4_adaptive_f32(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+ device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],device float* out [[buffer(3)]],
+ device const int* slots [[buffer(4)]],device atomic_uint* flags [[buffer(5)]],
+ constant Nvfp4SelectedParams& p [[buffer(7)]],uint2 pos [[threadgroup_position_in_grid]],
+ uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],
+ uint tid [[thread_index_in_threadgroup]],uint2 threads [[threads_per_threadgroup]]) {
+ uint count=threads.x;
+ int expert=ids[pos.y];
+ threadgroup uint validation[5];
+ // One owner per sorted expert; only its first output tile scans the scales.
+ if(pos.x==0 && (pos.y==0 || ids[pos.y-1]!=expert)) {
+  if(!tid)validation[4]=atomic_load_explicit(flags+expert,memory_order_relaxed)==0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if(validation[4]) {
+   ulong size=ulong(p.N)*(p.K/16);uint invalid=0;
+   for(ulong i=tid;i<size;i+=count){uint code=table.scales[expert][i];invalid|=uint(uchar(code-8u)>118u);}
+   invalid=simd_or(invalid);if(!lane)validation[sg]=invalid;
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   if(!tid){uint bad=0;for(uint i=0;i<count/32;++i)bad|=validation[i];atomic_store_explicit(flags+expert,bad?2u:1u,memory_order_relaxed);}
+  }
+ }
+ uint state=0;if(!lane)state=atomic_load_explicit(flags+expert,memory_order_relaxed);
+ state=simd_shuffle(state,0); // Both SIMD reductions require a lane-uniform branch.
+ if(state==1)nvfp4_selected_impl<true>(table,x,ids,out,slots,p,pos,lane,sg);
+ else nvfp4_selected_impl<false>(table,x,ids,out,slots,p,pos,lane,sg);
+}
 // Four output rows share each activation vector load. Decode eight packed
 // values per lane, and apply each block scale once to the partial dot product.
 // Supports the package's four-row interleave without repacking weights.

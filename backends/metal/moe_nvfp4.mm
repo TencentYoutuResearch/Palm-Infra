@@ -20,7 +20,8 @@ struct MetalMoeOps::Nvfp4ResidentLayer {
     id<MTLBuffer> gate_args=nil,down_args=nil,reduce_args=nil,reduce_scales=nil;
     bool reduce_scales_attempted=false,reduce_scales_checked=false,reduce_scales_normal=false;
     std::vector<id<MTLResource>> resources;
-    bool gate_packed=false,down_packed=false;
+    bool gate_packed=false,down_packed=false,gate_adaptive_supported=true;
+    NSUInteger gate_scale_class_offset=0;
     bool fused_reduce=std::getenv("MOLLM_METAL_NVFP4_UNFUSED_REDUCE")==nullptr;
 };
 
@@ -37,8 +38,15 @@ std::shared_ptr<MetalMoeOps::Nvfp4ResidentLayer> MetalMoeOps::nvfp4_resident_lay
     if(!arguments)return {};
     std::unordered_set<void*> resource_handles;
     for(int projection=0;projection<2;++projection) {
-        id<MTLBuffer> table=[device_ newBufferWithLength:arguments.encodedLength options:MTLResourceStorageModeShared];
+        const size_t property_bytes=projection?0:size_t(experts)*sizeof(uint32_t);
+        id<MTLBuffer> table=[device_ newBufferWithLength:arguments.encodedLength+property_bytes options:MTLResourceStorageModeShared];
         if(!table)return {};
+        if(!projection) {
+            layer->gate_scale_class_offset=arguments.encodedLength;
+            // GPU-owned classification: 0=unknown, 1=positive normal, 2=other.
+            std::memset(static_cast<uint8_t*>(table.contents)+arguments.encodedLength,0,property_bytes);
+            if(commands_->schedule_profile)commands_->schedule_stats["moe.resident_gate_scale_class_bytes"].calls+=property_bytes;
+        }
         [arguments setArgumentBuffer:table offset:0];
         bool& pair=projection?layer->down_packed:layer->gate_packed;
         for(int e=0;e<experts;++e) {
@@ -239,9 +247,22 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
             launch("moe_bucket_routes_small",{&ids,&sorted_ids,&routes,&inverse},&p,sizeof(p),selections);
             projection_ids=&sorted_ids;
         } else for(int rank=0;rank<selections;++rank)routes.ptr<int>()[rank]=rank;
-        auto selected=[&](id<MTLBuffer> table,const Tensor& x,Tensor& y,int n,int k,bool packed,int repeat,bool gather_input,bool short_vectors) {
+        auto selected=[&](id<MTLBuffer> table,const Tensor& x,Tensor& y,int n,int k,bool packed,int repeat,bool gather_input,bool short_vectors,bool adaptive=false) {
             auto enc=commands_->ensure_encoder();
-            [enc setComputePipelineState:pipelines_->pipeline("matmul_selected_nvfp4_f32")];
+            const bool vector_rows=k>=1024 || short_vectors;
+            const NSUInteger threads=vector_rows?128:32;
+            bool use_adaptive=adaptive && resident->gate_adaptive_supported;
+            auto pipeline=pipelines_->pipeline(use_adaptive?"matmul_selected_nvfp4_adaptive_f32":"matmul_selected_nvfp4_f32");
+            if(use_adaptive && (!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup)) {
+                resident->gate_adaptive_supported=false;use_adaptive=false;
+                pipeline=pipelines_->pipeline("matmul_selected_nvfp4_f32");
+            }
+            if(!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup){dispatch_failed_=true;return;}
+            [enc setComputePipelineState:pipeline];
+            if(use_adaptive) {
+                [enc setBuffer:table offset:resident->gate_scale_class_offset atIndex:5];
+                if(commands_->schedule_profile)++commands_->schedule_stats["moe.resident_gate_adaptive"].calls;
+            }
             [enc setBuffer:table offset:0 atIndex:0];
             [enc setBuffer:(__bridge id<MTLBuffer>)x.device.buffer offset:x.device.offset atIndex:1];
             [enc setBuffer:(__bridge id<MTLBuffer>)projection_ids->device.buffer offset:projection_ids->device.offset atIndex:2];
@@ -251,13 +272,12 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
             a.input_repeat=repeat;a.input_stride=x.stride[1]/4;
             a.gather_route_input=gather_input;a.vector_short_dots=short_vectors;
             [enc setBytes:&a length:sizeof(a) atIndex:7];
-            const bool vector_rows=k>=1024 || short_vectors;
             [enc dispatchThreadgroups:MTLSizeMake(vector_rows?(n+15)/16:n,selections,1)
-                threadsPerThreadgroup:MTLSizeMake(vector_rows?128:32,1,1)];
+                threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         };
         Tensor merged=temporary(2*inter,selections);
-        selected(resident->gate_args,*in[0],merged,2*inter,hidden,resident->gate_packed,top,tokens>1,false);
+        selected(resident->gate_args,*in[0],merged,2*inter,hidden,resident->gate_packed,top,tokens>1,false,true);
         Tensor up=merged;up.device.offset+=size_t(inter)*4;
         MoeFfnParams a=p;a.rows=selections;a.x_row_stride=2*inter;a.apply_route_weights=1;a.limit=farg(1,0);
         launch("moe_swiglu_bf16",{&merged,&up,&weights,&routes,&mid},&a,sizeof(a),selections*inter);

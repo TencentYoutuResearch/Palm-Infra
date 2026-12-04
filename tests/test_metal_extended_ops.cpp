@@ -261,6 +261,8 @@ int main(int argc,char** argv) {
             auto ptr=transport->bytes.data()+spec.scales_file_offset(expert);
             const size_t block_scales=spec.rows*spec.groups_per_row;
             std::memset(ptr,0x30,block_scales);
+            if(resident && m==1 && h>=1024 && !shared && spec.weight_ref=="gate" && expert==e-1)
+                ptr[block_scales-1]=0x81; // A late invalid block must reject the gate's normal-scale path.
             const bool reduction_scale_case=resident && m==1 && h>=1024 && spec.weight_ref=="down";
             if(reduction_scale_case) {
                 // Both packed layouts exercise the validated positive-normal

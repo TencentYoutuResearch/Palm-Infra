@@ -105,6 +105,39 @@ Captured experiments are outside the repository in the local workspace's
 `bench-results/metal-w4-thin/`, `metal-w4-tail-stage/` and
 `metal-w4-narrow-tile/` directories. Production retains the verified W4 paths.
 
+## Resident NVFP4 gate/up scale decoding
+
+The generic resident selected-expert kernel now lazily classifies each expert's
+immutable E4M3 block scales on the GPU. The first output workgroup scans the
+complete scale span once; other workgroups can continue with the full decoder
+while validation is pending. Positive normal codes use exact FP32 bias-only
+expansion. Zero, subnormal, signed and NaN codes retain the full decoder.
+Each SIMD group reads one classification value so its reduction branch stays
+lane-uniform. Accumulation order, compressed weights and row globals are unchanged.
+
+The three-state words occupy the tail of the existing gate/up argument buffer:
+40 KiB for the 40-layer, 256-expert validation package. There is no CPU scale
+scan, expanded scale cache, extra dispatch, CPU synchronization/readback or new
+performance switch. The generic decoder remains the compatibility path;
+the former standalone implementation is shared through a template rather than
+duplicated. This applies to backend capabilities and scale values, without a
+model-name dispatch condition.
+
+On Apple M5 Pro 48 GiB, paired pp32/tg64 comparisons used threads4, ctx2048,
+temperature0, warmup1 and repeat3. ABBA medians were 54.195 → 54.905 tok/s
+(+1.31%); reverse-order BAAB medians were 54.420 → 54.860 tok/s (+0.81%).
+All 24 generated sequences match. Both fixed-target loss CSVs (105 and 467
+targets) are byte-identical, and all 105 CTests pass. GPU checks also exercise
+a negative subnormal at the final byte of a selected expert's scale span.
+
+A cold pp32/tg2 ABBA check measured prefill at 307.51/306.28 ms before and
+306.93/307.01 ms after; the single following decode step was 39.72/39.21 ms
+before and 42.04/41.78 ms after. Thus the small steady-state gain comes with
+about 2.4 ms of additional first-step work in this sample. These timings exclude
+model loading and are not TTFT. These are local experiments, separate from the
+strict llama.cpp benchmark protocol. Captured matching host/shader pairs,
+checksums and raw logs are under `bench-results/metal-nvfp4-gate-normal/`.
+
 ## Resident NVFP4 reduction scales
 
 The short-K resident down-projection/ordered-reduction path validates each
