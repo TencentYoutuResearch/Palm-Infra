@@ -45,7 +45,7 @@ public:
         const std::vector<const Tensor*>&,Tensor*,ThreadPool*) override;
     bool supports_matmul_pair_fusion() const override { return available(); }
     bool supports_matmul_pair_rows(int64_t rows) const override {
-        return rows == 1 || (has_tensor_path() && rows >= 5 && rows <= 64);
+        return rows == 1 || (has_tensor_path() && rows >= 5 && rows <= 128);
     }
     bool dispatch_matmul_pair(const GraphNode&, const GraphNode&,
         const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,

@@ -769,7 +769,7 @@ bool MetalMatmulOps::dispatch_pair(const GraphNode& first,const GraphNode& secon
      !out_a || !out_b)return false;
   const Tensor& x=*a[0];
   const int64_t rows=x.shape[1];
-  const bool prefill=rows>=5 && rows<=64;
+  const bool prefill=rows>=5 && rows<=128;
   if((rows!=1 && !prefill) || (prefill && epilogues))return false;
   if(x.prec!=Precision::FP32 || !x.device.buffer || !x.is_contiguous() ||
      x.shape[2]!=1 || x.shape[3]!=1 || x.shape[0]<1024 || x.shape[0]>INT_MAX)return false;
