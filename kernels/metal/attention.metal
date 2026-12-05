@@ -3,6 +3,11 @@
 
 using namespace metal;
 
+// An empty masked stream has zero mass; avoid exp(-inf - -inf).
+inline float sdpa_exp_shift(float value, float maximum) {
+    return maximum == -INFINITY ? 0.0f : exp(value - maximum);
+}
+
 // ---------------------------------------------------------------------------
 // SDPA KV-cache append: write FP32 K_cur/V_cur rows into the FP16 cache at
 // position (past + s), per kv-head. grid = (head_dim, cur_seqlen, num_kv_heads).
@@ -97,8 +102,8 @@ kernel void sdpa_prefill_f32(
         if (p.has_mask != 0)
             score += MASK[p.mask_offset + (uint)s * (uint)p.mask_stride_row + (uint)j];
         float m_new = max(m, score);
-        float corr = exp(m - m_new);
-        float w = exp(score - m_new);
+        float corr = sdpa_exp_shift(m,m_new);
+        float w = sdpa_exp_shift(score,m_new);
         l = l * corr + w;
         device const half* v = Vh + (uint)j * (uint)p.v_head_dim;
         for (int i = 0; i < 4; i++) {
@@ -453,8 +458,8 @@ kernel void sdpa_decode_128_128_f32(
             score += MASK[p.mask_offset + (uint)key];
 
         const float Mnew = simd_max(max(M, score));
-        const float correction = exp(M - Mnew);
-        const float weight = exp(score - Mnew);
+        const float correction = sdpa_exp_shift(M,Mnew);
+        const float weight = sdpa_exp_shift(score,Mnew);
         S = S * correction + simd_sum(weight);
         M = Mnew;
         scores[sg * C + lane] = weight;
@@ -504,7 +509,7 @@ kernel void sdpa_decode_128_128_f32(
             lane < NSG ? state_m[lane] : -INFINITY;
         const float maximum = simd_max(mlane);
         const float factor =
-            lane < NSG ? exp(state_m[lane] - maximum) : 0.0f;
+            lane < NSG ? sdpa_exp_shift(state_m[lane],maximum) : 0.0f;
         const float denominator = simd_sum(
             lane < NSG ? state_s[lane] * factor : 0.0f);
         const float inverse =
@@ -517,7 +522,7 @@ kernel void sdpa_decode_128_128_f32(
             for (short s = 0; s < NSG; ++s)
                 value +=
                     og[s * (DV / 4) + d4] *
-                    exp(state_m[s] - maximum);
+                    sdpa_exp_shift(state_m[s],maximum);
             out4[d4] = value * inverse;
         }
     }
@@ -616,8 +621,8 @@ kernel void sdpa_decode_192_128_f32(
             score_for_lane += MASK[p.mask_offset + (uint)key];
 
         const float Mnew = simd_max(max(M, score_for_lane));
-        const float corr = exp(M - Mnew);
-        const float weight = exp(score_for_lane - Mnew);
+        const float corr = sdpa_exp_shift(M,Mnew);
+        const float weight = sdpa_exp_shift(score_for_lane,Mnew);
         S = S * corr + simd_sum(weight);
         M = Mnew;
         scores[sg * C + lane] = weight;
@@ -666,7 +671,7 @@ kernel void sdpa_decode_192_128_f32(
     if (sg == 0) {
         const float mlane = lane < NSG ? state_m[lane] : -INFINITY;
         const float Mf = simd_max(mlane);
-        const float alane = lane < NSG ? exp(state_m[lane] - Mf) : 0.0f;
+        const float alane = lane < NSG ? sdpa_exp_shift(state_m[lane],Mf) : 0.0f;
         const float denom = simd_sum(lane < NSG ? state_s[lane] * alane : 0.0f);
         const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
         device float4* out4 = (device float4*)(
@@ -675,7 +680,7 @@ kernel void sdpa_decode_192_128_f32(
             float4 acc = 0.0f;
             #pragma unroll
             for (short s = 0; s < NSG; ++s)
-                acc += og[s * (DV / 4) + d4] * exp(state_m[s] - Mf);
+                acc += og[s * (DV / 4) + d4] * sdpa_exp_shift(state_m[s],Mf);
             out4[d4] = acc * inv;
         }
     }
@@ -754,8 +759,8 @@ kernel void sdpa_decode_192_128_partial_f32(
             score += MASK[p.mask_offset + (uint)key];
 
         const float Mnew = simd_max(max(M, score));
-        const float corr = exp(M - Mnew);
-        const float weight = exp(score - Mnew);
+        const float corr = sdpa_exp_shift(M,Mnew);
+        const float weight = sdpa_exp_shift(score,Mnew);
         S = S * corr + simd_sum(weight);
         M = Mnew;
         scores[lane] = weight;
@@ -820,9 +825,10 @@ kernel void sdpa_decode_192_128_reduce_f32(
     const float Mf = simd_max(mlane);
     const float slane = lane < nparts
         ? PARTIAL[((uint)h * (uint)nparts + lane) * stride + DV + 1]
-            * exp(mlane - Mf)
+            * sdpa_exp_shift(mlane,Mf)
         : 0.0f;
-    const float inv = 1.0f / simd_sum(slane);
+    const float denominator = simd_sum(slane);
+    const float inv = denominator > 0.0f ? 1.0f / denominator : 0.0f;
 
     device float4* out4 =
         (device float4*)(O + p.o_offset + h * p.o_stride_head);
@@ -831,7 +837,7 @@ kernel void sdpa_decode_192_128_reduce_f32(
     for (int part = 0; part < nparts; ++part) {
         const uint base = ((uint)h * (uint)nparts + (uint)part) * stride;
         const float mp = PARTIAL[base + DV];
-        acc += ((device const float4*)(PARTIAL + base))[d4] * exp(mp - Mf);
+        acc += ((device const float4*)(PARTIAL + base))[d4] * sdpa_exp_shift(mp,Mf);
     }
     out4[d4] = acc * inv;
 }
@@ -927,8 +933,8 @@ kernel void sdpa_decode_256_256_f32(
             score += MASK[p.mask_offset + (uint)key];
 
         const float Mnew = simd_max(max(M, score));
-        const float corr = exp(M - Mnew);
-        const float weight = exp(score - Mnew);
+        const float corr = sdpa_exp_shift(M,Mnew);
+        const float weight = sdpa_exp_shift(score,Mnew);
         S = S * corr + simd_sum(weight);
         M = Mnew;
         scores[sg * C + lane] = weight;
@@ -979,7 +985,7 @@ kernel void sdpa_decode_256_256_f32(
             lane < NSG ? state_m[lane] : -INFINITY;
         const float Mf = simd_max(mlane);
         const float alane =
-            lane < NSG ? exp(state_m[lane] - Mf) : 0.0f;
+            lane < NSG ? sdpa_exp_shift(state_m[lane],Mf) : 0.0f;
         const float denom = simd_sum(
             lane < NSG ? state_s[lane] * alane : 0.0f);
         const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
@@ -990,7 +996,7 @@ kernel void sdpa_decode_256_256_f32(
             #pragma unroll
             for (short s = 0; s < NSG; ++s)
                 acc += og[s * (DV / 4) + d4]
-                     * exp(state_m[s] - Mf);
+                     * sdpa_exp_shift(state_m[s],Mf);
             out4[d4] = acc * inv;
         }
     }
@@ -1061,7 +1067,7 @@ kernel void sdpa_decode_f32(
     // Pass 2: exp in place (read stored score, no QK recompute) + sum.
     float local_sum = 0.0f;
     for (int j = int(tid); j < key_limit; j += int(tcount)) {
-        float w = exp(wbuf[j] - gmax);
+        float w = sdpa_exp_shift(wbuf[j],gmax);
         wbuf[j] = w;
         local_sum += w;
     }

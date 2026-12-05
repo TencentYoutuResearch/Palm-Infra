@@ -31,6 +31,11 @@ static bool close(const float* got, const float* ref, int n, float atol, float r
     double max_abs = 0, worst = 0;
     int worst_i = -1;
     for (int i = 0; i < n; i++) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            fprintf(stderr, "  non-finite parity value at %d (got %g ref %g)\n",
+                    i, got[i], ref[i]);
+            return false;
+        }
         double a = std::fabs(got[i] - ref[i]);
         double denom = std::fabs(ref[i]) + 1e-6;
         double rel = a / denom;
@@ -1339,8 +1344,9 @@ int main() {
     // is a Shared buffer with a 64-byte metadata header then FP16 data laid out
     // [kv_head, position, feature].
     auto run_sdpa_cfg = [&](int S, int past, int hd, int vd, int num_heads, int num_kv,
-                            int max_seq, const char* label, float atol = 2e-2f) {
+                            int max_seq, const char* label, float atol = 2e-2f, int mask_mode = 0) {
         int hpg = num_heads / num_kv;
+        int dst = past + S;
         float scale = 1.0f / std::sqrt((float)hd);
 
         Tensor Q  = make_dev3(mb, Precision::FP32, hd, S, num_heads);
@@ -1365,6 +1371,8 @@ int main() {
 
         std::vector<float> q(hd*S*num_heads), kc(hd*S*num_kv), vc(vd*S*num_kv);
         fill_rand(q.data(), q.size()); fill_rand(kc.data(), kc.size()); fill_rand(vc.data(), vc.size());
+        // Zero queries isolate mask/softmax behavior from dot-product rounding.
+        if(mask_mode)std::fill(q.begin(),q.end(),0.f);
         memcpy(Q.data, q.data(), q.size()*4);
         memcpy(Kc.data, kc.data(), kc.size()*4);
         memcpy(Vc.data, vc.data(), vc.size()*4);
@@ -1386,12 +1394,21 @@ int main() {
 
         std::vector<int> i32 = {2 /*kv_cache*/, 1 /*causal*/, num_heads, num_kv, hd, vd};
         std::vector<float> f32 = {scale};
-        std::vector<const Tensor*> ins = {&Q,&Kc,&Vc,nullptr,&Kcache,&Vcache};
+        Tensor mask_tensor;std::vector<float> mask;
+        if(mask_mode) {
+            mask_tensor=make_dev3(mb,Precision::FP32,dst,S,1);mask.resize(dst*S);
+            for(int row=0;row<S;++row)for(int key=0;key<dst;++key) {
+                bool masked=mask_mode==3 || (mask_mode==4 && row%2==0) ||
+                    ((mask_mode==1 || mask_mode==4) && key>=32) || (mask_mode==2 && key<32);
+                mask[row*dst+key]=masked?-INFINITY:0.f;
+            }
+            memcpy(mask_tensor.data,mask.data(),mask.size()*4);
+        }
+        std::vector<const Tensor*> ins = {&Q,&Kc,&Vc,mask_mode?&mask_tensor:nullptr,&Kcache,&Vcache};
         metal_op(mb, OpType::SDPA, ins, O, i32, f32);
 
         // Reference: build the full K/V (past + current) per kv-head in fp16,
         // then causal attention with online-equivalent softmax.
-        int dst = past + S;
         auto kv_at = [&](std::vector<float>& past_data, std::vector<float>& cur_data,
                          int g, int j, int d, int width)->float {
             if (j < past) return (float)(__fp16)past_data[g*past*width + j*width + d];
@@ -1408,12 +1425,12 @@ int main() {
                 float mx=-1e30f;
                 for (int j=0;j<limit;j++){
                     double dot=0; for(int d=0;d<hd;d++) dot += (double)qq[d]*kv_at(pastK,kc,g,j,d,hd);
-                    sc[j]=(float)(dot*scale); if(sc[j]>mx)mx=sc[j];
+                    sc[j]=(float)(dot*scale)+(mask_mode?mask[s*dst+j]:0.f); if(sc[j]>mx)mx=sc[j];
                 }
                 double den=0; for(int j=0;j<limit;j++){sc[j]=std::exp(sc[j]-mx); den+=sc[j];}
                 for (int d=0; d<vd; d++){
                     double o=0; for(int j=0;j<limit;j++) o+=sc[j]*kv_at(pastV,vc,g,j,d,vd);
-                    ref[h*(vd*S)+s*vd+d]=(float)(o/den);
+                    ref[h*(vd*S)+s*vd+d]=den>0?(float)(o/den):0.f;
                 }
             }
         }
@@ -2859,6 +2876,22 @@ int main() {
         run_w8_case(3, "CPU reference W8 MoE M=3 prefill");
         run_w8_case(4, "CPU reference W8 MoE prefill");
         run_w8_case(64, "CPU reference grouped W8 MoE prefill");
+    }
+
+    // Preserve the inputs of the existing randomized tests above.
+    // Entire SIMD streams/partitions may be masked while the head is not.
+    // Modes: valid prefix, masked prefix, all masked, alternating empty rows.
+    for (int mode : {1, 2, 3, 4}) {
+        run_sdpa_cfg(1,64,128,128,4,2,512,"SDPA masked stream hd128",1e-5f,mode);
+        run_sdpa_cfg(1,256,128,128,4,2,512,"SDPA masked stream recovery hd128",1e-5f,mode);
+        run_sdpa_cfg(1,64,256,256,4,2,512,"SDPA masked stream hd256",1e-5f,mode);
+        run_sdpa_cfg(1,256,256,256,4,2,512,"SDPA masked stream recovery hd256",1e-5f,mode);
+        run_sdpa_cfg(1,64,192,128,4,2,512,"SDPA masked stream dk192",1e-5f,mode);
+        run_sdpa_cfg(1,1023,192,128,4,2,2048,"SDPA masked multipart dk192",1e-5f,mode);
+        run_sdpa_cfg(1,64,32,32,4,2,512,"SDPA masked generic decode",1e-5f,mode);
+        run_sdpa_cfg(4,64,12,12,4,2,512,"SDPA masked simple prefill",1e-5f,mode);
+        run_sdpa_cfg(8,64,128,128,4,2,512,"SDPA masked FA2 prefill hd128",1e-5f,mode);
+        run_sdpa_cfg(8,64,256,256,4,2,512,"SDPA masked FA2 prefill hd256",1e-5f,mode);
     }
 
     if (failures == 0) printf("All Metal op parity tests passed.\n");
