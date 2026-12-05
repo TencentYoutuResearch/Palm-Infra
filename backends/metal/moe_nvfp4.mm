@@ -191,7 +191,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
     Tensor logits=temporary(experts,tokens),ids=temporary(top,tokens,Precision::INT32);
     Tensor weights=temporary(top,tokens);
     if(!linear(*in[0],*in[1],logits))return false;
-    auto resident=tokens<=256 && (tokens==1 || top<=2048/tokens)?
+    auto resident=tokens<=512 && (tokens==1 || top<=4096/tokens)?
         nvfp4_resident_layer(gate_source,down_source,experts):nullptr;
     MoeRouteParams route{};route.tokens=tokens;route.experts=experts;route.top_k=top;
     route.normalize=arg(6,1);route.scaling=farg(0,1);route.sort_by_expert=resident!=nullptr;
@@ -270,7 +270,9 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         if(tokens>1) {
             sorted_ids=temporary(top,tokens,Precision::INT32);
             inverse=temporary(selections,1,Precision::INT32);
-            launch("moe_bucket_routes_small",{&ids,&sorted_ids,&routes,&inverse},&p,sizeof(p),selections*32);
+            const bool expert_bucket=selections>=1024 && experts<=selections/4;
+            launch(expert_bucket?"moe_bucket_routes_by_expert":"moe_bucket_routes_small",
+                {&ids,&sorted_ids,&routes,&inverse},&p,sizeof(p),expert_bucket?experts*128:selections*32);
             projection_ids=&sorted_ids;
         } else for(int rank=0;rank<selections;++rank)routes.ptr<int>()[rank]=rank;
         // Compact once on device and reuse the stable owner map for both projections.

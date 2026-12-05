@@ -3412,7 +3412,7 @@ kernel void moe_reduce_bucketed_bf16(device const float* selected [[buffer(0)]],
     out[token*p.out_row_stride+d]=sum;
 }
 
-// Stable owners for four-route groups with two/single tails, at most2048 routes.
+// Stable owners for four-route groups with two/single tails, at most4096 routes.
 // shape: route count, first/second projection grid width, reserved.
 kernel void moe_compact_route_groups(device const int* ids [[buffer(0)]],
  device const int* slots [[buffer(1)]],device int* owners [[buffer(2)]],
@@ -3434,4 +3434,28 @@ kernel void moe_compact_route_groups(device const int* ids [[buffer(0)]],
  if(tid==0){uint size=counts[0]+counts[1]+counts[2]+counts[3];
   indirect[0]=shape.y;indirect[1]=size;indirect[2]=1;
   indirect[3]=shape.z;indirect[4]=size;indirect[5]=1;}
+}
+
+// One workgroup per expert; each scans at most4096 routes and writes a stable bucket.
+kernel void moe_bucket_routes_by_expert(device const int* ids [[buffer(0)]],
+ device int* sorted_ids [[buffer(1)]],device int* slots [[buffer(2)]],
+ device int* inverse [[buffer(3)]],constant MoeFfnParams& p [[buffer(7)]],
+ uint gid [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+ uint expert=gid/128,tid=gid%128,sg=tid/32;
+ uint size=uint(p.rows*p.top_k),chunk=(size+127)/128;
+ uint mask=0,count=0,lower=0;
+ for(uint j=0;j<chunk;++j){uint i=tid*chunk+j;if(i>=size)continue;
+  uint id=uint(ids[i]);lower+=id<expert;
+  if(id==expert){mask|=1u<<j;++count;}
+ }
+ uint rank=simd_prefix_exclusive_sum(count),total=simd_sum(count);
+ lower=simd_sum(lower);threadgroup uint counts[4],lowers[4];
+ if(!lane){counts[sg]=total;lowers[sg]=lower;}
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ uint offset=lowers[0]+lowers[1]+lowers[2]+lowers[3];
+ for(uint g=0;g<sg;++g)rank+=counts[g];
+ for(uint j=0;j<chunk;++j)if(mask&(1u<<j)){
+  uint i=tid*chunk+j,at=offset+rank;
+  sorted_ids[at]=int(expert);slots[at]=int(i);slots[size+at]=int(rank);inverse[i]=int(at);++rank;
+ }
 }

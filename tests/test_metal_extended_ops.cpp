@@ -356,7 +356,7 @@ int main(int argc,char** argv) {
         }
     }
     // Prefill pairs use the same N8 cooperative tiles as separate MATMULs.
-    if(b.has_tensor_path())for(int rows:{5,32,64,65,128,129,256})for(int k:{1024,8192})for(int gs:{32,64,128})for(bool reverse:{false,true}) {
+    if(b.has_tensor_path())for(int rows:{5,32,64,65,128,129,256,257,512})for(int k:{1024,8192})for(int gs:{32,64,128})for(bool reverse:{false,true}) {
         Tensor xback=dev(b,Precision::FP32,k*rows+8),x=xback;
         fill(xback);x.shape[0]=k;x.shape[1]=rows;x.compute_strides();
         x.device.offset=16;x.data=xback.ptr<float>()+4;

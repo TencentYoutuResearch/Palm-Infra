@@ -30,8 +30,8 @@ int main() {@autoreleasepool {
     auto queue=[device newCommandQueue];int cases=0;
     for(int n:{5,16})for(int k:{16,48,256,512,2048})for(int packed:{0,1})if(!packed || n%4==0)
     // Include complete four-route groups and tails of one, two and three.
-    for(int pattern:{0,1,2,3,4,5,6,7,8})for(int gather:{0,1})for(int normal:{0,1}) {@autoreleasepool {
-        const int experts=17,selections=pattern==8?2048:pattern==2?512:pattern==3?1024:17,repeat=gather?3:1;
+    for(int pattern:{0,1,2,3,4,5,6,7,8,9})for(int gather:{0,1})for(int normal:{0,1}) {@autoreleasepool {
+        const int experts=17,selections=pattern==9?4096:pattern==8?2048:pattern==2?512:pattern==3?1024:17,repeat=gather?3:1;
         const int rows=(selections+repeat-1)/repeat,stride=k+4;
         const size_t qb=size_t(n)*k/2,sb=size_t(n)*(k/16);
         auto codes=[device newBufferWithLength:64+experts*qb options:MTLResourceStorageModeShared];
@@ -49,7 +49,7 @@ int main() {@autoreleasepool {
         for(int i=0;i<rows*stride;++i)static_cast<float*>(input.contents)[4+i]=std::sin(i*.17f)*.2f;
         int group_start=0;
         for(int i=0;i<selections;++i) {
-            int expert=pattern==0?i:pattern==1?i/3:(pattern==2 || pattern==3 || pattern==8)?0:i/pattern;
+            int expert=pattern==0?i:pattern==1?i/3:(pattern==2 || pattern==3 || pattern==8 || pattern==9)?0:i/pattern;
             if(!i || static_cast<int*>(ids.contents)[3+i]!=expert)group_start=i;
             static_cast<int*>(ids.contents)[4+i]=expert;
             static_cast<int*>(slots.contents)[4+i]=selections-1-i;
@@ -140,6 +140,6 @@ int main() {@autoreleasepool {
             }
         }
     }}
-    std::printf("PASS %d exact generic/full-row/paired/grouped-route comparisons: layouts, gathers, odd/512/1024/2048-route runs, scales and offset canaries\n",cases);
+    std::printf("PASS %d exact generic/full-row/paired/grouped-route comparisons: layouts, gathers, odd/512/1024/2048/4096-route runs, scales and offset canaries\n",cases);
     return 0;
 }}
