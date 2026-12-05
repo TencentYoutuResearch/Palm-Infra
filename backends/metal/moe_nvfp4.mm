@@ -273,20 +273,32 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
             launch("moe_bucket_routes_small",{&ids,&sorted_ids,&routes,&inverse},&p,sizeof(p),selections*32);
             projection_ids=&sorted_ids;
         } else for(int rank=0;rank<selections;++rank)routes.ptr<int>()[rank]=rank;
+        // Compact once on device and reuse the stable owner map for both projections.
+        const bool compact_routes=tokens>1 && selections>=64 && hidden>=1024;
+        Tensor owners,indirect;
+        if(compact_routes) {
+            owners=temporary(selections,1,Precision::INT32);
+            indirect=temporary(6,1,Precision::INT32);
+            const uint32_t shape[]={uint32_t(selections),uint32_t((2*inter+15)/16),uint32_t((hidden+15)/16),0};
+            launch("moe_compact_route_groups",{projection_ids,&routes,&owners,&indirect},shape,sizeof(shape),128);
+        }
         auto selected=[&](id<MTLBuffer> table,const Tensor& x,Tensor& y,int n,int k,bool packed,int repeat,bool gather_input,bool short_vectors,bool adaptive=false) {
             auto enc=commands_->ensure_encoder();
             const bool vector_rows=k>=1024 || short_vectors;
             const NSUInteger threads=vector_rows?128:32;
             bool use_adaptive=adaptive && resident->gate_adaptive_supported;
             const bool paired_routes=tokens>1 && vector_rows;
+            bool grouped_routes=compact_routes && paired_routes;
             const bool full_rows=vector_rows && n%16==0;
-            auto pipeline=pipelines_->nvfp4_selected(paired_routes,use_adaptive,full_rows);
+            auto pipeline=pipelines_->nvfp4_selected(paired_routes,use_adaptive,full_rows,grouped_routes);
             if(use_adaptive && (!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup)) {
                 resident->gate_adaptive_supported=false;use_adaptive=false;
-                pipeline=pipelines_->nvfp4_selected(paired_routes,false,full_rows);
+                pipeline=pipelines_->nvfp4_selected(paired_routes,false,full_rows,grouped_routes);
             }
-            if(paired_routes && (!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup))
+            if(paired_routes && (!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup)) {
+                grouped_routes=false;
                 pipeline=pipelines_->nvfp4_selected(false,false,full_rows);
+            }
             if(!pipeline || threads>pipeline.maxTotalThreadsPerThreadgroup){dispatch_failed_=true;return;}
             [enc setComputePipelineState:pipeline];
             if(use_adaptive) {
@@ -302,7 +314,12 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
             a.input_repeat=repeat;a.input_stride=x.stride[1]/4;
             a.gather_route_input=gather_input;a.vector_short_dots=short_vectors;
             [enc setBytes:&a length:sizeof(a) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(vector_rows?(n+15)/16:n,selections,1)
+            if(grouped_routes) {
+                [enc setBuffer:(__bridge id<MTLBuffer>)owners.device.buffer offset:owners.device.offset atIndex:6];
+                [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)indirect.device.buffer
+                    indirectBufferOffset:indirect.device.offset+(gather_input?0:3*sizeof(uint32_t))
+                    threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+            } else [enc dispatchThreadgroups:MTLSizeMake(vector_rows?(n+15)/16:n,selections,1)
                 threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         };

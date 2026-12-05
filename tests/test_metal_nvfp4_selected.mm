@@ -6,23 +6,27 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 int main() {@autoreleasepool {
     auto device=MTLCreateSystemDefaultDevice();if(!device)return 77;
     NSError* error=nil;
     auto library=[device newLibraryWithURL:[NSURL fileURLWithPath:@(MOLLM_METALLIB_PATH)] error:&error];
-    const char* names[2][2]={{"matmul_selected_nvfp4_f32","matmul_selected_nvfp4_paired_routes_f32"},
-        {"matmul_selected_nvfp4_adaptive_f32","matmul_selected_nvfp4_paired_routes_adaptive_f32"}};
-    id<MTLComputePipelineState> pipelines[2][4];id<MTLArgumentEncoder> arguments=nil;
-    for(int adaptive=0;adaptive<2;++adaptive)for(int v=0;v<4;++v) {
-        auto constants=[MTLFunctionConstantValues new];bool full=v>=2;
+    const char* names[2][3]={{"matmul_selected_nvfp4_f32","matmul_selected_nvfp4_paired_routes_f32","matmul_selected_nvfp4_grouped_routes_f32"},
+        {"matmul_selected_nvfp4_adaptive_f32","matmul_selected_nvfp4_paired_routes_adaptive_f32","matmul_selected_nvfp4_grouped_routes_adaptive_f32"}};
+    id<MTLComputePipelineState> pipelines[2][6];id<MTLArgumentEncoder> arguments=nil;
+    for(int adaptive=0;adaptive<2;++adaptive)for(int v=0;v<6;++v) {
+        auto constants=[MTLFunctionConstantValues new];bool full=v>=3;
         [constants setConstantValue:&full type:MTLDataTypeBool atIndex:13];
-        auto function=[library newFunctionWithName:@(names[adaptive][v%2]) constantValues:constants error:&error];
+        auto function=[library newFunctionWithName:@(names[adaptive][v%3]) constantValues:constants error:&error];
         pipelines[adaptive][v]=[device newComputePipelineStateWithFunction:function error:&error];
         if(!pipelines[adaptive][v]){NSLog(@"%@",error);return 1;}
         if(pipelines[adaptive][v].maxTotalThreadsPerThreadgroup<128)return 77;
         if(!arguments)arguments=[function newArgumentEncoderWithBufferIndex:0];
     }
+    auto compactFunction=[library newFunctionWithName:@"moe_compact_route_groups"];
+    auto compactPipeline=[device newComputePipelineStateWithFunction:compactFunction error:&error];
+    if(!compactPipeline){NSLog(@"%@",error);return 1;}
     auto queue=[device newCommandQueue];int cases=0;
     for(int n:{5,16})for(int k:{16,48,256,512,2048})for(int packed:{0,1})if(!packed || n%4==0)
     // Include complete four-route groups and tails of one, two and three.
@@ -59,9 +63,37 @@ int main() {@autoreleasepool {
         }
         Nvfp4SelectedParams p{};p.N=n;p.K=k;p.selections=selections;p.pair_packed=packed;
         p.input_repeat=repeat;p.input_stride=stride;p.gather_route_input=gather;p.vector_short_dots=1;
+        auto owners=[device newBufferWithLength:(selections+8)*4 options:MTLResourceStorageModeShared];
+        auto indirect=[device newBufferWithLength:14*4 options:MTLResourceStorageModeShared];
+        std::fill_n(static_cast<int*>(owners.contents),selections+8,-12345);
+        std::fill_n(static_cast<uint32_t*>(indirect.contents),14,0xdeadbeef);
+        auto compactCommand=[queue commandBuffer];auto compactEncoder=[compactCommand computeCommandEncoder];
+        [compactEncoder setComputePipelineState:compactPipeline];
+        [compactEncoder setBuffer:ids offset:16 atIndex:0];
+        [compactEncoder setBuffer:slots offset:16 atIndex:1];
+        [compactEncoder setBuffer:owners offset:16 atIndex:2];
+        [compactEncoder setBuffer:indirect offset:16 atIndex:3];
+        const uint32_t shape[]={uint32_t(selections),uint32_t((n+15)/16),11,0};
+        [compactEncoder setBytes:shape length:sizeof(shape) atIndex:7];
+        [compactEncoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [compactEncoder endEncoding];[compactCommand commit];[compactCommand waitUntilCompleted];
+        if(compactCommand.error){NSLog(@"%@",compactCommand.error);return 1;}
+        std::vector<int> expected;
+        for(int i=0;i<selections;++i) {
+            int ordinal=static_cast<int*>(slots.contents)[4+selections+i];
+            bool last=i+1==selections || static_cast<int*>(ids.contents)[4+i]!=static_cast<int*>(ids.contents)[5+i];
+            if(!(ordinal&3) || ((ordinal&3)==2 && last))expected.push_back(i);
+        }
+        for(int i=0;i<selections+8;++i) {
+            int value=i>=4 && i<4+int(expected.size())?expected[i-4]:-12345;
+            if(static_cast<int*>(owners.contents)[i]!=value)return 1;
+        }
+        const uint32_t expectedArgs[]={shape[1],uint32_t(expected.size()),1,11,uint32_t(expected.size()),1};
+        for(int i=0;i<14;++i)
+            if(static_cast<uint32_t*>(indirect.contents)[i]!=(i>=4 && i<10?expectedArgs[i-4]:0xdeadbeef))return 1;
         for(int adaptive:{0,1}) {
-            id<MTLBuffer> outputs[4];
-            const int variants=n%16==0?4:2;
+            id<MTLBuffer> outputs[6];
+            const int variants=n%16==0?6:3;
             for(int v=0;v<variants;++v) {
                 outputs[v]=[device newBufferWithLength:(8+n*selections)*4 options:MTLResourceStorageModeShared];
                 std::fill_n(static_cast<float*>(outputs[v].contents),8+n*selections,12345.f);
@@ -78,7 +110,11 @@ int main() {@autoreleasepool {
                 [encoder setBuffer:slots offset:16 atIndex:4];
                 if(adaptive)[encoder setBuffer:flags offset:16 atIndex:5];
                 [encoder setBytes:&p length:sizeof(p) atIndex:7];
-                [encoder dispatchThreadgroups:MTLSizeMake((n+15)/16,selections,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                if(v%3==2) {
+                    [encoder setBuffer:owners offset:16 atIndex:6];
+                    [encoder dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:16
+                        threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                } else [encoder dispatchThreadgroups:MTLSizeMake((n+15)/16,selections,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
                 [encoder endEncoding];[command commit];[command waitUntilCompleted];
                 if(command.error){NSLog(@"%@",command.error);return 1;}
                 if(adaptive)for(int e=0;e<experts;++e) {
@@ -104,6 +140,6 @@ int main() {@autoreleasepool {
             }
         }
     }}
-    std::printf("PASS %d exact generic/full-row/paired-route comparisons: layouts, gathers, odd/512/1024-route runs, scales and offset canaries\n",cases);
+    std::printf("PASS %d exact generic/full-row/paired/grouped-route comparisons: layouts, gathers, odd/512/1024-route runs, scales and offset canaries\n",cases);
     return 0;
 }}

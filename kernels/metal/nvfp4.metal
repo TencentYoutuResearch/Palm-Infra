@@ -400,6 +400,27 @@ kernel void matmul_selected_nvfp4_paired_routes_adaptive_f32(constant Nvfp4Exper
  if(normal)nvfp4_selected_paired_impl<true>(table,x,ids,out,slots,p,pos,lane,sg);
  else nvfp4_selected_paired_impl<false>(table,x,ids,out,slots,p,pos,lane,sg);
 }
+kernel void matmul_selected_nvfp4_grouped_routes_f32(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
+    device float* out [[buffer(3)]],device const int* slots [[buffer(4)]],
+    device const int* owners [[buffer(6)]],constant Nvfp4SelectedParams& p [[buffer(7)]],
+    uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    pos.y=uint(owners[pos.y]);
+    nvfp4_selected_paired_impl<false>(table,x,ids,out,slots,p,pos,lane,sg);
+}
+kernel void matmul_selected_nvfp4_grouped_routes_adaptive_f32(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+ device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],device float* out [[buffer(3)]],
+ device const int* slots [[buffer(4)]],device atomic_uint* flags [[buffer(5)]],
+ device const int* owners [[buffer(6)]],constant Nvfp4SelectedParams& p [[buffer(7)]],uint2 pos [[threadgroup_position_in_grid]],
+ uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],
+ uint tid [[thread_index_in_threadgroup]],uint2 threads [[threads_per_threadgroup]]) {
+ pos.y=uint(owners[pos.y]);
+ threadgroup uint validation[5];
+ bool normal=nvfp4_selected_normal_scales(table,ids,flags,p,pos,lane,sg,tid,threads.x,validation);
+ if(normal)nvfp4_selected_paired_impl<true>(table,x,ids,out,slots,p,pos,lane,sg);
+ else nvfp4_selected_paired_impl<false>(table,x,ids,out,slots,p,pos,lane,sg);
+}
 // Four output rows share each activation vector load. Decode eight packed
 // values per lane, and apply each block scale once to the partial dot product.
 // Supports the package's four-row interleave without repacking weights.

@@ -234,12 +234,12 @@ id<MTLComputePipelineState> MetalPipelineCache::w4a16(
 }
 
 id<MTLComputePipelineState> MetalPipelineCache::nvfp4_selected(
-        bool paired_routes, bool adaptive, bool full_rows) {
-    const char* names[2][2]={{"matmul_selected_nvfp4_f32","matmul_selected_nvfp4_paired_routes_f32"},
-        {"matmul_selected_nvfp4_adaptive_f32","matmul_selected_nvfp4_paired_routes_adaptive_f32"}};
-    const char* name=names[adaptive][paired_routes];
+        bool paired_routes, bool adaptive, bool full_rows, bool grouped_routes) {
+    const char* names[2][3]={{"matmul_selected_nvfp4_f32","matmul_selected_nvfp4_paired_routes_f32","matmul_selected_nvfp4_grouped_routes_f32"},
+        {"matmul_selected_nvfp4_adaptive_f32","matmul_selected_nvfp4_paired_routes_adaptive_f32","matmul_selected_nvfp4_grouped_routes_adaptive_f32"}};
+    const char* name=names[adaptive][grouped_routes?2:int(paired_routes)];
     if(!full_rows)return pipeline(name);
-    // Full rows are the sole specialization of these four ordinary kernels.
+    // Full rows are the sole specialization of these selected kernels.
     const std::string key(name);
     auto found=impl_->specialized.find(key);
     if(found!=impl_->specialized.end())return found->second;

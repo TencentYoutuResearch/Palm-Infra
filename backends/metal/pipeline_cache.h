@@ -24,7 +24,7 @@ public:
     id<MTLComputePipelineState> w4a16(bool use_m128, bool specialize_g128,
                                           bool narrow_n = false, bool paired = false);
     id<MTLComputePipelineState> nvfp4_selected(bool paired_routes, bool adaptive,
-                                               bool full_rows);
+                                               bool full_rows, bool grouped_routes = false);
     id<MTLComputePipelineState> moe_select_parallel(bool sigmoid,
                                                     bool grouped);
     id<MTLComputePipelineState> grouped_moe(int group_size,
