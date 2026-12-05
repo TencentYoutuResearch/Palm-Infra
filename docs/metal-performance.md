@@ -4,6 +4,40 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Reuse paired W4 GEMV inside shared-expert scheduling
+
+The generic NVFP4 MoE shared-expert path can pair its gate projection and
+shared-gate scalar projection, which read the same activation. It calls the
+existing canonical W4 `dispatch_pair` capability and computes the scalar
+earlier. The existing SwiGLU, BF16 boundaries, down projection and shared-gate
+activation stay unchanged. Unsupported precision, layout, geometry or aliases
+retain the separate projections; multi-token scheduling retains its original
+dispatches. There is no new shader, format, prepared weight cache or runtime
+switch. The before/after metallib is byte-identical.
+
+On M5 Pro pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured
+decode **69.540 → 70.170 tok/s (+0.91%)** and
+**69.510 → 69.915 (+0.58%)**. All 24 long sequences agree (100 distinct IDs).
+No prefill gain is claimed. Scheduling diagnostics confirm 600 shared
+projection pairs over 600 decode-layer invocations and 2400 matrix-dispatch
+calls, one fewer per eligible layer. An independent N512+N1, K2048, G32
+primitive comparison measured two calls 5.675 → paired 3.770 microseconds;
+all 36 shape/group/offset/canary cases match output bits.
+
+All 107 CTests pass. Existing paired-projection coverage now includes K2048
+and N512, expanding to 108 exact API comparisons across mixed groups, input
+and output views, tails, activations, aliases and fallback guards. The extended
+Metal tests also pass with GPU Validation, and 105/467-target loss CSVs remain
+byte-identical. Captured matched binaries, unchanged shader libraries, raw logs
+and hashes are under `bench-results/metal-moe-shared-pair/`.
+
+A scalar NVFP4 byte-pair decoder trial was not retained: 160 exact cases pass,
+but normal-scale reduction measured 40.525 → 40.249 microseconds and FP16-scale
+reduction 40.622 → 40.794, without a useful stable gain. The corrected FP16
+harness declares the indirectly referenced scale buffer; its earlier invalid
+measurement is explicitly labelled and excluded. Sources/logs remain under
+`metal-nvfp4-reduce-byte-component/`; generated trial binaries were removed.
+
 ## Direct final-order route output
 
 Each selected SIMD lane now retains its own expert and exponential weight,

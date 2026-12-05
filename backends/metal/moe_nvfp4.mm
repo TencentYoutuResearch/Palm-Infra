@@ -204,12 +204,21 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
       if(shared) {
         Tensor g=temporary(shared_inter,tokens),u=temporary(shared_inter,tokens),mid=temporary(shared_inter,tokens);
         shared_down=temporary(hidden,tokens);
-        if(!linear(*in[0],*in[4],g) || !linear(*in[0],*in[5],u))return false;
+        if(shared_gate)shared_scale=temporary(1,tokens);
+        bool paired_gate=false;
+        if(tokens==1 && shared_gate) {
+            MetalCommandContext::ScheduleScope timing(commands_,"moe.decode.encode_matmul");
+            GraphNode n;n.op_type=OpType::MATMUL;
+            paired_gate=matmul_->dispatch_pair(n,n,{in[0],in[4]},{in[0],in[7]},
+                &g,&shared_scale,commands_->ensure_encoder());
+            if(paired_gate)commands_->record_schedule("moe.decode.shared_projection_pair",0);
+        }
+        if((!paired_gate && !linear(*in[0],*in[4],g)) || !linear(*in[0],*in[5],u))return false;
         MoeFfnParams a=p;a.intermediate=shared_inter;a.x_row_stride=shared_inter;
         a.limit=farg(2,-1)<0?farg(1,0):farg(2,0);
         launch("moe_swiglu_bf16",{&g,&u,&weights,&ids,&mid},&a,sizeof(a),tokens*shared_inter);
         if(!linear(mid,*in[6],shared_down))return false;
-        if(shared_gate) {shared_scale=temporary(1,tokens);if(!linear(*in[0],*in[7],shared_scale))return false;}
+        if(shared_gate && !paired_gate && !linear(*in[0],*in[7],shared_scale))return false;
       }
       return true;
     };

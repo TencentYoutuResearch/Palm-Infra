@@ -258,7 +258,7 @@ int main(int argc,char** argv) {
         }
     }
     // Two canonical W4 projections share activations, preserving both output bits.
-    for(int k:{1024,8192})for(int wide:{128,255})for(int narrow:{1,4})
+    for(int k:{1024,2048,8192})for(int wide:{128,255,512})for(int narrow:{1,4})
     for(int group_index:{0,1,2})for(bool reverse:{false,true}) {
         const int groups[]={32,64,128};const int widths[]={reverse?narrow:wide,reverse?wide:narrow};
         Tensor xa=dev(b,Precision::FP32,k+8),x=xa;
