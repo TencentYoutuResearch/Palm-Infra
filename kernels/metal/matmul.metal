@@ -2313,6 +2313,19 @@ __attribute__((always_inline)) inline void gemv_w4_rows(
                     sc[r][g];
             }
         }
+    } else if (gs == 64) {
+        // G64 needs only a shift to locate each packed 32-byte group.
+        for (int kb = (int)lane; kb < (int)row_bytes; kb += NW) {
+            int ke = kb*2;
+            float ae = a[ke], ao = a[ke+1];
+            int g = kb >> 5;
+            for (short r=0;r<NR0;++r) {
+                if(r0+r>=p.N)continue;
+                int byte = (int)bx[r][kb];
+                int lo = (byte&15)-8, hi=((byte>>4)&15)-8;
+                sumf[r] += (ae*(float)lo + ao*(float)hi)*sc[r][g];
+            }
+        }
     } else {
         // Generic even-sized groups.
         for (int kb = (int)lane; kb < (int)row_bytes; kb += NW) {
