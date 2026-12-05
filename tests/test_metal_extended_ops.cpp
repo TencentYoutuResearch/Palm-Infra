@@ -428,7 +428,7 @@ int main(int argc,char** argv) {
         check(std::all_of(allocations.begin(),allocations.end(),[](const auto& p){return p.expired();}),
               "native allocations released with provider storage");
     }
-    for(int hidden:{47,256,2048})for(int streams:{1,3,4,7})for(int k:{32,64,128,256,512}) {
+    for(int hidden:{1,47,256,2048})for(int streams:{1,3,4,7,16})for(int k:{32,64,96,128,256,512,1024}) {
         int width=hidden*streams,groups=k/32,qbytes=width*k/2;
         Tensor storage=dev(b,Precision::RAW_U8,qbytes+width*groups*4);
         auto* packed=storage.ptr<uint8_t>();auto* scales=reinterpret_cast<float*>(packed+qbytes);

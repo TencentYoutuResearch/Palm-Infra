@@ -840,7 +840,7 @@ bool MetalMatmulOps::dispatch_project_reduce(const GraphNode& up,const GraphNode
     p.reduce.hidden=hidden;p.reduce.streams=streams;p.reduce.rows=1;
     p.reduce.x_row_stride=element_stride(x,1);p.reduce.out_row_stride=element_stride(*output,1);
     auto pipeline=pipelines_->pipeline("w4_project_sigmoid_reduce");
-    if(!pipeline || streams*32>pipeline.maxTotalThreadsPerThreadgroup)return false;
+    if(!pipeline || 128>pipeline.maxTotalThreadsPerThreadgroup)return false;
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:buffer_of(&x) offset:x.device.offset atIndex:0];
     [encoder setBuffer:buffer_of(&a) offset:a.device.offset atIndex:1];
@@ -848,6 +848,6 @@ bool MetalMatmulOps::dispatch_project_reduce(const GraphNode& up,const GraphNode
     [encoder setBuffer:weights offset:w.device.offset+qbytes atIndex:3];
     [encoder setBuffer:buffer_of(output) offset:output->device.offset atIndex:4];
     [encoder setBytes:&p length:sizeof(p) atIndex:7];
-    [encoder dispatchThreadgroups:MTLSizeMake(hidden,1,1) threadsPerThreadgroup:MTLSizeMake(streams*32,1,1)];
+    [encoder dispatchThreadgroups:MTLSizeMake((hidden+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     return true;
 }

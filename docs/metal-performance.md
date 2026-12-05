@@ -4,6 +4,39 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## SIMD-owned W4 projection and ordered stream reduction
+
+The generic decode-time W4 projection/sigmoid/GR reduction now gives each SIMD
+one output channel. It visits streams in their original order, keeping the
+existing W4 dot-product and BF16 output boundaries. Four independent channels
+share a threadgroup. This replaces the previous one-SIMD-per-stream layout,
+shared gate array and workgroup barrier; no second kernel, cache, intermediate
+buffer or runtime switch is retained. Existing dtype, alignment, shape and
+alias eligibility checks remain in force.
+
+M5 Pro pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured decode
+**70.775 → 71.680 tok/s (+1.28%)** and
+**71.060 → 71.690 (+0.89%)**. All 24 generated sequences match (100 distinct
+IDs). Prefill changed +2.66% / +0.34%; no prefill gain is claimed for this
+decode-only change. A rotating 48-layer H2048/K256/4-stream microbenchmark
+measured median **7.810 → 6.769 microseconds**. These measurements establish
+the gain on the validation workload, not a universal speedup for every shape.
+
+Independent before/after GPU checks pass 125 shapes, including hidden tails,
+K32/96/256/512/1024 and 1/3/4/7/16 streams. The permanent fused/unfused GPU
+oracle expands from 60 to 140 cases, covering one-channel tails, partially
+occupied K groups, multiple K iterations and the maximum supported stream
+count. All 107 CTests and the extended Metal tests with GPU Validation pass;
+105/467-target loss CSVs remain byte-identical. Matched host/shader captures,
+source, raw logs and hashes are under
+`bench-results/metal-w4-project-serial-streams/`.
+
+Three GDN experiments were rejected rather than added as alternate paths:
+sharing q·k introduced another barrier and lost 7–9%; pairing Q/K shared-memory
+layout improved the microbenchmark by less than 1%; sharing gate coefficients
+per value head was flat or slower. Sources/logs remain outside the repository
+under `bench-results/metal-gdn-shared-qk/`; generated trial binaries were removed.
+
 ## Shared Group RMS reduction and aligned residual injection
 
 Standalone Group RMS and fused GR injection/RMS now use one scale helper.
