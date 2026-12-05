@@ -1033,7 +1033,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             bool delegated = false;
             const int32_t partner=matmul_pair_enabled?ctx.matmul_pair_consumers[i]:-1;
             if(partner>=0 && within_segment(partner) && inputs.size()==2 && inputs[0] &&
-               inputs[0]->shape[1]==1 && inputs[0]->shape[2]==1 && inputs[0]->shape[3]==1) {
+               ctx.backend->supports_matmul_pair_rows(inputs[0]->shape[1]) &&
+               inputs[0]->shape[2]==1 && inputs[0]->shape[3]==1) {
                 const auto& other=nodes[partner];auto& other_out=tensors[other.id];
                 for(int d=0;d<4;++d)
                     other_out.shape[d]=eval_dim(other.dim_expr[d],other.out_shape[d],seq_val,ctx.runtime_batch);

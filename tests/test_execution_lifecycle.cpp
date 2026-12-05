@@ -355,9 +355,13 @@ void test_mul_activation_lifecycle() {
 
 class ProjectionPairCPU : public CPUBackend {
 public:
+    bool multiple_rows=false;
     bool enabled=true,reject=false,prefix=true,stateful=false,fail_early=false,allocation_failed=false;
     int attempts=0,paired=0,ordinary=0;
     bool supports_matmul_pair_fusion() const override{return enabled;}
+    bool supports_matmul_pair_rows(int64_t rows) const override {
+        return rows==1 || (multiple_rows && rows>=5 && rows<=64);
+    }
     bool supports_prefix_fusion(OpType op) const override{return prefix&&op==OpType::MATMUL;}
     void* alloc_output(Tensor& out,size_t bytes,BufferPool* pool) override {
         if(fail_early && !allocation_failed && out.shape[0]==2) {
@@ -388,7 +392,7 @@ public:
 };
 
 void test_projection_pair_lifecycle() {
-    for(int mode=0;mode<24;++mode) {
+    for(int mode=0;mode<30;++mode) {
         Graph g;g.nodes.resize(10);g.runtime.tensors.resize(10);
         const int widths[]={4,4,3,3,3,1,3,2,2,2};
         for(int i=0;i<10;++i){auto& n=g.nodes[i];n.id=i;n.out_prec=Precision::FP32;
@@ -407,7 +411,7 @@ void test_projection_pair_lifecycle() {
         g.nodes[8].op_type=OpType::MATMUL;g.nodes[8].inputs={mode==12?0u:1u,7};
         g.nodes[9].op_type=OpType::ADD;g.nodes[9].inputs={8,8};
         for(int id:{2,5,7}){g.nodes[id].dim_expr[1].kind=DIM_CONST;g.nodes[id].out_shape[1]=id==5?1:4;}
-        std::vector<float> x(12),w0(12),w1(8);float scalar=.5f;
+        std::vector<float> x(260),w0(12),w1(8);float scalar=.5f;
         for(int j=0;j<12;++j)w0[j]=float(j%5-2)*.125f;
         for(int j=0;j<8;++j)w1[j]=float(j%7-3)*.125f;
         g.runtime.tensors[0]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,4,1,1,1,x.data());
@@ -422,23 +426,23 @@ void test_projection_pair_lifecycle() {
                 g.runtime.tensors[10+j]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&scalar);}
             g.nodes.insert(g.nodes.begin()+7,gap.begin(),gap.end());
         }
-        ProjectionPairCPU backend;backend.enabled=mode!=2;backend.reject=mode==1||mode==21;
+        ProjectionPairCPU backend;backend.multiple_rows=mode>=24;backend.enabled=mode!=2;backend.reject=mode==1||mode==21||mode==29;
         backend.prefix=mode!=6;backend.stateful=mode==15;backend.fail_early=mode==23;
         BufferPool pool;ExecContext ctx;ctx.graph=&g;ctx.backend=&backend;ctx.pool=&pool;
-        ctx.profile_enabled=mode==3;ctx.reuse_same_shape_workspace=mode==18||mode==19;
-        ctx.segment_fusions_enabled=mode==8||mode==9;
+        ctx.profile_enabled=mode==3;ctx.reuse_same_shape_workspace=mode==18||mode==19||mode==28;
+        ctx.segment_fusions_enabled=mode==8||mode==9||mode==27;
         prepare_execution(ctx);int expected_attempts=0,expected_pairs=0,expected_ordinary=0;
         for(int pass=0;pass<3;++pass){
-            int rows=mode==4?3:mode==19&&pass==1?3:1;
-            ctx.runtime_seq_len=rows;for(int j=0;j<12;++j)x[j]=float(j+pass+1)*.125f;
+            int rows=mode==25?65:mode==26?5:(mode>=24 && !(mode==28&&pass==1))?32:mode==4?3:mode==19&&pass==1?3:1;
+            ctx.runtime_seq_len=rows;for(int j=0;j<260;++j)x[j]=float(j+pass+1)*.125f;
             inject_runtime_shapes(ctx);
             int stop=mode==5?3:mode==7?6:(mode==6||mode==21)?8:-1;
-            if(mode==8){execute_graph_segment(ctx,0,7);check(!g.runtime.tensors[8].data,"split prefix does not precompute partner");execute_graph_segment(ctx,7,g.nodes.size());}
+            if(mode==8||mode==27){execute_graph_segment(ctx,0,7);check(!g.runtime.tensors[8].data,"split prefix does not precompute partner");execute_graph_segment(ctx,7,g.nodes.size());}
             else if(mode==9||mode==10)execute_graph_segment(ctx,0,g.nodes.size());
             else execute_graph(ctx,stop);
             check(!ctx.execution_failed,"projection pair execution succeeds");
-            bool eligible=mode==0||mode==1||mode==9||mode==14||mode==16||mode==17||mode==18||mode==19||mode==21||(mode==23&&pass>0);
-            eligible &= rows==1;
+            bool eligible=mode==0||mode==1||mode==9||mode==14||mode==16||mode==17||mode==18||mode==19||mode==21||mode==24||mode==26||mode==28||mode==29||(mode==23&&pass>0);
+            eligible &= backend.supports_matmul_pair_rows(rows);
             expected_attempts+=int(eligible);expected_pairs+=int(eligible&&!backend.reject);
             expected_ordinary+=(mode==5||mode==7?1:2)-2*int(eligible&&!backend.reject);
             check(backend.ordinary==expected_ordinary,"paired projection is not dispatched twice");
@@ -458,7 +462,7 @@ void test_projection_pair_lifecycle() {
             if(mode==0||mode==1)check(!g.runtime.tensors[1].data,"pair leaves original input last-use release intact");
         }
     }
-    std::printf("Projection pair lifecycle: 24 modes x3 passes; prefixes, segments, state barriers, rejection and workspace reuse\n");
+    std::printf("Projection pair lifecycle: 30 modes x3 passes; prefixes, segments, state barriers, rejection and workspace reuse\n");
 }
 
 class ProjectionEpilogueCPU : public ProjectionPairCPU {

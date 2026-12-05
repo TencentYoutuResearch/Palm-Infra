@@ -2871,3 +2871,17 @@ kernel void gemv_w4_pair_scaled_activation(
  gemv_w4_rows<1,true>(A,second?B1:B0,second?C1:C0,second?S1:S0,p,
     row-(second?params[0].N:0),1,lane,second?scales.z:scales.x,second?scales.w:scales.y);
 }
+
+#ifdef MOLLM_METAL_TENSOR
+kernel void gemm_tensor_w4_pair_n8(
+ device const float* A [[buffer(0)]],device const uint8_t* B0 [[buffer(1)]],device float* C0 [[buffer(2)]],
+ constant MatmulW8Params* params [[buffer(3)]],device const float* S0 [[buffer(4)]],
+ device const uint8_t* B1 [[buffer(5)]],device float* C1 [[buffer(6)]],device const float* S1 [[buffer(7)]],
+ threadgroup half* shmem [[threadgroup(0)]],uint3 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
+ uint tiles=(params[0].N+7)/8;bool second=group.y>=tiles;
+ group.y-=second?tiles:0;
+ constant MatmulW8Params& p=second?params[1]:params[0];
+ if(FC_W4_A16_G128)gemm_tensor_w4_m64<8,4>(A,second?B1:B0,second?C1:C0,second?S1:S0,p,shmem,group,tid);
+ else gemm_tensor_w4_m64<8,16>(A,second?B1:B0,second?C1:C0,second?S1:S0,p,shmem,group,tid);
+}
+#endif

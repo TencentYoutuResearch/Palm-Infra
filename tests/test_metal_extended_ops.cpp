@@ -355,6 +355,49 @@ int main(int argc,char** argv) {
                 [](float value){return value==12345.f;}),"pair rejection leaves outputs untouched");
         }
     }
+    // Prefill pairs use the same N8 cooperative tiles as separate MATMULs.
+    if(b.has_tensor_path())for(int rows:{5,32,64})for(int k:{1024,8192})for(int gs:{32,64,128})for(bool reverse:{false,true}) {
+        Tensor xback=dev(b,Precision::FP32,k*rows+8),x=xback;
+        fill(xback);x.shape[0]=k;x.shape[1]=rows;x.compute_strides();
+        x.device.offset=16;x.data=xback.ptr<float>()+4;
+        const int widths[]={reverse?4:255,reverse?255:4};
+        Tensor blobs[2],w[2],backs[2],out[2];std::vector<float> expected[2];GraphNode nodes[2];
+        for(int j=0;j<2;++j) {
+            const int n=widths[j],gpr=k/gs;const size_t codes=size_t(n)*k/2;
+            blobs[j]=dev(b,Precision::RAW_U8,codes+size_t(n)*gpr*4);w[j]=blobs[j];
+            w[j].prec=Precision::INT4;w[j].shape[0]=n;w[j].shape[1]=k;w[j].compute_strides();
+            w[j].group_size=gs;w[j].groups_per_row=gpr;w[j].num_groups=n*gpr;
+            w[j].scales=reinterpret_cast<float*>(blobs[j].ptr<uint8_t>()+codes);
+            for(size_t q=0;q<codes;++q)blobs[j].ptr<uint8_t>()[q]=q*37+j*13+11;
+            for(int g=0;g<n*gpr;++g)const_cast<float*>(w[j].scales)[g]=float(g%7+1)*.00317f;
+            backs[j]=dev(b,Precision::FP32,n*rows+8);out[j]=backs[j];
+            out[j].shape[0]=n;out[j].shape[1]=rows;out[j].compute_strides();
+            out[j].device.offset=16;out[j].data=backs[j].ptr<float>()+4;
+            std::fill_n(backs[j].ptr<float>(),n*rows+8,12345.f);
+            nodes[j].op_type=OpType::MATMUL;
+            run(b,OpType::MATMUL,{&x,&w[j]},out[j]);
+            expected[j].assign(backs[j].ptr<float>(),backs[j].ptr<float>()+n*rows+8);
+            std::fill_n(backs[j].ptr<float>(),n*rows+8,12345.f);
+        }
+        b.begin_execution();b.begin_graph();
+        bool paired=b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},&out[0],&out[1],nullptr);
+        b.end_graph();check(paired&&!b.dispatch_failed(),"native prefill projection pair accepted");
+        for(int j=0;j<2;++j)check(std::memcmp(backs[j].data,expected[j].data(),expected[j].size()*4)==0,
+            "prefill paired tiles preserve output and offset canary bits");
+        if(rows==5&&k==1024&&gs==32&&!reverse) {
+            for(int j=0;j<2;++j)std::fill_n(backs[j].ptr<float>(),widths[j]*rows+8,12345.f);
+            nodes[0].params.i32={1,0,-1};
+            Tensor mismatch=w[1];mismatch.group_size=64;mismatch.groups_per_row=k/64;
+            b.begin_execution();b.begin_graph();
+            check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},&out[0],&out[1],nullptr),"prefill activated projection falls back");
+            nodes[0].params.i32={0,0,-1};
+            check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&mismatch},&out[0],&out[1],nullptr),"prefill mixed scale grouping falls back");
+            check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},&out[0],&out[0],nullptr),"prefill aliased outputs fall back");
+            b.end_graph();
+            for(int j=0;j<2;++j)check(std::all_of(backs[j].ptr<float>(),backs[j].ptr<float>()+widths[j]*rows+8,
+                [](float v){return v==12345.f;}),"prefill pair rejection leaves outputs untouched");
+        }
+    }
     for(bool resident:{false,true})for(int m:{1,3,32,33})for(bool shared:{false,true})for(bool packed:{false,true})for(int h:{32,128,1024}) {
         if(m>3 && h>=1024)continue; // Boundary routing cases need only small projection widths.
         // Real storage/provider path: transfer destinations are Metal contents,

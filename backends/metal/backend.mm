@@ -574,10 +574,11 @@ bool MetalBackend::dispatch_matmul_pair(const GraphNode& first,const GraphNode& 
     const std::vector<const Tensor*>& a,const std::vector<const Tensor*>& b,
     Tensor* out_a,Tensor* out_b,ThreadPool*) {
     if(!available() || !impl_->matmul_ops)return false;
-    MetalCommandContext::ScheduleScope scope(impl_->commands.get(),"W4_GEMV_PAIR");
+    const char* label=a.size()==2 && a[0] && a[0]->shape[1]>1?"W4_GEMM_PAIR":"W4_GEMV_PAIR";
+    MetalCommandContext::ScheduleScope scope(impl_->commands.get(),label);
     if(!impl_->matmul_ops->dispatch_pair(first,second,a,b,out_a,out_b,
         impl_->commands->ensure_encoder()))return false;
-    finish_dispatch("W4_GEMV_PAIR",true);return true;
+    finish_dispatch(label,true);return true;
 }
 
 bool MetalBackend::dispatch_matmul_pair_epilogue(const GraphNode& first,const GraphNode& second,

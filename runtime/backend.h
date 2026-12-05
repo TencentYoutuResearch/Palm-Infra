@@ -181,9 +181,10 @@ public:
     virtual bool supports_mul_activation_fusion() const { return false; }
     virtual bool dispatch_mul_activation(const GraphNode&,const GraphNode&,
         const std::vector<const Tensor*>&,Tensor*,ThreadPool*) { return false; }
-    // Optional single-row pure projections sharing one input. Outputs are independently
+    // Optional pure projections sharing one input. Outputs are independently
     // allocated by the executor. False must leave every graph tensor untouched.
     virtual bool supports_matmul_pair_fusion() const { return false; }
+    virtual bool supports_matmul_pair_rows(int64_t rows) const { return rows == 1; }
     virtual bool dispatch_matmul_pair(const GraphNode&, const GraphNode&,
         const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
         Tensor*, Tensor*, ThreadPool*) { return false; }
