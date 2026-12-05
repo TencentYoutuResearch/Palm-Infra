@@ -221,6 +221,77 @@ inline void nvfp4_selected_vector_impl(constant Nvfp4ExpertWeights& table,device
     }
 }
 
+// A complete sorted four-route group shares packed weights and scale decoding.
+template <bool NormalScales>
+inline void
+nvfp4_selected_four_routes_impl(constant Nvfp4ExpertWeights &table, device const float *x,
+                                device const int *ids, device float *out, device const int *slots,
+                                constant Nvfp4SelectedParams &p, uint2 pos, uint lane, uint sg) {
+    const bool full_rows = FC_NVFP4_HAS_FULL_ROWS ? FC_NVFP4_FULL_ROWS : false;
+    const int first = (pos.x * 4 + sg) * 4, selection = pos.y, expert = ids[selection];
+    const int groups = p.K / 16;
+    device const uchar *w = table.codes[expert];
+    device const uchar *scales = table.scales[expert];
+    const int4 route = p.gather_route_input
+                           ? int4(slots[selection], slots[selection + 1], slots[selection + 2],
+                                  slots[selection + 3])
+                           : int4(selection, selection + 1, selection + 2, selection + 3);
+    const int4 input_rows = route / p.input_repeat;
+    device const float *x0 = x + input_rows.x * p.input_stride;
+    device const float *x1 = x + input_rows.y * p.input_stride;
+    device const float *x2 = x + input_rows.z * p.input_stride;
+    device const float *x3 = x + input_rows.w * p.input_stride;
+    float4 sums[4] = {float4(0), float4(0), float4(0), float4(0)};
+    ulong at = p.pair_packed ? ((ulong(first / 4) * groups + lane / 2) * 32 + (lane % 2) * 4)
+                             : ulong(first) * (p.K / 2) + lane * 4;
+    const uint row_step = p.pair_packed ? 8 : p.K / 2;
+    const uint k_step = p.pair_packed ? 512 : 128;
+    const uint scale_base = first * groups + lane / 2;
+    for (int k = int(lane) * 8, g = 0; k < p.K; k += 256, at += k_step, g += 16) {
+        const float4 a0 = *((device const float4 *)(x0 + k)),
+                     b0 = *((device const float4 *)(x0 + k + 4));
+        const float4 a1 = *((device const float4 *)(x1 + k)),
+                     b1 = *((device const float4 *)(x1 + k + 4));
+        const float4 a2 = *((device const float4 *)(x2 + k)),
+                     b2 = *((device const float4 *)(x2 + k + 4));
+        const float4 a3 = *((device const float4 *)(x3 + k)),
+                     b3 = *((device const float4 *)(x3 + k + 4));
+        for (int r = 0; r < 4; ++r) {
+            const int row = first + r;
+            if (!full_rows && row >= p.N)
+                continue;
+            const uchar4 bytes = *((device const uchar4 *)(w + at + r * row_step));
+            float4 dots = float4(0);
+            for (int j = 0; j < 4; ++j) {
+                const float2 values = float2(as_type<half2>(nvfp4_pair_bits[bytes[j]]));
+                const float4 even =
+                    j < 2 ? float4(a0[2 * j], a1[2 * j], a2[2 * j], a3[2 * j])
+                          : float4(b0[2 * j - 4], b1[2 * j - 4], b2[2 * j - 4], b3[2 * j - 4]);
+                const float4 odd =
+                    j < 2 ? float4(a0[2 * j + 1], a1[2 * j + 1], a2[2 * j + 1], a3[2 * j + 1])
+                          : float4(b0[2 * j - 3], b1[2 * j - 3], b2[2 * j - 3], b3[2 * j - 3]);
+                dots += even * values.x;
+                dots += odd * values.y;
+            }
+            const float scale =
+                NormalScales ? as_type<float>(0x3c000000u +
+                                              (uint(scales[scale_base + r * groups + g]) << 20))
+                             : decode_e4m3(scales[scale_base + r * groups + g]);
+            sums[r] += dots * scale;
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        const float4 values = simd_sum(sums[r]);
+        if (!lane && (full_rows || first + r < p.N)) {
+            const float4 result = values * table.globals[expert][first + r];
+            out[selection * p.N + first + r] = result.x;
+            out[(selection + 1) * p.N + first + r] = result.y;
+            out[(selection + 2) * p.N + first + r] = result.z;
+            out[(selection + 3) * p.N + first + r] = result.w;
+        }
+    }
+}
+
 template<bool NormalScales>
 inline void nvfp4_selected_impl(constant Nvfp4ExpertWeights& table,device const float* x,
  device const int* ids,device float* out,device const int* slots,constant Nvfp4SelectedParams& p,
@@ -259,6 +330,12 @@ inline void nvfp4_selected_paired_impl(constant Nvfp4ExpertWeights& table,device
     if(!lane)rank=slots[p.selections+selection];
     rank=simd_shuffle(rank,0);
     if(rank&1)return;
+    if ((rank&3)==0 && selection+3<p.selections && ids[selection+3]==expert) {
+        nvfp4_selected_four_routes_impl<NormalScales>(table,x,ids,out,slots,p,pos,lane,sg);
+        return;
+    }
+    // The first route of a quartet writes this otherwise-even partner too.
+    if ((rank&3)==2 && selection+1<p.selections && ids[selection+1]==expert)return;
     int partner=selection+1;
     if(partner<p.selections && ids[partner]==expert)
         nvfp4_selected_vector_impl<NormalScales,true>(table,x,ids,out,slots,p,pos,lane,sg,partner);

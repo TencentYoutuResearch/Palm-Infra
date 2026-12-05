@@ -25,7 +25,8 @@ int main() {@autoreleasepool {
     }
     auto queue=[device newCommandQueue];int cases=0;
     for(int n:{5,16})for(int k:{16,48,256,512,2048})for(int packed:{0,1})if(!packed || n%4==0)
-    for(int pattern:{0,1,2})for(int gather:{0,1})for(int normal:{0,1}) {@autoreleasepool {
+    // Include complete four-route groups and tails of one, two and three.
+    for(int pattern:{0,1,2,4,5,6,7})for(int gather:{0,1})for(int normal:{0,1}) {@autoreleasepool {
         const int experts=17,selections=pattern==2?512:17,repeat=gather?3:1;
         const int rows=(selections+repeat-1)/repeat,stride=k+4;
         const size_t qb=size_t(n)*k/2,sb=size_t(n)*(k/16);
@@ -44,7 +45,7 @@ int main() {@autoreleasepool {
         for(int i=0;i<rows*stride;++i)static_cast<float*>(input.contents)[4+i]=std::sin(i*.17f)*.2f;
         int group_start=0;
         for(int i=0;i<selections;++i) {
-            int expert=pattern==0?i:pattern==1?i/3:0;
+            int expert=pattern==0?i:pattern==1?i/3:pattern==2?0:i/pattern;
             if(!i || static_cast<int*>(ids.contents)[3+i]!=expert)group_start=i;
             static_cast<int*>(ids.contents)[4+i]=expert;
             static_cast<int*>(slots.contents)[4+i]=selections-1-i;
