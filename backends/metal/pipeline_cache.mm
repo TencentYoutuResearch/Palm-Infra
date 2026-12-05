@@ -23,7 +23,8 @@ MetalPipelineCache::MetalPipelineCache(void* device, void* library)
 MetalPipelineCache::~MetalPipelineCache() = default;
 
 id<MTLArgumentEncoder> MetalPipelineCache::argument_encoder(const char* name,NSUInteger index) {
-    id<MTLFunction> function=[impl_->library newFunctionWithName:@(name)];
+    auto constants=[MTLFunctionConstantValues new];
+    id<MTLFunction> function=[impl_->library newFunctionWithName:@(name) constantValues:constants error:nil];
     return function?[function newArgumentEncoderWithBufferIndex:index]:nil;
 }
 
@@ -31,7 +32,9 @@ id<MTLComputePipelineState> MetalPipelineCache::pipeline(const char* name) {
     const std::string key(name);
     auto found = impl_->ordinary.find(key);
     if (found != impl_->ordinary.end()) return found->second;
-    id<MTLFunction> function = [impl_->library newFunctionWithName:@(name)];
+    // Materialize optional function constants even for ordinary pipelines.
+    auto constants=[MTLFunctionConstantValues new];
+    id<MTLFunction> function = [impl_->library newFunctionWithName:@(name) constantValues:constants error:nil];
     if (!function) {
         std::fprintf(stderr,
                      "MetalBackend: kernel function '%s' not found\n", name);
@@ -227,6 +230,27 @@ id<MTLComputePipelineState> MetalPipelineCache::w4a16(
                      "MetalBackend: W4A16 G128 pipeline failed: %s\n",
                      error ? error.localizedDescription.UTF8String : "?");
     impl_->specialized[key] = state;
+    return state;
+}
+
+id<MTLComputePipelineState> MetalPipelineCache::nvfp4_selected(
+        bool paired_routes, bool adaptive, bool full_rows) {
+    const char* names[2][2]={{"matmul_selected_nvfp4_f32","matmul_selected_nvfp4_paired_routes_f32"},
+        {"matmul_selected_nvfp4_adaptive_f32","matmul_selected_nvfp4_paired_routes_adaptive_f32"}};
+    const char* name=names[adaptive][paired_routes];
+    if(!full_rows)return pipeline(name);
+    // Full rows are the sole specialization of these four ordinary kernels.
+    const std::string key(name);
+    auto found=impl_->specialized.find(key);
+    if(found!=impl_->specialized.end())return found->second;
+    auto constants=[MTLFunctionConstantValues new];
+    bool enabled=true;[constants setConstantValue:&enabled type:MTLDataTypeBool atIndex:13];
+    NSError* error=nil;
+    auto function=[impl_->library newFunctionWithName:@(name) constantValues:constants error:&error];
+    id<MTLComputePipelineState> state=function?
+        [impl_->device newComputePipelineStateWithFunction:function error:&error]:nil;
+    if(!state || state.maxTotalThreadsPerThreadgroup<128)state=pipeline(name);
+    impl_->specialized[key]=state;
     return state;
 }
 

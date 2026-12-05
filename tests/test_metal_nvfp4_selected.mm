@@ -13,9 +13,11 @@ int main() {@autoreleasepool {
     auto library=[device newLibraryWithURL:[NSURL fileURLWithPath:@(MOLLM_METALLIB_PATH)] error:&error];
     const char* names[2][2]={{"matmul_selected_nvfp4_f32","matmul_selected_nvfp4_paired_routes_f32"},
         {"matmul_selected_nvfp4_adaptive_f32","matmul_selected_nvfp4_paired_routes_adaptive_f32"}};
-    id<MTLComputePipelineState> pipelines[2][2];id<MTLArgumentEncoder> arguments=nil;
-    for(int adaptive=0;adaptive<2;++adaptive)for(int v=0;v<2;++v) {
-        auto function=[library newFunctionWithName:@(names[adaptive][v])];
+    id<MTLComputePipelineState> pipelines[2][4];id<MTLArgumentEncoder> arguments=nil;
+    for(int adaptive=0;adaptive<2;++adaptive)for(int v=0;v<4;++v) {
+        auto constants=[MTLFunctionConstantValues new];bool full=v>=2;
+        [constants setConstantValue:&full type:MTLDataTypeBool atIndex:13];
+        auto function=[library newFunctionWithName:@(names[adaptive][v%2]) constantValues:constants error:&error];
         pipelines[adaptive][v]=[device newComputePipelineStateWithFunction:function error:&error];
         if(!pipelines[adaptive][v]){NSLog(@"%@",error);return 1;}
         if(pipelines[adaptive][v].maxTotalThreadsPerThreadgroup<128)return 77;
@@ -57,8 +59,9 @@ int main() {@autoreleasepool {
         Nvfp4SelectedParams p{};p.N=n;p.K=k;p.selections=selections;p.pair_packed=packed;
         p.input_repeat=repeat;p.input_stride=stride;p.gather_route_input=gather;p.vector_short_dots=1;
         for(int adaptive:{0,1}) {
-            id<MTLBuffer> outputs[2];
-            for(int v=0;v<2;++v) {
+            id<MTLBuffer> outputs[4];
+            const int variants=n%16==0?4:2;
+            for(int v=0;v<variants;++v) {
                 outputs[v]=[device newBufferWithLength:(8+n*selections)*4 options:MTLResourceStorageModeShared];
                 std::fill_n(static_cast<float*>(outputs[v].contents),8+n*selections,12345.f);
                 auto flags=[device newBufferWithLength:(8+experts)*4 options:MTLResourceStorageModeShared];
@@ -91,13 +94,15 @@ int main() {@autoreleasepool {
                        static_cast<float*>(outputs[v].contents)[i]!=12345.f ||
                        static_cast<float*>(outputs[v].contents)[n*selections+4+i]!=12345.f)return 1;
             }
-            if(std::memcmp(outputs[0].contents,outputs[1].contents,(n*selections+8)*4)) {
-                std::fprintf(stderr,"paired route mismatch N%d K%d packed%d pattern%d gather%d normal%d adaptive%d\n",
-                    n,k,packed,pattern,gather,normal,adaptive);return 1;
+            for(int v=1;v<variants;++v) {
+                if(std::memcmp(outputs[0].contents,outputs[v].contents,(n*selections+8)*4)) {
+                    std::fprintf(stderr,"selected projection mismatch variant%d N%d K%d packed%d pattern%d gather%d normal%d adaptive%d\n",
+                        v,n,k,packed,pattern,gather,normal,adaptive);return 1;
+                }
+                ++cases;
             }
-            ++cases;
         }
     }}
-    std::printf("PASS %d exact paired-route cases: layouts, gathers, odd/512-route runs, scales and offset canaries\n",cases);
+    std::printf("PASS %d exact generic/full-row/paired-route comparisons: layouts, gathers, odd/512-route runs, scales and offset canaries\n",cases);
     return 0;
 }}

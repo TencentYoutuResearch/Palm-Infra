@@ -23,6 +23,8 @@ public:
     id<MTLComputePipelineState> small_m(const char* function_name, int m);
     id<MTLComputePipelineState> w4a16(bool use_m128, bool specialize_g128,
                                           bool narrow_n = false);
+    id<MTLComputePipelineState> nvfp4_selected(bool paired_routes, bool adaptive,
+                                               bool full_rows);
     id<MTLComputePipelineState> moe_select_parallel(bool sigmoid,
                                                     bool grouped);
     id<MTLComputePipelineState> grouped_moe(int group_size,

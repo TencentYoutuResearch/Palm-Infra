@@ -4,6 +4,42 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Complete-row NVFP4 selected projection tiles
+
+The existing sixteen-row vector projection kernels can omit repeated row-tail
+checks when N is divisible by sixteen. Dispatch selects this specialization
+from vector geometry alone, for ordinary and paired routes, raw and adaptively
+validated scales. Tail tiles retain the generic kernel; unavailable or
+thread-limited specializations fall back to it. The K loop, lane ownership,
+FP32 arithmetic, scales, output layout and BF16 boundaries remain unchanged.
+No kernel entry, runtime switch, weight cache or intermediate buffer is added.
+Ordinary functions are explicitly materialized with empty function constants,
+so optional constants also work for generic pipelines and argument encoders.
+
+M5 Pro pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured decode
+**61.080 → 61.795 tok/s (+1.17%)** and
+**59.990 → 60.835 (+1.41%)**. All 24 generated sequences match; 105/467-target
+loss CSVs are byte-identical. These paired measurements were taken amid desktop
+GPU activity, and are not isolated peak-performance results. Prefill changed
+-2.77% / +0.34%; no model prefill gain is claimed.
+
+Matched-flag rotating-weight gate microbenchmarks measured
+49.409 → 41.642 and 49.607 → 44.377 microseconds. The generic-path control
+measured 50.274 / 51.994, showing the ambient timing variability. With
+77 paired routes out of 256, separate gate/down measurements were
+816.017 → 792.850 and 495.426 → 454.738 microseconds. Gains vary by geometry.
+The permanent GPU oracle expands from 360 to 840 comparisons across generic,
+complete-row, ordinary and paired routes, including tail rows, short K,
+odd/512-route runs, scale classification, input gathers and offset canaries.
+All 107 CTests, the expanded oracle with GPU Validation, and the extended
+Metal tests with GPU Validation pass.
+
+Standalone NVFP4 trials must use the production `-fno-fast-math` setting.
+Earlier default-math prototype comparisons have been marked invalid in their
+local evidence folders; they are not acceptance evidence for this change.
+Matched build commands, frozen host/shader pairs, source, hashes and raw logs
+are under `bench-results/metal-nvfp4-full-rows/`.
+
 ## Amortize staging barriers for narrow W4 prefill projections
 
 Generic N8 W4A16 tensor GEMM stages sixteen K32 weight slices per workgroup

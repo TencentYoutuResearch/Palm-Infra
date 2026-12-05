@@ -161,10 +161,13 @@ constant uint nvfp4_pair_bits[256]={
     0xc6008000u, 0xc600b800u, 0xc600bc00u, 0xc600be00u, 0xc600c000u, 0xc600c200u, 0xc600c400u, 0xc600c600u
 };
 
+constant bool FC_NVFP4_FULL_ROWS [[function_constant(13)]];
+constant bool FC_NVFP4_HAS_FULL_ROWS=is_function_constant_defined(FC_NVFP4_FULL_ROWS);
 template<bool NormalScales,bool PairedRoutes>
 inline void nvfp4_selected_vector_impl(constant Nvfp4ExpertWeights& table,device const float* x,
  device const int* ids,device float* out,device const int* slots,constant Nvfp4SelectedParams& p,
  uint2 pos,uint lane,uint sg,int partner) {
+    const bool full_rows=FC_NVFP4_HAS_FULL_ROWS ? FC_NVFP4_FULL_ROWS : false;
     // Four independent SIMD groups cover sixteen rows per long-dot workgroup.
     // Each row keeps the original lane assignment and accumulation order.
     int first=(pos.x*4+sg)*4,selection=pos.y,expert=ids[selection],groups=p.K/16;
@@ -192,7 +195,7 @@ inline void nvfp4_selected_vector_impl(constant Nvfp4ExpertWeights& table,device
             d=*((device const float4*)(second_x+k+4));
         }
         for(int r=0;r<4;++r) {
-            int row=first+r;if(row>=p.N)continue;
+            int row=first+r;if(!full_rows && row>=p.N)continue;
             uchar4 bytes=*((device const uchar4*)(w+at+r*row_step));float dot=0,second_dot=0;
             for(int j=0;j<4;++j) {
                 float2 values=float2(as_type<half2>(nvfp4_pair_bits[bytes[j]]));
@@ -210,10 +213,10 @@ inline void nvfp4_selected_vector_impl(constant Nvfp4ExpertWeights& table,device
     }
     for(int r=0;r<4;++r) {
         float value=simd_sum(sums[r]);
-        if(!lane && first+r<p.N)out[selection*p.N+first+r]=value*table.globals[expert][first+r];
+        if(!lane && (full_rows || first+r<p.N))out[selection*p.N+first+r]=value*table.globals[expert][first+r];
         if constexpr(PairedRoutes) {
             float second_value=simd_sum(second_sums[r]);
-            if(!lane && first+r<p.N)out[partner*p.N+first+r]=second_value*table.globals[expert][first+r];
+            if(!lane && (full_rows || first+r<p.N))out[partner*p.N+first+r]=second_value*table.globals[expert][first+r];
         }
     }
 }
