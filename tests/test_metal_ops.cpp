@@ -1572,10 +1572,15 @@ int main() {
     if (mb.has_tensor_path()) {
         setenv("MOLLM_METAL_W4_PREFILL_MODE", "fast", 1);
         // K640 crosses a 512-wide staging block with a final partial block.
-        for (int K : {256, 640, 8192})
-        for (int M : {32, 64, 65})
-        for (int N : {1, 4, 8, 9, 64, 256, 512, 513})
+        for (int K : {256, 640, 1024, 8192})
+        for (int M : {5, 32, 64, 65})
+        for (int N : {1, 4, 8, 9, 64, 256, 512, 513, 2048, 2049})
         for (int group_size : {32, 64, 128}) {
+            // N32 admission boundaries, with adjacent N8/N64 and group controls.
+            if(K==1024) {
+                if((N!=512 && N!=513 && N!=2048 && N!=2049) ||
+                   (M!=32 && N!=513))continue;
+            } else if(M==5 || N>513)continue;
             if (K == 8192 && (M != 32 || N != 4)) continue;
             const int groups_per_row = K / group_size;
             std::vector<float> a(M * K);

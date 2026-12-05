@@ -760,6 +760,19 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c_m64(
     gemm_tensor_w4_m64<64>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
 }
 
+kernel void gemm_tensor_w4_f32a_i4b_f32c_n32(
+    device const float* A [[buffer(0)]],
+    device const uint8_t* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    device const float* SCALES [[buffer(4)]],
+    constant MatmulW8Params& p [[buffer(3)]],
+    threadgroup half* shmem [[threadgroup(0)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort tiitg [[thread_index_in_threadgroup]])
+{
+    gemm_tensor_w4_m64<32>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
+}
+
 kernel void gemm_tensor_w4_f32a_i4b_f32c_n8(
     device const float* A [[buffer(0)]],
     device const uint8_t* B [[buffer(1)]],

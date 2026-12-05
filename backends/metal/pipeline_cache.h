@@ -22,7 +22,7 @@ public:
     id<MTLComputePipelineState> gemv_w4(int rows_per_group);
     id<MTLComputePipelineState> small_m(const char* function_name, int m);
     id<MTLComputePipelineState> w4a16(bool use_m128, bool specialize_g128,
-                                          bool narrow_n = false, bool paired = false);
+                                          int output_tile = 64, bool paired = false);
     id<MTLComputePipelineState> nvfp4_selected(bool paired_routes, bool adaptive,
                                                bool full_rows, bool grouped_routes = false);
     id<MTLComputePipelineState> moe_select_parallel(bool sigmoid,

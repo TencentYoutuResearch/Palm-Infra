@@ -522,10 +522,13 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
           const bool use_m128 =
               std::min(p.N, p.K) >= 2560 && std::max(p.N, p.K) >= 4096;
           // Narrow output tiles expose enough workgroups for small batches.
-          const int n_tile = (p.N <= 8 || (p.M <= 64 && p.N <= 512)) ? 8 : 64;
+          const bool medium_output=p.M<=64 && p.N>512 && p.N<=2048 &&
+              w.group_size==32 && p.K>=1024;
+          const int n_tile = (p.N <= 8 || (p.M <= 64 && p.N <= 512)) ? 8 :
+              medium_output ? 32 : 64;
           const bool specialize_g128 = w.group_size == 128 && p.K % 128 == 0;
           id<MTLComputePipelineState> ps =
-              pipelines_->w4a16(use_m128, specialize_g128, n_tile == 8);
+              pipelines_->w4a16(use_m128, specialize_g128, n_tile);
           [enc setComputePipelineState:ps];
           [enc setBuffer:buffer_of(&A) offset:A.device.offset atIndex:0];
           [enc setBuffer:buffer_of(&B) offset:B.device.offset atIndex:1];
@@ -812,7 +815,7 @@ bool MetalMatmulOps::dispatch_pair(const GraphNode& first,const GraphNode& secon
   if(prefill && (weights[0]->group_size!=weights[1]->group_size ||
        p[0].activation || p[1].activation))return false;
   const bool g128=p[0].group_size==128;
-  auto pipeline=prefill ? pipelines_->w4a16(false,g128,true,true) :
+  auto pipeline=prefill ? pipelines_->w4a16(false,g128,8,true) :
       pipelines_->pipeline(epilogues?"gemv_w4_pair_scaled_activation":"gemv_w4_pair");
   const int nsg=std::min(mollm::metal::gemv_w4_nsg_cap(),int(pipeline.maxTotalThreadsPerThreadgroup/32));
   if(!pipeline || nsg<1 || (prefill && pipeline.maxTotalThreadsPerThreadgroup<128))return false;
