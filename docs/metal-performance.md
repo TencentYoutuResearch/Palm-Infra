@@ -4,6 +4,38 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Shared Group RMS reduction and aligned residual injection
+
+Standalone Group RMS and fused GR injection/RMS now use one scale helper.
+Its eight-step partial loop unroll exposes independent loads while retaining
+the existing 32-lane accumulation sequence. This removes the duplicated
+reduction bodies. When normalization groups equal the injection hidden width,
+the injection uses the group index and local channel directly and loads its
+stream gate once; other group layouts keep their existing addressing.
+Both device/workgroup visibility and scale-broadcast barriers remain intact.
+No kernel entry, runtime switch, cache or intermediate buffer is added.
+
+M5 Pro pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured decode
+**70.295 → 71.125 tok/s (+1.18%)** and
+**70.035 → 71.450 (+2.02%)**. All 24 generated sequences match and both
+105/467-target loss CSVs are byte-identical. Prefill changes are mixed, so no
+prefill speedup is claimed. All 107 CTests pass, including exact fused/unfused
+output checks on pitched views, group layouts and aliases. The extended Metal
+tests also pass with GPU Validation without reported errors.
+
+Independent before/after GPU checks compare both carry/normalized output bits
+and canaries in eight GR cases, plus eight standalone Group RMS cases using
+unrounded FP32 inputs. Representative H2048 fused latency measured
+5.655 → 3.709 microseconds for one token and 8.992 → 5.717 for 32 tokens.
+Standalone H2048 measured 8.170 → 2.969 and 8.818 → 3.677; H4096/32 tokens
+23.133 → 7.039. Tiny H47/H128 cases are flat or slightly slower, so this is
+not a universal per-shape speedup. Source, matched host/shader pairs, raw logs
+and hashes are under `bench-results/metal-gr-inject-aligned/`.
+
+A threadgroup carry-cache prototype and four-step unroll were not retained;
+the shared eight-step helper needs neither extra scratch nor a cache-selection
+path. Prototype sources/logs are archived and generated trial binaries removed.
+
 ## Reuse paired W4 GEMV inside shared-expert scheduling
 
 The generic NVFP4 MoE shared-expert path can pair its gate projection and

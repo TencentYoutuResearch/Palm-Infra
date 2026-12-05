@@ -297,17 +297,25 @@ kernel void layer_norm_f32(
         o[i] = (x[i] - mean) * scale * W[i] + B[i];
 }
 
+// Preserve the 32-lane accumulation order while exposing independent loads.
+__attribute__((always_inline)) inline float group_rms_scale_f32(
+    device const float* x,int size,float eps,uint lane) {
+    float sum=0;
+    #pragma unroll 8
+    for(int d=lane;d<size;d+=32){float v=x[d];sum+=v*v;}
+    return rsqrt(simd_sum(sum)/float(size)+eps);
+}
+
 kernel void group_rms_norm_f32(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
     device float* o [[buffer(2)]], constant GroupRmsNormParams& p [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint tid [[thread_index_in_threadgroup]], uint count [[threads_per_threadgroup]]) {
     int groups = p.width / p.group_size, token = row / groups, group = row % groups;
-    float sum = 0,scale;
+    float scale;
     // Keep the established 32-lane sum order; wider groups only parallelize
     // the independent output transform after broadcasting the same scale.
     if(count==32 || tid<32) {
-        for(int d=lane;d<p.group_size;d+=32) {float v=x[token*p.x_row_stride+group*p.group_size+d];sum+=v*v;}
-        scale=rsqrt(simd_sum(sum)/float(p.group_size)+p.eps);
+        scale=group_rms_scale_f32(x+token*p.x_row_stride+group*p.group_size,p.group_size,p.eps,lane);
     }
     if(count>32) {
         threadgroup float shared_scale;
@@ -329,19 +337,26 @@ kernel void gr_inject_rms_f32(device const float* branch [[buffer(0)]],
     uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
     uint tid [[thread_index_in_threadgroup]],uint count [[threads_per_threadgroup]]) {
     int groups=p.norm.width/p.norm.group_size,token=row/groups,group=row%groups;
-    for(int d=tid;d<p.norm.group_size;d+=count) {
-        int i=group*p.norm.group_size+d;
-        carry[token*p.inject.out_row_stride+i]=round_bf16(residual[token*p.inject.residual_row_stride+i]+
-            gates[token*p.inject.gate_row_stride+i/p.inject.hidden]*branch[token*p.inject.x_row_stride+i%p.inject.hidden]);
+    if(p.norm.group_size==p.inject.hidden) {
+        const float gate=gates[token*p.inject.gate_row_stride+group];
+        for(int d=tid;d<p.norm.group_size;d+=count) {
+            int i=group*p.norm.group_size+d;
+            carry[token*p.inject.out_row_stride+i]=round_bf16(residual[token*p.inject.residual_row_stride+i]+
+                gate*branch[token*p.inject.x_row_stride+d]);
+        }
+    } else {
+        for(int d=tid;d<p.norm.group_size;d+=count) {
+            int i=group*p.norm.group_size+d;
+            carry[token*p.inject.out_row_stride+i]=round_bf16(residual[token*p.inject.residual_row_stride+i]+
+                gates[token*p.inject.gate_row_stride+i/p.inject.hidden]*branch[token*p.inject.x_row_stride+i%p.inject.hidden]);
+        }
     }
     // Keep device carry visibility and workgroup synchronization together.
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float sum=0,scale;
+    float scale;
     if(count==32 || tid<32) {
-        for(int d=lane;d<p.norm.group_size;d+=32) {
-            float value=carry[token*p.inject.out_row_stride+group*p.norm.group_size+d];sum+=value*value;
-        }
-        scale=rsqrt(simd_sum(sum)/float(p.norm.group_size)+p.norm.eps);
+        scale=group_rms_scale_f32(carry+token*p.inject.out_row_stride+group*p.norm.group_size,
+            p.norm.group_size,p.norm.eps,lane);
     }
     if(count>32) {
         threadgroup float shared_scale;
