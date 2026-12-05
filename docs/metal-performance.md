@@ -4,6 +4,39 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Amortize staging barriers for narrow W4 prefill projections
+
+Generic N8 W4A16 tensor GEMM stages sixteen K32 weight slices per workgroup
+barrier pair, instead of four. K32 tensor operations still accumulate in their
+original order, with FP32 activations and half-staged weights. The existing
+G128 specialization keeps its four-slice implementation, and wider N64/M128
+tiles retain their previous staging. The common helper takes a compile-time
+slice count; no kernel entry, pipeline-cache key, runtime switch or prepared
+weight cache is added. Generic N8 scratch grows from 2 KiB to 8 KiB.
+
+On M5 Pro pp32/tg64, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB, prefill
+measured **418.720 → 435.535 tok/s (+4.02%)** and
+**418.650 → 434.365 (+3.75%)**. All 24 generated sequences match (19 distinct
+IDs); decode is effectively unchanged in the reverse-order block, so no decode
+gain is claimed. Seven warmed alternating microbenchmark rounds measured
+M32/N4/K8192/G32 **75.830 → 69.181 microseconds**, and N256
+**79.069 → 76.351**. Gains vary with shape; these are validation-workload
+measurements rather than a universal improvement claim.
+
+Independent before/after GPU comparisons pass all 336 shape/stride/offset and
+canary cases with GPU Validation, including K640 crossing a staging boundary
+and G32/G64/G128. The permanent W4A16 half-weight CPU oracle expands from
+72 to 147 cases, covering the partially filled final K512 stage and the long
+K8192 narrow projection. All 107 CTests and Metal operator tests with GPU
+Validation pass. The 105/467-target loss CSVs are byte-identical to the prior
+version. Captured matched binaries/libraries, sources and raw evidence are
+under `bench-results/metal-w4-n8-stage8/`.
+
+An M16/N8 single-SIMD tile was rejected after exact-output checks because common
+G32 cases regressed. Eight-slice staging and function-constant-dependent loop
+bounds were also superseded; only compile-time sixteen-slice generic staging
+and the still-useful existing G128/wide-tile paths remain in production.
+
 ## SIMD-owned W4 projection and ordered stream reduction
 
 The generic decode-time W4 projection/sigmoid/GR reduction now gives each SIMD

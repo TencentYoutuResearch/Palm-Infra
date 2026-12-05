@@ -1554,10 +1554,12 @@ int main() {
     // Keeping G64 here guards the non-specialized function-constant path.
     if (mb.has_tensor_path()) {
         setenv("MOLLM_METAL_W4_PREFILL_MODE", "fast", 1);
-        constexpr int K = 256;
+        // K640 crosses a 512-wide staging block with a final partial block.
+        for (int K : {256, 640, 8192})
         for (int M : {32, 64, 65})
         for (int N : {1, 4, 8, 9, 64, 256, 512, 513})
         for (int group_size : {32, 64, 128}) {
+            if (K == 8192 && (M != 32 || N != 4)) continue;
             const int groups_per_row = K / group_size;
             std::vector<float> a(M * K);
             for (int i = 0; i < M * K; ++i)
@@ -1659,8 +1661,8 @@ int main() {
             char label[80];
             std::snprintf(
                 label, sizeof(label),
-                "W4A16 GEMM G%d M%d N%d function-constant path",
-                group_size, M, N);
+                "W4A16 GEMM G%d M%d N%d K%d function-constant path",
+                group_size, M, N, K);
             CHECK(
                 close(
                     static_cast<const float*>(C.data),

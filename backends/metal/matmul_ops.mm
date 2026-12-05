@@ -530,7 +530,8 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
           [enc setBuffer:buffer_of(&C) offset:0 atIndex:2];
           [enc setBytes:&w length:sizeof(w) atIndex:3];
           [enc setBuffer:buffer_of(&B) offset:scales_boff atIndex:4];
-          [enc setThreadgroupMemoryLength:n_tile * 128 * sizeof(uint16_t)
+          const int staged_k = n_tile == 8 && !specialize_g128 ? 512 : 128;
+          [enc setThreadgroupMemoryLength:n_tile * staged_k * sizeof(uint16_t)
                                   atIndex:0];
           MTLSize tgc = MTLSizeMake(((NSUInteger)p.M + (use_m128 ? 127 : 63)) /
                                         (use_m128 ? 128 : 64),

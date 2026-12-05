@@ -558,7 +558,9 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c(
 
 // M64 W4 projection with a compile-time output width. N8 avoids padding tiny
 // projections to 64 columns while retaining half staging and K32 accumulation.
-template<int NRA>
+// More staged K32 slices amortize barriers for generic narrow projections.
+// G128 retains its existing four-slice specialization.
+template<int NRA, int SLICES = 4>
 inline void gemm_tensor_w4_m64(
     device const float* A,
     device const uint8_t* B,
@@ -600,13 +602,13 @@ inline void gemm_tensor_w4_m64(
     const int UNROLL = 16;
     const int A_WORK = NRA * (NK / UNROLL);
     const ulong row_bytes = (ulong)K / 2;
-    for (int loop_k = 0; loop_k < K; loop_k += 4 * NK) {
+    for (int loop_k = 0; loop_k < K; loop_k += SLICES * NK) {
         const bool full_g128 =
             FC_W4_A16_G128 ||
             (gs == 128 && loop_k + 4 * NK <= K);
         // Reuse one scale across slices only when their staging owners
         // already fill the workgroup; otherwise distribute the slices.
-        if (full_g128 && A_WORK >= NUM_THREADS) {
+        if (full_g128 && SLICES == 4 && A_WORK >= NUM_THREADS) {
           if (tiitg < A_WORK) {
             const int nl =
                 (int)tiitg / (NK / UNROLL);
@@ -648,7 +650,7 @@ inline void gemm_tensor_w4_m64(
             }
           }
         } else {
-            for (int work = tiitg; work < 4 * A_WORK;
+            for (int work = tiitg; work < SLICES * A_WORK;
                  work += NUM_THREADS) {
                 const int slice = work / A_WORK;
                 const int local = work - slice * A_WORK;
@@ -706,23 +708,35 @@ inline void gemm_tensor_w4_m64(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto mA0 = tA0.slice(0, 0);
-        auto mB = tB.slice(loop_k, rb);
-        mm.run(mB, mA0, cT);
-        if (FC_W4_A16_G128 || loop_k + NK < K) {
-            auto mA1 = tA1.slice(0, 0);
-            auto mB1 = tB.slice(loop_k + NK, rb);
-            mm.run(mB1, mA1, cT);
-        }
-        if (FC_W4_A16_G128 || loop_k + 2 * NK < K) {
-            auto mA2 = tA2.slice(0, 0);
-            auto mB2 = tB.slice(loop_k + 2 * NK, rb);
-            mm.run(mB2, mA2, cT);
-        }
-        if (FC_W4_A16_G128 || loop_k + 3 * NK < K) {
-            auto mA3 = tA3.slice(0, 0);
-            auto mB3 = tB.slice(loop_k + 3 * NK, rb);
-            mm.run(mB3, mA3, cT);
+        if (SLICES == 4) {
+            auto mA0 = tA0.slice(0, 0);
+            auto mB = tB.slice(loop_k, rb);
+            mm.run(mB, mA0, cT);
+            if (FC_W4_A16_G128 || loop_k + NK < K) {
+                auto mA1 = tA1.slice(0, 0);
+                auto mB1 = tB.slice(loop_k + NK, rb);
+                mm.run(mB1, mA1, cT);
+            }
+            if (FC_W4_A16_G128 || loop_k + 2 * NK < K) {
+                auto mA2 = tA2.slice(0, 0);
+                auto mB2 = tB.slice(loop_k + 2 * NK, rb);
+                mm.run(mB2, mA2, cT);
+            }
+            if (FC_W4_A16_G128 || loop_k + 3 * NK < K) {
+                auto mA3 = tA3.slice(0, 0);
+                auto mB3 = tB.slice(loop_k + 3 * NK, rb);
+                mm.run(mB3, mA3, cT);
+            }
+        } else {
+            #pragma unroll
+            for (int slice = 0; slice < SLICES; ++slice) {
+                if (loop_k + slice*NK < K) {
+                    auto tAi = tensor(sa + slice*NRA*NK, dextents<int32_t,2>(NK,NRA));
+                    auto mAi = tAi.slice(0,0);
+                    auto mBi = tB.slice(loop_k + slice*NK,rb);
+                    mm.run(mBi,mAi,cT);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -756,7 +770,10 @@ kernel void gemm_tensor_w4_f32a_i4b_f32c_n8(
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort tiitg [[thread_index_in_threadgroup]])
 {
-    gemm_tensor_w4_m64<8>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
+    if (FC_W4_A16_G128)
+        gemm_tensor_w4_m64<8,4>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
+    else
+        gemm_tensor_w4_m64<8,16>(A,B,C,SCALES,p,shmem,tgpig,tiitg);
 }
 
 // Post-pass for tensor W8 GEMM, whose cooperative tensor store cannot apply a
