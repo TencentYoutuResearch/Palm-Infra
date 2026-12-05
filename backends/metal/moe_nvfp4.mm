@@ -191,7 +191,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
     Tensor logits=temporary(experts,tokens),ids=temporary(top,tokens,Precision::INT32);
     Tensor weights=temporary(top,tokens);
     if(!linear(*in[0],*in[1],logits))return false;
-    auto resident=tokens<=128 && (tokens==1 || top<=1024/tokens)?
+    auto resident=tokens<=256 && (tokens==1 || top<=2048/tokens)?
         nvfp4_resident_layer(gate_source,down_source,experts):nullptr;
     MoeRouteParams route{};route.tokens=tokens;route.experts=experts;route.top_k=top;
     route.normalize=arg(6,1);route.scaling=farg(0,1);route.sort_by_expert=resident!=nullptr;

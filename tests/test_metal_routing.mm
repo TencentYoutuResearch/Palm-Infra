@@ -107,7 +107,7 @@ int main() {@autoreleasepool {
         [libraries[1] newFunctionWithName:@"moe_bucket_routes_small"] error:&error];
     if(!bucket){NSLog(@"%@",error);return 1;}
     int bucket_cases=0;
-    for(int rows:{1,3,16,32,64,128})for(int top:{1,2,8,10,16})if(rows*top<=1024)for(int pattern=0;pattern<4;++pattern) {@autoreleasepool {
+    for(int rows:{1,3,16,32,64,128,256})for(int top:{1,2,8,10,16})if(rows*top<=2048)for(int pattern=0;pattern<4;++pattern) {@autoreleasepool {
         const int n=rows*top;MoeFfnParams p{};p.rows=rows;p.top_k=top;
         auto ids=[device newBufferWithLength:(n+8)*4 options:MTLResourceStorageModeShared];
         auto input=static_cast<int*>(ids.contents)+4;

@@ -3412,7 +3412,7 @@ kernel void moe_reduce_bucketed_bf16(device const float* selected [[buffer(0)]],
     out[token*p.out_row_stride+d]=sum;
 }
 
-// Stable owners for four-route groups with two/single tails, at most1024 routes.
+// Stable owners for four-route groups with two/single tails, at most2048 routes.
 // shape: route count, first/second projection grid width, reserved.
 kernel void moe_compact_route_groups(device const int* ids [[buffer(0)]],
  device const int* slots [[buffer(1)]],device int* owners [[buffer(2)]],
@@ -3420,8 +3420,8 @@ kernel void moe_compact_route_groups(device const int* ids [[buffer(0)]],
  uint tid [[thread_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]],
  ushort sg [[simdgroup_index_in_threadgroup]]) {
  threadgroup uint counts[4];
- uint mask=0,count=0;
- for(uint j=0;j<8;++j){uint i=tid*8+j;if(i>=shape.x)continue;
+ uint mask=0,count=0;const uint chunk=(shape.x+127u)/128u;
+ for(uint j=0;j<chunk;++j){uint i=tid*chunk+j;if(i>=shape.x)continue;
   uint ordinal=uint(slots[shape.x+i]);
   bool owner=!(ordinal&3u)||((ordinal&3u)==2u&&(i+1==shape.x||ids[i+1]!=ids[i]));
   if(owner){mask|=1u<<j;++count;}
@@ -3430,7 +3430,7 @@ kernel void moe_compact_route_groups(device const int* ids [[buffer(0)]],
  if(lane==0)counts[sg]=total;
  threadgroup_barrier(mem_flags::mem_threadgroup);
  for(uint g=0;g<sg;++g)rank+=counts[g];
- for(uint j=0;j<8;++j)if(mask&(1u<<j))owners[rank++]=int(tid*8+j);
+ for(uint j=0;j<chunk;++j)if(mask&(1u<<j))owners[rank++]=int(tid*chunk+j);
  if(tid==0){uint size=counts[0]+counts[1]+counts[2]+counts[3];
   indirect[0]=shape.y;indirect[1]=size;indirect[2]=1;
   indirect[3]=shape.z;indirect[4]=size;indirect[5]=1;}
