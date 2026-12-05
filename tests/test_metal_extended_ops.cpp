@@ -1,3 +1,4 @@
+#include <limits>
 #include "backends/metal/backend.h"
 #include "graph/graph.h"
 #include "kernels/cpu/gated_residual.h"
@@ -305,6 +306,34 @@ int main(int argc,char** argv) {
         b.end_graph();check(paired&&!b.dispatch_failed(),"native W4 projection pair accepted");
         for(int j=0;j<2;++j)check(std::memcmp(backs[j].data,expected[j].data(),expected[j].size()*4)==0,
             "W4 pair mixed groups, offsets, tails and activations preserve output/padding bits");
+        for(bool nonbinary:{false,true}) {
+            MatmulPointwiseEpilogue epilogues[]={
+                {OpType::SILU,nonbinary?.3f:.25f,nonbinary?1.7f:1.f},
+                {reverse?OpType::SIGMOID_EXACT:OpType::SIGMOID,nonbinary?-.75f:.25f,nonbinary?2.5f:2.f}};
+            Tensor factors[2];
+            for(int j=0;j<2;++j) {
+                nodes[j].params.i32={0,0,-1};
+                std::fill_n(backs[j].ptr<float>(),widths[j]+8,12345.f);
+                Tensor raw=dev(b,Precision::FP32,widths[j]);
+                factors[j]=dev(b,Precision::FP32,1);
+                factors[j].ptr<float>()[0]=epilogues[j].input_scale;
+                run(b,OpType::MATMUL,{&x,&w[j]},raw,nodes[j].params.i32);
+                GraphNode mul,act;mul.op_type=OpType::MUL;act.op_type=epilogues[j].activation;
+                Tensor scale=dev(b,Precision::FP32,1);scale.ptr<float>()[0]=epilogues[j].output_scale;
+                b.begin_execution();b.begin_graph();
+                check(b.dispatch_mul_activation_scale(mul,act,{&raw,&factors[j]},scale,&out[j],nullptr),
+                    "paired epilogue reference accepted");
+                b.end_graph();
+                expected[j].assign(backs[j].ptr<float>(),backs[j].ptr<float>()+widths[j]+8);
+                std::fill_n(backs[j].ptr<float>(),widths[j]+8,12345.f);
+            }
+            b.begin_execution();b.begin_graph();
+            bool fused=b.dispatch_matmul_pair_epilogue(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},
+                epilogues[0],epilogues[1],&out[0],&out[1],nullptr);
+            b.end_graph();check(fused&&!b.dispatch_failed(),"native paired projection epilogues accepted");
+            for(int j=0;j<2;++j)check(std::memcmp(backs[j].data,expected[j].data(),expected[j].size()*4)==0,
+                "paired scaled activations preserve GPU reference and canary bits");
+        }
         if(k==1024&&wide==128&&narrow==1&&group_index==0&&!reverse) {
             for(int j=0;j<2;++j)std::fill_n(backs[j].ptr<float>(),widths[j]+8,12345.f);
             Tensor bad_weight=w[1];bad_weight.device.offset=4;
@@ -313,6 +342,14 @@ int main(int argc,char** argv) {
             check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&bad_weight},&out[0],&out[1],nullptr),"offset weight layout falls back");
             check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&other_input,&w[1]},&out[0],&out[1],nullptr),"distinct logical inputs fall back");
             check(!b.dispatch_matmul_pair(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},&out[0],&out[0],nullptr),"overlapping outputs fall back");
+            MatmulPointwiseEpilogue ea{OpType::SILU,.25f,1.f},eb{OpType::SIGMOID,.25f,2.f};
+            check(!b.dispatch_matmul_pair_epilogue(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},ea,eb,&out[0],&out[0],nullptr),"epilogue overlapping outputs fall back");
+            ea.activation=OpType::GELU;
+            check(!b.dispatch_matmul_pair_epilogue(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},ea,eb,&out[0],&out[1],nullptr),"unsupported epilogue activation falls back");
+            ea.activation=OpType::SILU;ea.input_scale=std::numeric_limits<float>::infinity();
+            check(!b.dispatch_matmul_pair_epilogue(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},ea,eb,&out[0],&out[1],nullptr),"nonfinite epilogue scale falls back");
+            ea.input_scale=.25f;nodes[0].params.i32={1,0,-1};
+            check(!b.dispatch_matmul_pair_epilogue(nodes[0],nodes[1],{&x,&w[0]},{&x,&w[1]},ea,eb,&out[0],&out[1],nullptr),"existing projection activation falls back");
             b.end_graph();
             for(int j=0;j<2;++j)check(std::all_of(backs[j].ptr<float>(),backs[j].ptr<float>()+widths[j]+8,
                 [](float value){return value==12345.f;}),"pair rejection leaves outputs untouched");

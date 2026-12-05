@@ -461,6 +461,117 @@ void test_projection_pair_lifecycle() {
     std::printf("Projection pair lifecycle: 24 modes x3 passes; prefixes, segments, state barriers, rejection and workspace reuse\n");
 }
 
+class ProjectionEpilogueCPU : public ProjectionPairCPU {
+public:
+    bool epilogue_enabled=true,reject_epilogue=false;
+    int epilogue_attempts=0,epilogue_calls=0;
+    bool supports_matmul_pair_epilogue_fusion() const override{return epilogue_enabled;}
+    bool dispatch_matmul_pair_epilogue(const GraphNode& a,const GraphNode& b,
+        const std::vector<const Tensor*>& x,const std::vector<const Tensor*>& y,
+        const MatmulPointwiseEpilogue& ea,const MatmulPointwiseEpilogue& eb,
+        Tensor* u,Tensor* v,ThreadPool* pool) override {
+        ++epilogue_attempts;
+        check(x[0]->data && x[1]->data && y[1]->data,"epilogue original inputs remain live");
+        if(reject_epilogue)return false;
+        const GraphNode* nodes[]={&a,&b};const std::vector<const Tensor*>* inputs[]={&x,&y};
+        Tensor* outputs[]={u,v};const MatmulPointwiseEpilogue* es[]={&ea,&eb};
+        for(int j=0;j<2;++j) {
+            CPUBackend::dispatch(*nodes[j],*inputs[j],outputs[j],pool);
+            auto* out=outputs[j]->ptr<float>();const auto& e=*es[j];
+            for(size_t n=0;n<outputs[j]->nelements();++n) {
+                float value=out[n]*e.input_scale;
+                out[n]=(e.activation==OpType::SILU?value:1.f)/(1.f+std::exp(-value))*e.output_scale;
+            }
+        }
+        ++epilogue_calls;return true;
+    }
+};
+
+void test_projection_epilogue_lifecycle() {
+    for(int mode=0;mode<28;++mode) {
+        Graph g;g.nodes.resize(18);g.runtime.tensors.resize(18);
+        const int widths[]={4,4,3,3,1,3,3,1,3,2,2,1,2,2,1,2,3,2};
+        for(int i=0;i<18;++i) {
+            auto& n=g.nodes[i];n.id=i;n.out_prec=Precision::FP32;n.out_shape[0]=widths[i];
+            n.out_shape[1]=1;n.dim_expr[1].kind=DIM_SEQ;
+            g.runtime.tensors[i]=Tensor::create(Precision::FP32,MemoryType::NONE,widths[i]);
+        }
+        g.nodes[0].op_type=OpType::INPUT;
+        g.nodes[1].op_type=mode==14?OpType::RESHAPE:OpType::ADD;
+        g.nodes[1].inputs=mode==14?std::vector<uint32_t>{0}:std::vector<uint32_t>{0,0};
+        std::vector<float> x(12),w0(12),w1(8);float factors[]={.25f,1.7f,-.75f,2.5f};
+        for(int j=0;j<12;++j)w0[j]=float(j%5-2)*.125f;
+        for(int j=0;j<8;++j)w1[j]=float(j%7-3)*.125f;
+        g.runtime.tensors[0]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,4,1,1,1,x.data());
+        for(int id:{2,4,7,9,11,14}) {
+            auto& n=g.nodes[id];n.op_type=OpType::CONSTANT;n.dim_expr[1].kind=DIM_CONST;
+            n.out_shape[1]=(id==2 || id==9)?4:1;
+        }
+        g.runtime.tensors[2]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,3,4,1,1,w0.data());
+        g.runtime.tensors[9]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,2,4,1,1,w1.data());
+        const int scalar_ids[]={4,7,11,14};
+        for(int j=0;j<4;++j)g.runtime.tensors[scalar_ids[j]]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&factors[j]);
+        for(auto item:{std::pair<int,int>{3,2},{10,9}}) {
+            g.nodes[item.first].op_type=OpType::MATMUL;g.nodes[item.first].inputs={1,uint32_t(item.second)};
+        }
+        for(auto item:{std::pair<int,std::vector<uint32_t>>{5,{3,4}},{8,{6,7}},{12,{10,11}},{15,{13,14}}}) {
+            g.nodes[item.first].op_type=OpType::MUL;g.nodes[item.first].inputs=item.second;
+        }
+        g.nodes[6].op_type=OpType::SILU;g.nodes[6].inputs={5};
+        g.nodes[13].op_type=mode==21?OpType::SIGMOID_EXACT:OpType::SIGMOID;g.nodes[13].inputs={12};
+        g.nodes[16].op_type=g.nodes[17].op_type=OpType::ADD;
+        g.nodes[16].inputs={8,8};g.nodes[17].inputs={15,15};g.graph_inputs={0};g.graph_outputs={16,17};
+        if(mode>=3 && mode<=7)g.graph_outputs.push_back(mode==3?3:mode==4?5:mode==5?6:mode==6?10:12);
+        if(mode==8)g.graph_outputs.push_back(13);
+        if(mode==9){g.nodes[4].op_type=OpType::INPUT;g.graph_inputs.push_back(4);}
+        if(mode==24) {
+            GraphNode shared;shared.id=18;shared.op_type=OpType::ADD;shared.out_prec=Precision::FP32;
+            shared.out_shape[0]=3;shared.out_shape[1]=1;shared.dim_expr[1].kind=DIM_SEQ;shared.inputs={3,3};
+            g.nodes.push_back(shared);g.runtime.tensors.push_back(Tensor::create(Precision::FP32,MemoryType::NONE,3));g.graph_outputs.push_back(18);
+        }
+        if(mode==25)for(int id:{5,8,12,15})std::swap(g.nodes[id].inputs[0],g.nodes[id].inputs[1]);
+        if(mode==26){g.nodes[14].op_type=OpType::INPUT;g.graph_inputs.push_back(14);}
+        if(mode==27)for(auto& n:g.nodes)for(auto& d:n.dim_expr)d.kind=DIM_CONST;
+        ProjectionEpilogueCPU backend;backend.reject_epilogue=mode==1||mode==2;backend.reject=mode==2;
+        backend.fail_early=mode==10;backend.epilogue_enabled=mode!=20;backend.prefix=mode!=19;
+        BufferPool pool;ExecContext ctx;ctx.graph=&g;ctx.backend=&backend;ctx.pool=&pool;
+        ctx.profile_enabled=mode==18;ctx.segment_fusions_enabled=mode==12||mode==13;
+        ctx.reuse_same_shape_workspace=mode==16||mode==17;ctx.reuse_static_workspace=mode==27;prepare_execution(ctx);
+        int expected_fused=0,expected_attempts=0;
+        for(int pass=0;pass<3;++pass) {
+            int rows=mode==15 || (mode==17&&pass==1)?3:1;
+            ctx.runtime_seq_len=rows;factors[0]=.25f+pass*.03125f;factors[3]=2.5f-pass*.125f;
+            for(int j=0;j<12;++j)x[j]=float(j+pass+1)*.125f;
+            inject_runtime_shapes(ctx);
+            if(mode==22||mode==23) {
+                const int stop=mode==22?6:14;execute_graph(ctx,stop);
+                check(!g.runtime.tensors[15].data,"prefix does not materialize out-of-range epilogue endpoint");
+                check(backend.epilogue_attempts==expected_attempts,"prefix cut falls back before epilogue endpoint");
+                execute_graph(ctx);
+            }
+            else if(mode==11||mode==12){execute_graph_segment(ctx,0,11);execute_graph_segment(ctx,11,18);}
+            else if(mode==13)execute_graph_segment(ctx,0,18);
+            else execute_graph(ctx,mode==19?17:-1);
+            check(!ctx.execution_failed,"projection epilogue lifecycle execution succeeds");
+            bool eligible=mode==0||mode==1||mode==2||mode==5||mode==8||mode==13||mode==14||mode==16||mode==17||mode==21||mode==22||mode==23||mode==25||mode==26||mode==27||(mode==10&&pass>0);
+            eligible &= rows==1;expected_attempts+=eligible;expected_fused+=eligible&&!backend.reject_epilogue;
+            check(backend.epilogue_attempts==expected_attempts,"epilogue capability, exposure, segment, shape and allocation gates");
+            check(backend.epilogue_calls==expected_fused,"epilogue success or untouched fallback");
+            for(int r=0;r<rows;++r)for(int side=0;side<2;++side)for(int n=0;n<(side?2:3);++n) {
+                float value=0.f;const auto& weight=side?w1:w0;
+                for(int k=0;k<4;++k)value+=x[r*4+k]*(mode==14?1.f:2.f)*weight[n*4+k];
+                value*=factors[side?2:0];
+                value=(side?1.f:value)/(1.f+std::exp(-value))*factors[side?3:1]*2.f;
+                check(std::fabs(g.runtime.tensors[side?17:16].ptr<float>()[r*(side?2:3)+n]-value)<1e-5f,
+                    "early endpoint or original chain observes fresh scalar factors and inputs");
+            }
+            if(eligible&&!backend.reject_epilogue)for(int id:{3,5,10,12})
+                check(!g.runtime.tensors[id].data,"successful epilogue does not allocate omitted intermediates");
+        }
+    }
+    std::printf("Projection epilogue lifecycle: 28 modes x3 passes; fresh factors, exposure, borrowed input, dynamic rows, rejection and split execution\n");
+}
+
 class InjectRmsCPU : public CPUBackend {
 public:
     bool enabled = true, reject = false;
@@ -1144,6 +1255,7 @@ int main() {
     test_interleaved_segment_frames();
     test_hc_up_lifecycle();
     test_projection_pair_lifecycle();
+    test_projection_epilogue_lifecycle();
     test_mul_activation_lifecycle();
     test_mul_activation_scale_lifecycle();
     {

@@ -97,6 +97,11 @@ struct ExecContext {
     std::vector<std::vector<uint32_t>> mul_activation_release_queue;
     // Optional early materialization of pure projections sharing one input.
     std::vector<int32_t> matmul_pair_consumers;
+    struct ProjectionEpiloguePlan {
+        int32_t end = -1, activation = -1;
+        uint32_t input_scale = UINT32_MAX, output_scale = UINT32_MAX;
+    };
+    std::vector<ProjectionEpiloguePlan> projection_epilogues;
     // Runtime-only adjacent gate fusion plan. Serialized graph/IDs unchanged.
     std::vector<int32_t> sigmoid_gr_reduce_producers;
     std::vector<std::vector<const Tensor*>> sigmoid_gr_reduce_inputs;

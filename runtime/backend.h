@@ -15,6 +15,13 @@ struct GraphNode;
 struct Graph;
 struct ExecContext;
 
+// Pointwise epilogue applied after an FP32 projection result is rounded.
+struct MatmulPointwiseEpilogue {
+    OpType activation;
+    float input_scale = 1.f;
+    float output_scale = 1.f;
+};
+
 // ---------------------------------------------------------------------------
 // mollm — Backend abstraction
 //
@@ -179,6 +186,12 @@ public:
     virtual bool supports_matmul_pair_fusion() const { return false; }
     virtual bool dispatch_matmul_pair(const GraphNode&, const GraphNode&,
         const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
+        Tensor*, Tensor*, ThreadPool*) { return false; }
+    // Optional scalar/activation epilogues; false leaves both outputs untouched.
+    virtual bool supports_matmul_pair_epilogue_fusion() const { return false; }
+    virtual bool dispatch_matmul_pair_epilogue(const GraphNode&, const GraphNode&,
+        const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
+        const MatmulPointwiseEpilogue&, const MatmulPointwiseEpilogue&,
         Tensor*, Tensor*, ThreadPool*) { return false; }
     // Optional adjacent HC up -> sigmoid -> reduce. Inputs are normalized
     // carry, low-rank activation, up weight. False must leave graph tensors

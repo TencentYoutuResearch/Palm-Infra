@@ -149,6 +149,51 @@ static std::vector<int32_t> projection_pairs(const Graph& graph,
     return pairs;
 }
 
+// Only cross constant metadata: every omitted value has one consumer and is
+// unexposed. Keep original IDs and release queues even when outputs arrive early.
+static std::vector<ExecContext::ProjectionEpiloguePlan> projection_epilogues(
+        const Graph& graph,const std::vector<size_t>& consumers,
+        const std::vector<int32_t>& reduce,const std::vector<int32_t>& pointwise) {
+    const auto& nodes=graph.nodes;
+    std::vector<ExecContext::ProjectionEpiloguePlan> plans(nodes.size());
+    auto private_value=[&](const GraphNode& n) {
+        return n.id<consumers.size() && consumers[n.id]==1 &&
+            std::find(graph.graph_outputs.begin(),graph.graph_outputs.end(),n.id)==graph.graph_outputs.end();
+    };
+    auto same_shape=[](const GraphNode& a,const GraphNode& b) {
+        for(int d=0;d<4;++d)if(a.out_shape[d]!=b.out_shape[d] ||
+            a.dim_expr[d].kind!=b.dim_expr[d].kind || a.dim_expr[d].coeff!=b.dim_expr[d].coeff)return false;
+        return a.out_prec==Precision::FP32 && b.out_prec==Precision::FP32;
+    };
+    auto scalar=[&](const GraphNode& mul,uint32_t value) {
+        if(mul.op_type!=OpType::MUL || mul.inputs.size()!=2)return UINT32_MAX;
+        const int slot=mul.inputs[0]==value?1:mul.inputs[1]==value?0:-1;
+        if(slot<0)return UINT32_MAX;
+        const uint32_t id=mul.inputs[slot];
+        auto it=std::find_if(nodes.begin(),nodes.end(),[&](const GraphNode& n){return n.id==id;});
+        if(it==nodes.end() || it->op_type!=OpType::CONSTANT || it->out_prec!=Precision::FP32)return UINT32_MAX;
+        for(int d=0;d<4;++d)if(it->out_shape[d]!=1 || it->dim_expr[d].kind!=DIM_CONST)return UINT32_MAX;
+        return id;
+    };
+    for(size_t p=0;p<nodes.size();++p) {
+        if(nodes[p].op_type!=OpType::MATMUL || !private_value(nodes[p]))continue;
+        size_t m=p+1;while(m<nodes.size() && nodes[m].op_type==OpType::CONSTANT)++m;
+        if(m+1>=nodes.size() || !same_shape(nodes[p],nodes[m]) || !private_value(nodes[m]))continue;
+        const uint32_t pre=scalar(nodes[m],nodes[p].id);if(pre==UINT32_MAX)continue;
+        const size_t a=m+1;const auto& act=nodes[a];
+        if((act.op_type!=OpType::SILU && act.op_type!=OpType::SIGMOID && act.op_type!=OpType::SIGMOID_EXACT) ||
+           act.inputs.size()!=1 || act.inputs[0]!=nodes[m].id || !same_shape(nodes[m],act) ||
+           (a+1<reduce.size() && reduce[a+1]==int32_t(a)))continue;
+        auto& plan=plans[p];plan.end=a;plan.activation=a;plan.input_scale=pre;
+        size_t end=a+1;while(end<nodes.size() && nodes[end].op_type==OpType::CONSTANT)++end;
+        if(end==nodes.size() || !private_value(act) || !same_shape(act,nodes[end]) ||
+           (end+1<pointwise.size() && pointwise[end+1]==int32_t(end)))continue;
+        const uint32_t post=scalar(nodes[end],act.id);if(post==UINT32_MAX)continue;
+        plan.end=end;plan.output_scale=post;
+    }
+    return plans;
+}
+
 void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     auto& nodes = ctx.graph->nodes;
     const size_t N = nodes.size();
@@ -242,6 +287,10 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     ctx.matmul_pair_consumers.clear();
     if(ctx.backend && ctx.backend->supports_matmul_pair_fusion())
         ctx.matmul_pair_consumers=projection_pairs(*ctx.graph,ctx.hc_up_reduce_consumers);
+    ctx.projection_epilogues.clear();
+    if(ctx.backend && ctx.backend->supports_matmul_pair_epilogue_fusion())
+        ctx.projection_epilogues=projection_epilogues(*ctx.graph,consumers,
+            ctx.sigmoid_gr_reduce_producers,ctx.mul_activation_producers);
     ctx.gr_inject_rms_producers.assign(N, -1);
     ctx.gr_inject_rms_consumers.assign(N, -1);
     ctx.gr_inject_rms_inputs.assign(N, {});
@@ -596,6 +645,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         !ctx.profile_enabled && !ctx.emulate_bf16_activations &&
         !mollm_trace::enabled() && !getenv("MOLLM_DUMP_NODES") &&
         ctx.matmul_pair_consumers.size()==nodes.size();
+    const bool paired_epilogue_enabled=matmul_pair_enabled &&
+        ctx.backend->supports_matmul_pair_epilogue_fusion() && ctx.projection_epilogues.size()==nodes.size();
     std::vector<uint8_t> paired_done(matmul_pair_enabled?nodes.size():0,0);
     int32_t pending_up=-1;
     const bool inject_rms_enabled = ctx.backend->supports_gr_inject_rms_fusion() &&
@@ -773,17 +824,69 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // collect inputs before allocation so zero-copy views can avoid
         // acquiring a buffer they will immediately overwrite with borrowed data.
         const std::vector<const Tensor*>& inputs = ctx.resolved_inputs[i];
+        if(paired_epilogue_enabled && !paired_done[i] &&
+           inputs.size()==2 && inputs[0] && inputs[0]->shape[1]==1 &&
+           inputs[0]->shape[2]==1 && inputs[0]->shape[3]==1) {
+            const int32_t partner=ctx.matmul_pair_consumers[i];
+            if(partner>=0 && within_segment(partner)) {
+                const auto& first=ctx.projection_epilogues[i];
+                const auto& second=ctx.projection_epilogues[partner];
+                if(first.end>=0 && second.end>=0 && within_segment(first.end) && within_segment(second.end)) {
+                    MatmulPointwiseEpilogue epilogues[2]{};
+                    const ExecContext::ProjectionEpiloguePlan* plans[]={&first,&second};
+                    bool ready=true;
+                    for(int j=0;j<2;++j) {
+                        const auto& plan=*plans[j];auto& e=epilogues[j];
+                        e.activation=nodes[plan.activation].op_type;
+                        auto read=[&](uint32_t id,float& value) {
+                            if(id==UINT32_MAX){value=1.f;return true;}
+                            const auto& t=tensors[id];
+                            if(!t.data || t.prec!=Precision::FP32 || t.nelements()!=1)return false;
+                            std::memcpy(&value,t.data,sizeof(value));return std::isfinite(value);
+                        };
+                        ready &= read(plan.input_scale,e.input_scale) && read(plan.output_scale,e.output_scale);
+                    }
+                    Tensor* outputs[]={&tensors[nodes[first.end].id],&tensors[nodes[second.end].id]};
+                    bool fresh[2]{};
+                    for(int j=0;ready && j<2;++j) {
+                        auto& t=*outputs[j];const auto& def=nodes[plans[j]->end];
+                        for(int d=0;d<4;++d)t.shape[d]=eval_dim(def.dim_expr[d],def.out_shape[d],seq_val,ctx.runtime_batch);
+                        t.prec=def.out_prec;t.compute_strides();
+                        if(!t.data) {
+                            ready=t.nbytes()>0 && ctx.backend->alloc_output(t,t.nbytes(),pool);
+                            fresh[j]=ready;
+                        }
+                    }
+                    const bool fused=ready && ctx.backend->dispatch_matmul_pair_epilogue(node,nodes[partner],
+                        inputs,ctx.resolved_inputs[partner],epilogues[0],epilogues[1],outputs[0],outputs[1],ctx.thread_pool);
+                    if(fused) {
+                        for(auto range:{std::pair<size_t,size_t>{i,size_t(first.end)},
+                                        std::pair<size_t,size_t>{size_t(partner),size_t(second.end)}})
+                            for(size_t n=range.first;n<=range.second;++n)
+                                if(nodes[n].op_type!=OpType::CONSTANT)paired_done[n]=1;
+                    } else {
+                        for(int j=0;j<2;++j)if(fresh[j]) {
+                            auto& t=*outputs[j];ctx.backend->free_output(t,pool);
+                            t.data=nullptr;t.device={};t.mem_type=MemoryType::NONE;
+                            t.owner_id=0;t.storage_id=0;
+                        }
+                    }
+                    if(ctx.backend->dispatch_failed()){ctx.execution_failed=true;return;}
+                }
+            }
+        }
+        const bool projection_done=matmul_pair_enabled && paired_done[i];
         const bool fused_consumer = pending_sigmoid >= 0 &&
             i == static_cast<size_t>(pending_sigmoid) + 1;
         const bool hc_up_consumer=pending_up>=0&&ctx.hc_up_reduce_producers[i]==pending_up;
-        const bool defer_up=hc_up_enabled&&ctx.hc_up_reduce_consumers[i]>=0&&
+        const bool defer_up=!projection_done&&hc_up_enabled&&ctx.hc_up_reduce_consumers[i]>=0&&
             within_segment(ctx.hc_up_reduce_consumers[i])&&
             out.shape[1]>=ctx.backend->hc_up_reduce_min_rows()&&out.shape[1]<=ctx.backend->hc_up_reduce_max_rows();
-        const bool defer_sigmoid = (pending_up>=0&&i==size_t(pending_up)+1)||
+        const bool defer_sigmoid = !projection_done && ((pending_up>=0&&i==size_t(pending_up)+1)||
             (gate_fusion_enabled && i + 1 < nodes.size() &&
             within_segment(int(i + 1)) &&
             ctx.sigmoid_gr_reduce_producers[i + 1] == static_cast<int32_t>(i) &&
-            out.shape[1] >= ctx.backend->fusion_min_rows(OpType::SIGMOID));
+            out.shape[1] >= ctx.backend->fusion_min_rows(OpType::SIGMOID)));
         const bool mul_activation_consumer=pending_mul>=0 &&
             ctx.mul_activation_producers[i]==pending_mul;
         size_t scaled_consumer=i+1;
@@ -791,7 +894,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             while(scaled_consumer<nodes.size() && nodes[scaled_consumer].op_type==OpType::CONSTANT)++scaled_consumer;
         const bool defer_mul_activation=mul_activation_consumer && node.op_type!=OpType::MUL &&
             scaled_consumer<nodes.size() && within_segment(int(scaled_consumer)) && ctx.mul_activation_producers[scaled_consumer]==pending_mul;
-        const bool defer_mul=mul_activation_enabled && i+1<nodes.size() &&
+        const bool defer_mul=!projection_done && mul_activation_enabled && i+1<nodes.size() &&
             within_segment(int(i+1)) && ctx.mul_activation_producers[i+1]==int32_t(i) &&
             out.shape[1]>=ctx.backend->fusion_min_rows(OpType::MUL);
         const bool inject_rms_consumer = pending_inject >= 0 &&
@@ -870,7 +973,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         }
 
         // allocate output if needed
-        if (out.data == nullptr && !defer_sigmoid && !defer_up && !defer_mul && !defer_mul_activation) {
+        if (out.data == nullptr && !projection_done && !defer_sigmoid && !defer_up && !defer_mul && !defer_mul_activation) {
             size_t nbytes = out.nbytes();
             bool needs_allocation = true;
             if (node.op_type == OpType::PERMUTE || node.op_type == OpType::SLICE) {

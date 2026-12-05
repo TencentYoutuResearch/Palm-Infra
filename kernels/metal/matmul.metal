@@ -2220,11 +2220,11 @@ kernel void gemv_w8_small_m_f32a_i8b_f32c(
 constant int FC_GEMV_W4_NR0 [[function_constant(6)]];
 constant bool FC_GEMV_W4_HAS_NR0 =
     is_function_constant_defined(FC_GEMV_W4_NR0);
-template<int Rows>
+template<int Rows,bool Scaled=false>
 __attribute__((always_inline)) inline void gemv_w4_rows(
     device const float* A,device const uint8_t* B,device float* C,
     device const float* SCALES,constant MatmulW8Params& p,
-    int r0,short runtime_rows,ushort lane) {
+    int r0,short runtime_rows,ushort lane,float alpha=1.f,float beta=1.f) {
     const short NR0 = Rows ? short(Rows) : runtime_rows;
     const short NR0MAX = 8, NW = 32;
     device const float* a = A + p.a_offset;
@@ -2330,8 +2330,14 @@ __attribute__((always_inline)) inline void gemv_w4_rows(
 
     for (short r=0;r<NR0;++r) {
         float tot = simd_sum(sumf[r]);
-        if (lane==0 && r0+r < p.N) C[p.c_offset + r0+r] = apply_activation_at(
-            tot, p.activation, r0+r, p.act_n_begin, p.act_n_len);
+        if(lane==0 && r0+r<p.N) {
+            if constexpr(Scaled) {
+                #pragma clang fp reassociate(off) contract(off)
+                float value=tot*alpha;
+                float activated=fast::divide(p.activation==1?value:1.f,1.f+fast::exp(-value));
+                C[p.c_offset+r0+r]=activated*beta;
+            } else C[p.c_offset+r0+r]=apply_activation_at(tot,p.activation,r0+r,p.act_n_begin,p.act_n_len);
+        }
     }
 }
 kernel void gemv_w4_f32a_i4b_f32c(
@@ -2851,4 +2857,17 @@ kernel void w4_project_sigmoid_reduce(
     if (!lane)
         output[p.up.c_offset+token*p.reduce.out_row_stride+d] =
             round_bf16(result/float(p.reduce.streams));
+}
+
+// Private epilogue tags: 1 = SiLU, 5 = sigmoid; standard activation tag 2 remains GELU.
+kernel void gemv_w4_pair_scaled_activation(
+ device const float* A [[buffer(0)]],device const uint8_t* B0 [[buffer(1)]],device float* C0 [[buffer(2)]],
+ constant MatmulW8Params* params [[buffer(3)]],device const float* S0 [[buffer(4)]],
+ device const uint8_t* B1 [[buffer(5)]],device float* C1 [[buffer(6)]],device const float* S1 [[buffer(7)]],
+ constant float4& scales [[buffer(8)]],uint group [[threadgroup_position_in_grid]],
+ ushort lane [[thread_index_in_simdgroup]],ushort sg [[simdgroup_index_in_threadgroup]],ushort nsg [[simdgroups_per_threadgroup]]) {
+ int row=int(group)*int(nsg)+int(sg);bool second=row>=params[0].N;
+ constant MatmulW8Params& p=second?params[1]:params[0];
+ gemv_w4_rows<1,true>(A,second?B1:B0,second?C1:C0,second?S1:S0,p,
+    row-(second?params[0].N:0),1,lane,second?scales.z:scales.x,second?scales.w:scales.y);
 }

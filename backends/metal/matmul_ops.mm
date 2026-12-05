@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cassert>
 #include <climits>
+#include <cmath>
+#include "runtime/backend.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -760,7 +762,8 @@ bool MetalMatmulOps::dispatch(const GraphNode &node,
 
 bool MetalMatmulOps::dispatch_pair(const GraphNode& first,const GraphNode& second,
     const std::vector<const Tensor*>& a,const std::vector<const Tensor*>& b,
-    Tensor* out_a,Tensor* out_b,id<MTLComputeCommandEncoder> enc) const {
+    Tensor* out_a,Tensor* out_b,id<MTLComputeCommandEncoder> enc,
+    const MatmulPointwiseEpilogue* epilogues) const {
   if(first.op_type!=OpType::MATMUL || second.op_type!=OpType::MATMUL ||
      a.size()!=2 || b.size()!=2 || !a[0] || a[0]!=b[0] || !a[1] || !b[1] ||
      !out_a || !out_b)return false;
@@ -793,7 +796,17 @@ bool MetalMatmulOps::dispatch_pair(const GraphNode& first,const GraphNode& secon
     p[j].act_n_begin=args.size()>1?args[1]:0;p[j].act_n_len=args.size()>2?args[2]:-1;
     p[j].group_size=w.group_size;p[j].groups_per_row=w.groups_per_row;
   }
-  auto pipeline=pipelines_->pipeline("gemv_w4_pair");
+  float scales[4]{};
+  if(epilogues)for(int j=0;j<2;++j) {
+    const auto& e=epilogues[j];
+    if(p[j].activation || p[j].act_n_begin || p[j].act_n_len!=-1 ||
+       (e.activation!=OpType::SILU && e.activation!=OpType::SIGMOID &&
+        e.activation!=OpType::SIGMOID_EXACT) ||
+       !std::isfinite(e.input_scale) || !std::isfinite(e.output_scale))return false;
+    p[j].activation=e.activation==OpType::SILU?1:5;
+    scales[j*2]=e.input_scale;scales[j*2+1]=e.output_scale;
+  }
+  auto pipeline=pipelines_->pipeline(epilogues?"gemv_w4_pair_scaled_activation":"gemv_w4_pair");
   const int nsg=std::min(mollm::metal::gemv_w4_nsg_cap(),int(pipeline.maxTotalThreadsPerThreadgroup/32));
   if(!pipeline || nsg<1)return false;
   [enc setComputePipelineState:pipeline];[enc setBuffer:buffer_of(&x) offset:0 atIndex:0];
@@ -803,6 +816,7 @@ bool MetalMatmulOps::dispatch_pair(const GraphNode& first,const GraphNode& secon
     [enc setBuffer:buffer_of(weights[j]) offset:size_t(p[j].N)*(p[j].K/2) atIndex:j?7:4];
   }
   [enc setBytes:p length:sizeof(p) atIndex:3];
+  if(epilogues)[enc setBytes:scales length:sizeof(scales) atIndex:8];
   [enc dispatchThreadgroups:MTLSizeMake((n0+n1+nsg-1)/nsg,1,1)
       threadsPerThreadgroup:MTLSizeMake(32*nsg,1,1)];
   commands_->chunk_graph=true;return true;

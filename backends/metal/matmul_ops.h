@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+struct MatmulPointwiseEpilogue;
 class MetalBufferPool;
 class MetalCommandContext;
 class MetalPipelineCache;
@@ -25,7 +26,8 @@ public:
 
   bool dispatch_pair(const GraphNode&, const GraphNode&,
       const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
-      Tensor*, Tensor*, id<MTLComputeCommandEncoder>) const;
+      Tensor*, Tensor*, id<MTLComputeCommandEncoder>,
+      const MatmulPointwiseEpilogue* epilogues = nullptr) const;
 
   bool dispatch_project_reduce(const GraphNode&, const GraphNode&,
       const std::vector<const Tensor*>&, Tensor*, id<MTLComputeCommandEncoder>) const;
