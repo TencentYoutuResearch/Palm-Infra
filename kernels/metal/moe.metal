@@ -3279,17 +3279,20 @@ inline void moe_route_softmax_scalar(device const float* logits,
 }
 // One SIMD group selects a token's experts. Keep serial weight accumulation
 // and lowest-index ties so routing remains numerically unchanged.
-kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
-    device int* ids [[buffer(1)]], device float* weights [[buffer(2)]],
-    constant MoeRouteParams& p [[buffer(7)]], uint gid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template<bool cache_scores>
+inline void moe_route_softmax_impl(device const float* logits,
+    device int* ids, device float* weights, constant MoeRouteParams& p,
+    uint gid, uint lane) {
     uint token=gid/32;
     if(token>=uint(p.tokens))return;
     device const float* x=logits+token*p.experts;
+    float cached[8];
     float maximum=-INFINITY;
     bool finite=true;
     for(int e=int(lane);e<p.experts;e+=32) {
-        maximum=max(maximum,x[e]);finite=finite && isfinite(x[e]);
+        float value=x[e];
+        if(cache_scores)cached[e/32]=value;
+        maximum=max(maximum,value);finite=finite && isfinite(value);
     }
     // Bound per-thread selection storage; preserve serial non-finite behavior.
     if(p.top_k>32 || simd_any(!finite)) {
@@ -3306,14 +3309,22 @@ kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
     int selected[32],my_expert=0;float my_weight=0;
     for(int rank=0;rank<p.top_k;++rank) {
         float score=-INFINITY;int best=0x7fffffff;
-        for(int e=int(lane);e<p.experts;e+=32) {
-            bool used=false;
-            for(int j=0;j<rank;++j)used|=selected[j]==e;
-            if(!used && (best==0x7fffffff || x[e]>score)){best=e;score=x[e];}
+        if(cache_scores) {
+            for(int j=0;j<8;++j) {
+                int e=int(lane)+j*32;
+                if(e<p.experts && cached[j]>score){best=e;score=cached[j];}
+            }
+        } else {
+            for(int e=int(lane);e<p.experts;e+=32) {
+                bool used=false;
+                for(int j=0;j<rank;++j)used|=selected[j]==e;
+                if(!used && (best==0x7fffffff || x[e]>score)){best=e;score=x[e];}
+            }
         }
         float winner_score=simd_max(score);
         int winner=simd_min(score==winner_score?best:0x7fffffff);
         selected[rank]=winner;
+        if(cache_scores && uint(winner%32)==lane)cached[winner/32]=-INFINITY;
         if(lane==0 || lane==uint(rank)) {
             float weight=exp(winner_score-maximum);
             if(lane==0 && p.normalize)denominator+=weight;
@@ -3329,6 +3340,18 @@ kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
         ids[token*p.top_k+position]=my_expert;
         weights[token*p.top_k+position]=my_weight/denominator*p.scaling;
     }
+}
+kernel void moe_route_softmax_f32(device const float* logits [[buffer(0)]],
+    device int* ids [[buffer(1)]], device float* weights [[buffer(2)]],
+    constant MoeRouteParams& p [[buffer(7)]], uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    moe_route_softmax_impl<false>(logits,ids,weights,p,gid,lane);
+}
+kernel void moe_route_softmax_cached_f32(device const float* logits [[buffer(0)]],
+    device int* ids [[buffer(1)]], device float* weights [[buffer(2)]],
+    constant MoeRouteParams& p [[buffer(7)]], uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    moe_route_softmax_impl<true>(logits,ids,weights,p,gid,lane);
 }
 kernel void moe_gather_rows_f32(device const float* x [[buffer(0)]],device const int* slots [[buffer(1)]],
     device float* out [[buffer(2)]],constant MoeFfnParams& p [[buffer(7)]],uint i [[thread_position_in_grid]]) {

@@ -196,7 +196,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
     MoeRouteParams route{};route.tokens=tokens;route.experts=experts;route.top_k=top;
     route.normalize=arg(6,1);route.scaling=farg(0,1);route.sort_by_expert=resident!=nullptr;
     // One 32-lane SIMD group per token, four tokens per threadgroup.
-    launch("moe_route_softmax_f32",{&logits,&ids,&weights},&route,sizeof(route),tokens*32);
+    launch(experts<=256?"moe_route_softmax_cached_f32":"moe_route_softmax_f32",{&logits,&ids,&weights},&route,sizeof(route),tokens*32);
     MoeFfnParams p{};p.rows=tokens;p.hidden=hidden;p.intermediate=inter;p.top_k=top;
     p.x_row_stride=in[0]->stride[1]/4;p.out_row_stride=out.stride[1]/4;
     Tensor shared_down,shared_scale;

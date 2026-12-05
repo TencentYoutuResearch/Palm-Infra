@@ -50,12 +50,15 @@ int main() {@autoreleasepool {
             [libraries[v] newFunctionWithName:v?@"moe_route_softmax_f32":@"reference_route"] error:&error];
         if(!pipelines[v]){NSLog(@"%@",error);return 1;}
     }
+    auto cached=[device newComputePipelineStateWithFunction:
+        [libraries[1] newFunctionWithName:@"moe_route_softmax_cached_f32"] error:&error];
+    if(!cached){NSLog(@"%@",error);return 1;}
     id<MTLCommandQueue> queue=[device newCommandQueue];
     int cases=0;
-    for(int experts:{1,7,31,32,33,128,256,257,1024})
+    for(int experts:{1,7,31,32,33,128,255,256,257,1024})
     for(int tokens:{1,3,32})
     for(int top:{1,4,8,32,33})if(top<=experts)
-    for(int normalize:{0,1})for(int sorted:{0,1})for(int mode=0;mode<7;++mode) {@autoreleasepool {
+    for(int normalize:{0,1})for(int sorted:{0,1})for(int mode=0;mode<8;++mode) {@autoreleasepool {
         MoeRouteParams p{tokens,experts,top,normalize,0.73f,sorted};
         auto x=[device newBufferWithLength:tokens*experts*4 options:MTLResourceStorageModeShared];
         float* logits=(float*)x.contents;
@@ -66,12 +69,15 @@ int main() {@autoreleasepool {
         if(mode==4)logits[experts/2]=-INFINITY;
         if(mode==5)for(int i=0;i<tokens*experts;++i)logits[i]=i%2?-0.0f:0.0f;
         if(mode==6)for(int i=0;i<tokens*experts;++i)logits[i]=-INFINITY;
+        // Exhaust one lane's cached candidates before choosing other lanes.
+        if(mode==7)for(int i=0;i<tokens*experts;++i)
+            logits[i]=(i%experts)%32==0?1000.0f-float((i%experts)/32):float(i%5-2);
         id<MTLBuffer> ids[2],weights[2];
         for(int v=0;v<2;++v) {
             ids[v]=[device newBufferWithLength:tokens*top*4 options:MTLResourceStorageModeShared];
             weights[v]=[device newBufferWithLength:tokens*top*4 options:MTLResourceStorageModeShared];
             auto command=[queue commandBuffer];auto encoder=[command computeCommandEncoder];
-            [encoder setComputePipelineState:pipelines[v]];
+            [encoder setComputePipelineState:v && experts<=256?cached:pipelines[v]];
             [encoder setBuffer:x offset:0 atIndex:0];
             [encoder setBuffer:ids[v] offset:0 atIndex:1];
             [encoder setBuffer:weights[v] offset:0 atIndex:2];
