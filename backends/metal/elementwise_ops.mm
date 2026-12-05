@@ -38,7 +38,7 @@ MetalElementwiseOps::MetalElementwiseOps(MetalPipelineCache* pipelines)
     : pipelines_(pipelines) {}
 
 bool MetalElementwiseOps::dispatch_binary(const std::vector<const Tensor*>& inputs,
-    Tensor* output,id<MTLComputeCommandEncoder> encoder,const char* kernel,int activation) const {
+    Tensor* output,id<MTLComputeCommandEncoder> encoder,const char* kernel,int activation,const Tensor* scale) const {
     const Tensor& left = *inputs[0];
     const Tensor& right = *inputs[1];
     EwiseParams params{};
@@ -82,12 +82,13 @@ bool MetalElementwiseOps::dispatch_binary(const std::vector<const Tensor*>& inpu
     [encoder setBuffer:buffer_of(output) offset:0 atIndex:2];
     [encoder setBytes:&params length:sizeof(params) atIndex:3];
     if(activation>=0)[encoder setBytes:&activation length:sizeof(activation) atIndex:4];
+    if(scale)[encoder setBuffer:buffer_of(scale) offset:scale->device.offset atIndex:5];
     dispatch_1d(encoder, pipeline, params.n);
     return true;
 }
 
 bool MetalElementwiseOps::dispatch_mul_activation(const GraphNode& activation,
-    const std::vector<const Tensor*>& inputs,Tensor* output,id<MTLComputeCommandEncoder> encoder) const {
+    const std::vector<const Tensor*>& inputs,Tensor* output,id<MTLComputeCommandEncoder> encoder,const Tensor* scale) const {
     if((activation.op_type!=OpType::SILU && activation.op_type!=OpType::SIGMOID &&
         activation.op_type!=OpType::SIGMOID_EXACT) || inputs.size()!=2 || !inputs[0] || !inputs[1] ||
         !output || output->prec!=Precision::FP32 || !output->device.buffer || !output->is_contiguous())return false;
@@ -95,7 +96,10 @@ bool MetalElementwiseOps::dispatch_mul_activation(const GraphNode& activation,
         if(x->prec!=Precision::FP32 || !x->device.buffer || x->device.buffer==output->device.buffer)return false;
         for(int d=0;d<4;++d)if(x->shape[d]!=1 && x->shape[d]!=output->shape[d])return false;
     }
-    return dispatch_binary(inputs,output,encoder,"mul_activation_f32",activation.op_type==OpType::SILU?1:0);
+    if(scale && (scale->prec!=Precision::FP32 || scale->nelements()!=1 ||
+        !scale->device.buffer || scale->device.buffer==output->device.buffer))return false;
+    return dispatch_binary(inputs,output,encoder,scale?"mul_activation_scale_f32":"mul_activation_f32",
+        activation.op_type==OpType::SILU?1:0,scale);
 }
 
 bool MetalElementwiseOps::dispatch(

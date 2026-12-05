@@ -561,6 +561,15 @@ bool MetalBackend::dispatch_mul_activation(const GraphNode& mul,const GraphNode&
     finish_dispatch("MUL_ACTIVATION",true);return true;
 }
 
+bool MetalBackend::dispatch_mul_activation_scale(const GraphNode& mul,const GraphNode& activation,
+    const std::vector<const Tensor*>& inputs,const Tensor& scale,Tensor* output,ThreadPool*) {
+    if(!available() || !impl_->elementwise_ops || mul.op_type!=OpType::MUL)return false;
+    MetalCommandContext::ScheduleScope scope(impl_->commands.get(),"MUL_ACTIVATION_SCALE");
+    if(!impl_->elementwise_ops->dispatch_mul_activation(activation,inputs,output,
+        impl_->commands->ensure_encoder(),&scale))return false;
+    finish_dispatch("MUL_ACTIVATION_SCALE",true);return true;
+}
+
 bool MetalBackend::dispatch_matmul_pair(const GraphNode& first,const GraphNode& second,
     const std::vector<const Tensor*>& a,const std::vector<const Tensor*>& b,
     Tensor* out_a,Tensor* out_b,ThreadPool*) {

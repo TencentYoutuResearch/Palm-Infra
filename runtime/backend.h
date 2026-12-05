@@ -167,6 +167,10 @@ public:
     virtual bool supports_prefix_fusion(OpType) const { return false; }
     // Optional adjacent MUL -> SiLU/Sigmoid, with an unexposed single-use
     // intermediate. Inputs are the original MUL operands. False is untouched.
+    // Optional extension through a constant scalar MUL. False leaves output untouched.
+    virtual bool supports_mul_activation_scale_fusion() const { return false; }
+    virtual bool dispatch_mul_activation_scale(const GraphNode&,const GraphNode&,
+        const std::vector<const Tensor*>&,const Tensor&,Tensor*,ThreadPool*) { return false; }
     virtual bool supports_mul_activation_fusion() const { return false; }
     virtual bool dispatch_mul_activation(const GraphNode&,const GraphNode&,
         const std::vector<const Tensor*>&,Tensor*,ThreadPool*) { return false; }

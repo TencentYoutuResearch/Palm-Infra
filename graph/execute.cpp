@@ -206,6 +206,25 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
             if(same)ctx.mul_activation_producers[c]=static_cast<int32_t>(c-1);
         }
     }
+    if(ctx.backend && ctx.backend->supports_mul_activation_scale_fusion() && ctx.mul_activation_producers.size()==N) {
+        for(size_t c=1;c+1<N;++c) {
+            if(ctx.mul_activation_producers[c]<0 || nodes[c].op_type==OpType::MUL)continue;
+            size_t end=c+1;while(end<N && nodes[end].op_type==OpType::CONSTANT)++end;
+            if(end==N)continue;
+            const auto& act=nodes[c];const auto& post=nodes[end];
+            if(post.op_type!=OpType::MUL || post.inputs.size()!=2 || post.out_prec!=Precision::FP32 || act.id>=consumers.size() ||
+               consumers[act.id]!=1 || std::find(ctx.graph->graph_outputs.begin(),ctx.graph->graph_outputs.end(),act.id)!=ctx.graph->graph_outputs.end() ||
+               (end+1<N && ctx.mul_activation_producers[end+1]==int32_t(end)))continue;
+            int slot=post.inputs[0]==act.id?1:post.inputs[1]==act.id?0:-1;if(slot<0)continue;
+            auto scalar=std::find_if(nodes.begin(),nodes.end(),[&](const GraphNode& n){return n.id==post.inputs[slot];});
+            if(scalar==nodes.end() || scalar->op_type!=OpType::CONSTANT || scalar->out_prec!=Precision::FP32)continue;
+            bool same=true;
+            for(int d=0;d<4;++d)same &= scalar->out_shape[d]==1 && scalar->dim_expr[d].kind==DIM_CONST &&
+                act.out_shape[d]==post.out_shape[d] && act.dim_expr[d].kind==post.dim_expr[d].kind &&
+                act.dim_expr[d].coeff==post.dim_expr[d].coeff;
+            if(same)ctx.mul_activation_producers[end]=ctx.mul_activation_producers[c];
+        }
+    }
     ctx.hc_up_reduce_producers.assign(N,-1);
     ctx.hc_up_reduce_consumers.assign(N,-1);
     ctx.hc_up_reduce_inputs.assign(N,{});
@@ -400,8 +419,9 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     }
     for(size_t c=1;c<ctx.mul_activation_producers.size();++c) {
         const int32_t p=ctx.mul_activation_producers[c];if(p<0)continue;
-        auto& fused=ctx.mul_activation_release_queue[c];fused=ctx.release_queue[p];
-        fused.insert(fused.end(),ctx.release_queue[c].begin(),ctx.release_queue[c].end());
+        auto& fused=ctx.mul_activation_release_queue[c];
+        for(size_t j=size_t(p);j<=c;++j)
+            fused.insert(fused.end(),ctx.release_queue[j].begin(),ctx.release_queue[j].end());
         std::sort(fused.begin(),fused.end());fused.erase(std::unique(fused.begin(),fused.end()),fused.end());
     }
     for(size_t c=2;c<N;++c){
@@ -766,6 +786,11 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             out.shape[1] >= ctx.backend->fusion_min_rows(OpType::SIGMOID));
         const bool mul_activation_consumer=pending_mul>=0 &&
             ctx.mul_activation_producers[i]==pending_mul;
+        size_t scaled_consumer=i+1;
+        if(mul_activation_consumer && node.op_type!=OpType::MUL)
+            while(scaled_consumer<nodes.size() && nodes[scaled_consumer].op_type==OpType::CONSTANT)++scaled_consumer;
+        const bool defer_mul_activation=mul_activation_consumer && node.op_type!=OpType::MUL &&
+            scaled_consumer<nodes.size() && within_segment(int(scaled_consumer)) && ctx.mul_activation_producers[scaled_consumer]==pending_mul;
         const bool defer_mul=mul_activation_enabled && i+1<nodes.size() &&
             within_segment(int(i+1)) && ctx.mul_activation_producers[i+1]==int32_t(i) &&
             out.shape[1]>=ctx.backend->fusion_min_rows(OpType::MUL);
@@ -845,7 +870,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         }
 
         // allocate output if needed
-        if (out.data == nullptr && !defer_sigmoid && !defer_up && !defer_mul) {
+        if (out.data == nullptr && !defer_sigmoid && !defer_up && !defer_mul && !defer_mul_activation) {
             size_t nbytes = out.nbytes();
             bool needs_allocation = true;
             if (node.op_type == OpType::PERMUTE || node.op_type == OpType::SLICE) {
@@ -901,7 +926,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // liveness bookkeeping as fake compute work.
         const uint64_t trace_start = mollm_trace::now_ns();
         if (static_cast<int>(i) != materialized_moe &&
-            !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_mul && !defer_inject && !defer_moe) {
+            !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_mul && !defer_mul_activation && !defer_inject && !defer_moe) {
             bool delegated = false;
             const int32_t partner=matmul_pair_enabled?ctx.matmul_pair_consumers[i]:-1;
             if(partner>=0 && within_segment(partner) && inputs.size()==2 && inputs[0] &&
@@ -921,15 +946,34 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
                 }
             }
             if(mul_activation_consumer) {
-                delegated=ctx.backend->dispatch_mul_activation(nodes[pending_mul],node,
-                    ctx.resolved_inputs[pending_mul],&out,ctx.thread_pool);
-                if(!delegated && !ctx.backend->dispatch_failed()) {
+                const bool scaled=node.op_type==OpType::MUL;
+                const auto& act=scaled?nodes[size_t(pending_mul)+1]:node;
+                Tensor* activation_out=&out;
+                if(scaled) {
+                    const auto* scale=inputs[node.inputs[0]==act.id?1:0];
+                    delegated=ctx.backend->dispatch_mul_activation_scale(nodes[pending_mul],act,
+                        ctx.resolved_inputs[pending_mul],*scale,&out,ctx.thread_pool);
+                    if(!delegated && !ctx.backend->dispatch_failed()) {
+                        activation_out=&tensors[act.id];
+                        if(!activation_out->data && activation_out->nbytes()>0 &&
+                           !ctx.backend->alloc_output(*activation_out,activation_out->nbytes(),pool)) {
+                            ctx.execution_failed=true;return;
+                        }
+                    }
+                }
+                const bool pair_done=!delegated && !ctx.backend->dispatch_failed() &&
+                    ctx.backend->dispatch_mul_activation(nodes[pending_mul],act,
+                        ctx.resolved_inputs[pending_mul],activation_out,ctx.thread_pool);
+                if(!scaled)delegated=pair_done;
+                if(!delegated && !pair_done && !ctx.backend->dispatch_failed()) {
                     auto& product=tensors[nodes[pending_mul].id];
                     if(!product.data && product.nbytes()>0 &&
                        !ctx.backend->alloc_output(product,product.nbytes(),pool)) {
                         ctx.execution_failed=true;return;
                     }
                     ctx.backend->dispatch(nodes[pending_mul],ctx.resolved_inputs[pending_mul],&product,ctx.thread_pool);
+                    if(scaled && !ctx.backend->dispatch_failed())
+                        ctx.backend->dispatch(act,ctx.resolved_inputs[size_t(pending_mul)+1],activation_out,ctx.thread_pool);
                 }
             }
             if(hc_up_consumer){
@@ -1200,7 +1244,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // Release completed tensors. Classify borrowed views before mutating
         // any producer in this release batch; a producer and its view can have
         // the same last-use node.
-        const auto& rels = reuse_workspace || defer_sigmoid || defer_up || defer_mul || defer_inject || defer_moe ||
+        const auto& rels = reuse_workspace || defer_sigmoid || defer_up || defer_mul || defer_mul_activation || defer_inject || defer_moe ||
             (pending_moe>=0&&!inject_rms_consumer) ? empty_release_batch :
             (hc_up_consumer ? ctx.hc_up_reduce_release_queue[i] :
              inject_rms_consumer&&pending_moe>=0 ? ctx.moe_gr_inject_rms_release_queue[i] :
@@ -1265,7 +1309,7 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         }
 
         if(defer_mul)pending_mul=static_cast<int32_t>(i);
-        else if(mul_activation_consumer)pending_mul=-1;
+        else if(mul_activation_consumer && !defer_mul_activation)pending_mul=-1;
         if (defer_sigmoid) pending_sigmoid = static_cast<int32_t>(i);
         else if (fused_consumer) pending_sigmoid = -1;
         if(defer_up)pending_up=static_cast<int32_t>(i);

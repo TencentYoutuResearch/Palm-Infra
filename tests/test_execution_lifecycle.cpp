@@ -178,6 +178,17 @@ void test_hc_up_lifecycle(){
 class MulActivationCPU : public FusionCPU {
 public:
     bool point_enabled=true,point_reject=false;
+    bool scale_enabled=false,scale_reject=false;int scale_calls=0;
+    bool supports_mul_activation_scale_fusion() const override{return scale_enabled && point_enabled;}
+    bool dispatch_mul_activation_scale(const GraphNode& mul,const GraphNode& act,
+        const std::vector<const Tensor*>& inputs,const Tensor& scale,Tensor* out,ThreadPool* pool) override {
+        if(scale_reject)return false;
+        std::vector<float> data(out->nelements());Tensor tmp=*out;tmp.data=data.data();
+        tmp.mem_type=MemoryType::EXTERNAL;tmp.device={};tmp.owner_id=0;tmp.storage_id=0;
+        if(!dispatch_mul_activation(mul,act,inputs,&tmp,pool))return false;
+        GraphNode post;post.op_type=OpType::MUL;
+        CPUBackend::dispatch(post,{&tmp,&scale},out,pool);++scale_calls;return true;
+    }
     int attempts=0,point_calls=0,mul_calls=0,act_calls=0;
     bool supports_mul_activation_fusion() const override{return point_enabled;}
     void dispatch(const GraphNode& node,const std::vector<const Tensor*>& inputs,
@@ -202,6 +213,68 @@ public:
         CPUBackend::dispatch(activation,{&product},out,pool);++point_calls;return true;
     }
 };
+
+void test_mul_activation_scale_lifecycle() {
+    for(OpType act:{OpType::SILU,OpType::SIGMOID,OpType::SIGMOID_EXACT})for(int mode=0;mode<17;++mode) {
+        Graph g;g.nodes.resize(8);g.runtime.tensors.resize(8);
+        for(int i=0;i<8;++i) {
+            auto& n=g.nodes[i];n.id=i;n.out_prec=Precision::FP32;n.out_shape[0]=(i==1||i==2)?1:5;
+            n.dim_expr[1].kind=(i==1||i==2)?DIM_CONST:DIM_SEQ;
+            g.runtime.tensors[i]=Tensor::create(Precision::FP32,MemoryType::NONE,n.out_shape[0]);
+        }
+        g.nodes[0].op_type=OpType::INPUT;g.nodes[1].op_type=g.nodes[2].op_type=OpType::CONSTANT;
+        g.nodes[3].op_type=OpType::ADD;g.nodes[3].inputs={0,0};
+        g.nodes[4].op_type=OpType::MUL;g.nodes[4].inputs={3,1};
+        g.nodes[5].op_type=act;g.nodes[5].inputs={4};
+        g.nodes[6].op_type=OpType::MUL;g.nodes[6].inputs=mode==7?std::vector<uint32_t>{2,5}:std::vector<uint32_t>{5,2};
+        g.nodes[7].op_type=OpType::ADD;g.nodes[7].inputs={6,6};
+        std::vector<float> x(15);float pre=.25f,post=2.f;
+        g.runtime.tensors[0]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,5,1,1,1,x.data());
+        g.runtime.tensors[1]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&pre);
+        g.runtime.tensors[2]=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&post);
+        g.graph_inputs={0};g.graph_outputs={7};
+        if(mode==4)g.graph_outputs.push_back(5);
+        if(mode==5)g.graph_outputs.push_back(4);
+        if(mode==6){auto n=g.nodes[7];n.id=8;n.inputs={5,5};g.nodes.push_back(n);
+            g.runtime.tensors.push_back(Tensor::create(Precision::FP32,MemoryType::NONE,5));g.graph_outputs.push_back(8);}
+        if(mode==14||mode==15) {
+            GraphNode constant=g.nodes[2];constant.id=8;g.nodes.insert(g.nodes.begin()+6,constant);
+            g.nodes[7].inputs={5,8};
+            g.runtime.tensors.push_back(Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1,1,1,1,&post));
+        }
+        if(mode==16) {
+            g.nodes[7].op_type=OpType::SILU;g.nodes[7].inputs={6};
+            auto n=g.nodes[6];n.id=8;n.op_type=OpType::ADD;n.inputs={7,7};g.nodes.push_back(n);
+            g.runtime.tensors.push_back(Tensor::create(Precision::FP32,MemoryType::NONE,5));g.graph_outputs={8};
+        }
+        MulActivationCPU backend;backend.enabled=false;backend.minimum_rows=1;backend.prefix_fusion=true;
+        backend.scale_enabled=mode!=3;backend.scale_reject=mode==1;backend.point_reject=mode==2;
+        BufferPool pool;ExecContext ctx;ctx.graph=&g;ctx.backend=&backend;ctx.pool=&pool;
+        ctx.segment_fusions_enabled=true;ctx.reuse_same_shape_workspace=mode==11;
+        ctx.profile_enabled=mode==10;
+        prepare_execution(ctx);
+        for(int pass=0;pass<3;++pass) {
+            const int rows=mode==11&&pass==1?3:1;ctx.runtime_seq_len=rows;
+            for(int j=0;j<15;++j)x[j]=float(j+pass+1)*.125f;inject_runtime_shapes(ctx);
+            if(mode==8){execute_graph_segment(ctx,0,5);execute_graph_segment(ctx,5,g.nodes.size());}
+            else if(mode==9){execute_graph_segment(ctx,0,6);execute_graph_segment(ctx,6,g.nodes.size());}
+            else if(mode==15){execute_graph_segment(ctx,0,7);execute_graph_segment(ctx,7,g.nodes.size());}
+            else execute_graph(ctx,mode==12?5:mode==13?4:-1);
+            check(!ctx.execution_failed,"scaled activation lifecycle execution succeeds");
+            const int out=mode==12?5:mode==13?4:mode==16?8:7;
+            for(int j=0;j<rows*5;++j) {
+                float product=(x[j]*2.f)*pre;
+                float activated=(act==OpType::SILU?product:1.f)/(1.f+std::exp(-product));
+                float expected=out==4?product:out==5?activated:activated*post*2.f;
+                if(mode==16){float scaled=activated*post;expected=2.f*scaled/(1.f+std::exp(-scaled));}
+                check(std::fabs(g.runtime.tensors[out].ptr<float>()[j]-expected)<1e-5f,
+                    "scaled activation preserves prefix, segment, fallback and repeated results");
+            }
+            if(mode==0||mode==1||mode==2)check(!g.runtime.tensors[3].data,"scaled activation releases original pooled operands");
+        }
+        check((backend.scale_calls>0)==(mode==0||mode==7||mode==11||mode==14),"scaled activation eligibility and declined dispatch are respected");
+    }
+}
 
 void test_mul_activation_lifecycle() {
     for(OpType activation:{OpType::SILU,OpType::SIGMOID,OpType::SIGMOID_EXACT})
@@ -1072,6 +1145,7 @@ int main() {
     test_hc_up_lifecycle();
     test_projection_pair_lifecycle();
     test_mul_activation_lifecycle();
+    test_mul_activation_scale_lifecycle();
     {
         check(mollm_memory::fits_headroom(100, 60, 40), "memory headroom exact boundary");
         check(!mollm_memory::fits_headroom(100, 61, 40), "memory headroom rejects overshoot");

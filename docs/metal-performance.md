@@ -4,6 +4,37 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Fold scalar output scaling into pointwise activation fusion
+
+The generic executor can extend its existing MUL → SiLU/sigmoid fusion through
+a constant scalar MUL. It requires unexposed, single-use intermediates and
+matching shapes, and may cross constant metadata nodes. CPU/CUDA stay opt-out.
+Prefix and segment boundaries retain the original dispatches; a declined
+three-node dispatch tries the existing pair before materializing the original
+operators. Combined release queues keep pooled and borrowed inputs alive.
+
+Metal uses explicit fast division/exp with local reassociation/contraction
+disabled, preserving the activation's FP32 boundary before output scaling.
+It adds no scratch buffer, weight format/cache or runtime switch. A local
+one-prefill/three-decode diagnostic confirms 320 fusions replacing 320 standalone
+scalar-MUL dispatches. Layout, broadcasting, scalar offsets, output canaries,
+non-scalar rejection and input/output aliases are checked. Lifecycle coverage
+includes repeated/dynamic rows, workspace reuse, exposed/shared intermediates,
+constant metadata, overlapping pairs, segment/prefix cuts and both rejection
+fallbacks. All 107 CTests and extended Metal GPU Validation pass; 384 prototype
+checks are bit-exact, and the 105/467-target loss CSVs are byte-identical.
+
+M5 Pro pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured decode
+**62.335 → 62.940 tok/s (+0.97%)** and
+**58.775 → 60.380 (+2.73%)**. An additional BAAB measured
+**58.745 → 60.225 (+2.52%)**; all 36 generated sequences match.
+Desktop conditions varied considerably, including within-process slowdowns,
+so use roughly **1%** as the conservative local result, not a stable 2.5–2.7%
+claim. Prefill changes were +2.95%, +0.98% and +4.11%, also amid that variability.
+Frozen production host/shader hashes match the tested pair. Source, logs and
+hashes are under `bench-results/metal-mul-activation-scale/`; an initial run
+with zero fusion hits is explicitly marked invalid and excluded.
+
 ## Partially unroll the G32 W4 GEMV loop
 
 The common W4 row helper partially unrolls its G32 loop four times, exposing

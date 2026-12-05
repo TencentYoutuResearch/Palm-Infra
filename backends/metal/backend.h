@@ -37,6 +37,9 @@ public:
         WeightStorageLifetime = WeightStorageLifetime::INDEPENDENT) const override;
     bool set_operator_fallback_policy(OperatorFallbackPolicy) override;
     bool supports_provider_moe(Precision precision) const override { return precision==Precision::NVFP4; }
+    bool supports_mul_activation_scale_fusion() const override { return available(); }
+    bool dispatch_mul_activation_scale(const GraphNode&,const GraphNode&,
+        const std::vector<const Tensor*>&,const Tensor&,Tensor*,ThreadPool*) override;
     bool supports_mul_activation_fusion() const override { return available(); }
     bool dispatch_mul_activation(const GraphNode&,const GraphNode&,
         const std::vector<const Tensor*>&,Tensor*,ThreadPool*) override;

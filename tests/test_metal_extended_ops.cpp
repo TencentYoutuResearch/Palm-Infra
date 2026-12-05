@@ -247,6 +247,21 @@ int main(int argc,char** argv) {
         b.begin_execution();b.begin_graph();bool accepted=b.dispatch_mul_activation(mul,act,{&x,&y},&out,nullptr);b.end_graph();
         check(accepted&&!b.dispatch_failed(),"native MUL activation fusion accepted");
         check(std::memcmp(cc.data,expected.data(),capacity*4)==0,"MUL activation preserves strided/broadcast/output canary bits");
+        Tensor activation_value=dev(b,Precision::FP32,width,rows*heads);
+        activation_value.shape[1]=rows;activation_value.shape[2]=heads;activation_value.compute_strides();
+        run(b,activation,{&product},activation_value);
+        Tensor scale_back=dev(b,Precision::FP32,4),scale=scale_back;
+        scale.shape[0]=1;scale.device.offset=4;scale.data=scale_back.ptr<float>()+1;
+        for(float factor:{.25f,2.f,1.5f,-1.f}) {
+            scale.ptr<float>()[0]=factor;std::fill_n(cc.ptr<float>(),capacity,12345.f);
+            run(b,OpType::MUL,{&activation_value,&scale},out);
+            std::vector<float> scaled_expected(cc.ptr<float>(),cc.ptr<float>()+capacity);
+            std::fill_n(cc.ptr<float>(),capacity,12345.f);
+            b.begin_execution();b.begin_graph();
+            bool scaled=b.dispatch_mul_activation_scale(mul,act,{&x,&y},scale,&out,nullptr);
+            b.end_graph();check(scaled&&!b.dispatch_failed(),"native scaled MUL activation accepted");
+            check(std::memcmp(cc.data,scaled_expected.data(),capacity*4)==0,"scaled activation preserves final rounding and offset canaries");
+        }
         if(activation==OpType::SILU&&layout==0) {
             std::fill_n(cc.ptr<float>(),capacity,12345.f);
             Tensor incompatible=x;incompatible.shape[0]=width+1;
@@ -254,6 +269,8 @@ int main(int argc,char** argv) {
             b.begin_execution();b.begin_graph();
             check(!b.dispatch_mul_activation(mul,act,{&incompatible,&y},&out,nullptr),"incompatible broadcast rejects fusion");
             check(!b.dispatch_mul_activation(mul,act,{&x,&y},&alias,nullptr),"input/output alias rejects fusion");
+            check(!b.dispatch_mul_activation_scale(mul,act,{&x,&y},scale_back,&out,nullptr),"non-scalar post factor rejects fusion");
+            check(!b.dispatch_mul_activation_scale(mul,act,{&x,&y},scale,&alias,nullptr),"scaled activation alias rejects fusion");
             b.end_graph();check(std::all_of(cc.ptr<float>(),cc.ptr<float>()+capacity,[](float v){return v==12345.f;}),"rejected pointwise fusion leaves output untouched");
         }
     }
