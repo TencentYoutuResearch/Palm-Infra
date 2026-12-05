@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
         if (!library) fail("could not load metallib");
 
         if(check_only) {
-            const Case tails[]={{"one",1,256},{"odd",3,256},{"tail",7,2048},{"tail",33,2048}};
+            const Case tails[]={{"one",1,256},{"odd",3,256},{"tail",7,2048},{"tail",33,2048},{"unroll_tail",7,768},{"unroll_tail",33,1280}};
             for(int tile:{1,2,4,8}) {
                 MTLFunctionConstantValues* values=[[MTLFunctionConstantValues alloc] init];
                 [values setConstantValue:&tile type:MTLDataTypeInt atIndex:6];

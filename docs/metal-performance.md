@@ -4,6 +4,28 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Partially unroll the G32 W4 GEMV loop
+
+The common W4 row helper partially unrolls its G32 loop four times, exposing
+independent loads while preserving each lane's accumulation order. Ordinary
+and paired projections share this helper. G64/G128 code, row ownership,
+quantization, scales and output boundaries are unchanged. No kernel entry,
+pipeline-cache key, scratch buffer or runtime switch is added.
+
+M5 Pro pp32/tg256, threads4, ctx2048, warmup1/repeat3 ABBA/BAAB measured decode
+**68.615 → 71.525 tok/s (+4.24%)** and
+**68.205 → 70.595 (+3.50%)**. All 24 generated sequences match; 105/467-target
+loss CSVs are byte-identical. Prefill changed +1.39% / +0.32%; these are decode
+results, not a claim of a material prefill improvement.
+
+A matched-flag six-case GPU comparison is bit-exact. Rotating 48 weight layers
+shows geometry-dependent gains and a short-K regression; the full-model
+comparison determines acceptance. The permanent decoded-weight CPU oracle
+expands from 144 to 216 cases, adding K768/K1280 loop remainders across row
+and SIMD-group counts and G32/G64/G128. It passes with GPU Validation, as do
+the extended Metal tests; all 107 CTests pass. Frozen host/shader pairs,
+source and raw logs are under `bench-results/metal-w4-g32-partial-unroll/`.
+
 ## Complete-row NVFP4 selected projection tiles
 
 The existing sixteen-row vector projection kernels can omit repeated row-tail

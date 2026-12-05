@@ -2285,6 +2285,8 @@ __attribute__((always_inline)) inline void gemv_w4_rows(
         // values, avoiding the generic path's division and scalar loads.
         const int group_lane = (int)lane >> 2;
         const int lane_in_group = (int)lane & 3;
+        // Expose independent loads while keeping each lane's accumulation order.
+        #pragma clang loop unroll_count(4)
         for (int g = group_lane; g < gpr; g += 8) {
             const int ke = g * 32 + lane_in_group * 8;
             const int kb = g * 16 + lane_in_group * 4;
