@@ -14,8 +14,7 @@ constexpr int hc_pre_scratch_floats = 25 * hc_partitions;
 cudaError_t launch_hc_pre4(const float* x, const float* weight, const float* scale, const float* bias,
                            int hidden, int iters, float rms_eps, float sink_eps, float* scratch,
                            float* out, cudaStream_t stream, int tokens = 1,
-                           bool carry_pre_mix = false, const float* previous = nullptr,
-                           bool reference_projection = false);
+                           bool carry_pre_mix = false, const float* previous = nullptr);
 cudaError_t launch_hc_head4(const float* x, const float* weight, const float* scale, const float* bias,
                             int hidden, float rms_eps, float hc_eps, float* scratch, float* out,
                             cudaStream_t stream, int tokens = 1);

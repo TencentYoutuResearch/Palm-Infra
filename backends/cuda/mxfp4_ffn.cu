@@ -1,11 +1,8 @@
-#include <math_constants.h>
 #include "backends/cuda/backend_internal.h"
 #include "kernels/cuda/mxfp4.h"
 #include "kernels/cuda/fp8_decode.h"
 #include "kernels/cpu/matmul/matmul_config.h"
 #include "runtime/trace.h"
-#include "kernels/cpu/moe/moe_routing.h"
-#include "graph/graph.h"
 
 namespace {
 bool mxfp4_pair(const ExpertLease& lease, int hidden, int intermediate) {
@@ -122,108 +119,4 @@ HostFfnResult CudaBackend::Impl::run_shared_bf16(const Tensor& x, const Tensor& 
                    report_cuda(completed, "FP8 shared FFN completion")
                ? HostFfnResult::Complete
                : HostFfnResult::Failed;
-}
-
-namespace {
-constexpr int v41_route_count = 6;
-
-__global__ void select_v41_moe_routes(const float* logits, const float* bias, int experts,
-                                      bool normalize, float scale, int* indices, float* weights) {
-    extern __shared__ float scores[];
-    const int row = blockIdx.x;
-    logits += size_t(row) * experts;
-    for (int expert = threadIdx.x; expert < experts; expert += blockDim.x) {
-        const float value = logits[expert];
-        scores[expert] = sqrtf(value > 20.f ? value : log1pf(expf(value)));
-    }
-    __syncthreads();
-    if (threadIdx.x != 0) return;
-    int selected[v41_route_count] = {};
-    float best[v41_route_count];
-    for (int i = 0; i < v41_route_count; ++i) best[i] = -CUDART_INF_F;
-    for (int expert = 0; expert < experts; ++expert) {
-        const float choice = scores[expert] + bias[expert];
-        for (int rank = 0; rank < v41_route_count; ++rank) {
-            if (choice <= best[rank]) continue;
-            for (int shift = v41_route_count - 1; shift > rank; --shift) {
-                best[shift] = best[shift - 1];
-                selected[shift] = selected[shift - 1];
-            }
-            best[rank] = choice;
-            selected[rank] = expert;
-            break;
-        }
-    }
-    for (int i = 0; i < v41_route_count; ++i)
-        best[i] = scores[selected[i]];
-    const float sum = ((best[0] + best[4]) + best[2]) +
-                      ((best[1] + best[5]) + best[3]);
-    for (int i = 0; i < v41_route_count; ++i) {
-        indices[row * v41_route_count + i] = selected[i];
-        weights[row * v41_route_count + i] =
-            (normalize ? best[i] / (sum + 1e-20f) : best[i]) * scale;
-    }
-}
-} // namespace
-
-bool CudaBackend::try_v41_moe_routes(const GraphNode& node,
-                                    const std::vector<const Tensor*>& inputs,
-                                    mollm::detail::MoeRoutingSelection& routes) {
-    using mollm::cuda_backend_detail::device_pointer_const;
-    const int hidden = graph_params::get_i32(node.params, 0, 0);
-    const int experts = graph_params::get_i32(node.params, 1, 0);
-    const int top_k = graph_params::get_i32(node.params, 2, 0);
-    const int bias_index = graph_params::get_i32(node.params, 11, -1);
-    if (!impl_->cublas || hidden <= 0 || experts < top_k || experts > 1024 ||
-        top_k != v41_route_count || graph_params::get_i32(node.params, 5, 0) != 2 ||
-        graph_params::get_i32(node.params, 8, 1) > 1 ||
-        graph_params::get_i32(node.params, 13, -1) >= 0 ||
-        bias_index < 0 || size_t(bias_index) >= inputs.size())
-        return false;
-    const Tensor* x = inputs[0];
-    const Tensor* w = inputs[1];
-    const Tensor* bias = inputs[bias_index];
-    if (!x || !w || !bias || x->prec != Precision::FP32 || w->prec != Precision::FP32 ||
-        bias->prec != Precision::FP32 || x->shape[0] != hidden || w->shape[0] != experts ||
-        w->shape[1] != hidden || bias->nelements() != size_t(experts) ||
-        !x->is_contiguous() || !w->is_contiguous() || !bias->is_contiguous() ||
-        x->shape[1] <= 0 || x->shape[1] > 65535)
-        return false;
-    const auto* device_input = device_pointer_const<float>(*x);
-    const auto* device_router = device_pointer_const<float>(*w);
-    const auto* device_bias = device_pointer_const<float>(*bias);
-    if (!device_input || !device_router || !device_bias)
-        return false;
-
-    const int rows = int(x->shape[1]);
-    const size_t count = size_t(rows) * top_k;
-    auto fail = [&] {
-        impl_->failed = true;
-        return false;
-    };
-    if (!impl_->reserve(impl_->activation, impl_->activation_bytes,
-                        size_t(rows) * experts * sizeof(float) +
-                            count * (sizeof(int) + sizeof(float))))
-        return fail();
-    auto* logits = static_cast<float*>(impl_->activation);
-    auto* weights = logits + size_t(rows) * experts;
-    auto* indices = reinterpret_cast<int*>(weights + count);
-    const float one = 1.f, zero = 0.f;
-    if (!mollm_cuda::report_cublas(cublasSgemm(
-            impl_->cublas, CUBLAS_OP_T, CUBLAS_OP_N, experts, rows, hidden,
-            &one, device_router, hidden, device_input, hidden, &zero, logits, experts), "V4.1 route projection"))
-        return fail();
-    select_v41_moe_routes<<<rows, 128, size_t(experts) * sizeof(float), cudaStreamPerThread>>>(
-        logits, device_bias, experts, graph_params::get_i32(node.params, 6, 1) != 0,
-        graph_params::get_f32(node.params, 0, 1.0f), indices, weights);
-    if (!mollm_cuda::report_cuda(cudaGetLastError(), "V4.1 route selection"))
-        return fail();
-    routes.indices.resize(count);
-    routes.weights.resize(count);
-    if (!mollm_cuda::copy_memory(routes.indices.data(), indices, count * sizeof(int),
-                                 cudaMemcpyDeviceToHost, "V4.1 route indices") ||
-        !mollm_cuda::copy_memory(routes.weights.data(), weights, count * sizeof(float),
-                                 cudaMemcpyDeviceToHost, "V4.1 route weights"))
-        return fail();
-    return true;
 }

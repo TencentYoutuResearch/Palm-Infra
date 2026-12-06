@@ -6,6 +6,7 @@
 #include "kernels/cpu/matmul/gguf_k.h"
 #include "kernels/cpu/moe/moe_routing.h"
 #include "kernels/cpu/models/deepseek_v4_attention.h"
+#include "kernels/cpu/tensor_core.h"
 #include "runtime/expert_provider.h"
 #include "runtime/host_moe_ffn.h"
 #include "runtime/trace.h"
@@ -678,8 +679,7 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                       int hash_table_input,
                       float swiglu_limit,
                       float shared_swiglu_limit,
-                      HostMoeFfn* host_moe_ffn,
-                      const mollm::detail::MoeRoutingSelection* routes) {
+                      HostMoeFfn* host_moe_ffn) {
     if (!validate_inputs(inputs, output, hidden_size, num_experts, top_k,
                          intermediate_size, shared_intermediate_size,
                          has_shared_expert, shared_expert_has_gate)) {
@@ -723,7 +723,8 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
 
     const bool group32_mxfp4 = experts_gate_up.prec == Precision::MXFP4 &&
         uses_group32_expert_activations(shared_gate);
-    g_reference_silu.store(uses_group32_expert_activations(shared_gate),
+    g_reference_silu.store(mollm_tensor_core::reference_arithmetic() &&
+                               uses_group32_expert_activations(shared_gate),
                            std::memory_order_relaxed);
     const auto project_expert = [&](const Tensor& input, const Tensor& weight,
                                     Tensor& result) {
@@ -748,6 +749,48 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
     bool profile = moe_profile_enabled();
     std::chrono::steady_clock::time_point stage_start;
 
+    std::vector<float> router_logits((size_t)seq_len * (size_t)num_experts);
+    Tensor router_b = make_weight_view_2d(router, num_experts, hidden_size);
+    Tensor router_out = make_fp32_tensor(router_logits.data(), num_experts, seq_len);
+    if (profile) stage_start = moe_profile_now();
+    {
+        mollm_trace::ScopedEvent trace_router("compute", "moe.router", trace_layer_args);
+        // Hy4's FP16 router can change expert order when a multi-token
+        // GEMM and a single-token GEMV use different FP16 reduction trees.
+        // Accumulate each token in FP32 so routing is independent of chunk
+        // size and stays close to the checkpoint's original FP32 router.
+        const bool accurate_hy4_router =
+            router_b.prec == Precision::FP16 &&
+            gguf_k_block_bytes(experts_gate_up.prec) != 0;
+        if (accurate_hy4_router) {
+            for (int token = 0; token < seq_len; ++token) {
+                Tensor row_input = make_fp32_tensor(
+                    const_cast<float*>(x_data + (int64_t)token * ldx),
+                    hidden_size, 1);
+                Tensor row_output = make_fp32_tensor(
+                    router_logits.data() + (size_t)token * num_experts,
+                    num_experts, 1);
+                kernel_matmul_fp32(row_input, router_b, row_output,
+                                   thread_pool, Activation::NONE, 0, -1, true);
+            }
+        } else {
+            kernel_matmul_fp32(hidden, router_b, router_out, thread_pool);
+        }
+    }
+    if (profile) moe_profile_add(MoeProfileStage::Router, stage_start);
+
+    std::vector<int> top_idx;
+    std::vector<float> top_w;
+    const float* bias_data = router_bias && router_bias->data
+        ? router_bias->ptr<float>() : nullptr;
+    mollm::detail::MoeRoutingParams routing;
+    routing.num_experts = num_experts;
+    routing.top_k = top_k;
+    routing.score_func = router_score_func;
+    routing.normalize_topk = norm_topk_prob;
+    routing.num_groups = n_group;
+    routing.topk_groups = topk_group;
+    routing.scaling_factor = routed_scaling_factor;
     const bool exact_hash_route =
         token_ids_input >= 0 && hash_table_input >= 0 &&
         static_cast<size_t>(token_ids_input) < inputs.size() &&
@@ -755,80 +798,28 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         inputs[token_ids_input] && inputs[hash_table_input] &&
         inputs[token_ids_input]->prec == Precision::INT32 &&
         inputs[hash_table_input]->prec == Precision::INT32;
-    std::vector<int> top_idx;
-    std::vector<float> top_w;
-    if (routes) {
-        const size_t count = size_t(seq_len) * top_k;
-        if (routes->indices.size() != count || routes->weights.size() != count ||
-            std::any_of(routes->indices.begin(), routes->indices.end(),
-                        [&](int expert) { return expert < 0 || expert >= num_experts; }))
+    if (profile) stage_start = moe_profile_now();
+    {
+        mollm_trace::ScopedEvent trace_topk("compute", "moe.topk", trace_layer_args);
+        bool selected = false;
+        if (exact_hash_route) {
+            selected = mollm::detail::select_moe_hash_routes(
+                router_logits.data(), seq_len,
+                inputs[token_ids_input]->ptr<int32_t>(),
+                inputs[hash_table_input]->ptr<int32_t>(),
+                static_cast<int>(inputs[hash_table_input]->shape[1]),
+                routing, top_idx, top_w);
+        } else {
+            selected = mollm::detail::select_moe_routes(
+                router_logits.data(), seq_len, bias_data, routing,
+                top_idx, top_w);
+        }
+        if (!selected) {
+            std::fprintf(stderr, "MOE: failed to select routed experts\n");
             return false;
-        top_idx = routes->indices;
-        top_w = routes->weights;
-    } else {
-        std::vector<float> router_logits((size_t)seq_len * (size_t)num_experts);
-        Tensor router_b = make_weight_view_2d(router, num_experts, hidden_size);
-        Tensor router_out = make_fp32_tensor(router_logits.data(), num_experts, seq_len);
-        if (profile) stage_start = moe_profile_now();
-        {
-            mollm_trace::ScopedEvent trace_router("compute", "moe.router", trace_layer_args);
-            // Hy4's FP16 router can change expert order when a multi-token
-            // GEMM and a single-token GEMV use different FP16 reduction trees.
-            // Accumulate each token in FP32 so routing is independent of chunk
-            // size and stays close to the checkpoint's original FP32 router.
-            const bool accurate_hy4_router =
-                router_b.prec == Precision::FP16 &&
-                gguf_k_block_bytes(experts_gate_up.prec) != 0;
-            if (accurate_hy4_router) {
-                for (int token = 0; token < seq_len; ++token) {
-                    Tensor row_input = make_fp32_tensor(
-                        const_cast<float*>(x_data + (int64_t)token * ldx),
-                        hidden_size, 1);
-                    Tensor row_output = make_fp32_tensor(
-                        router_logits.data() + (size_t)token * num_experts,
-                        num_experts, 1);
-                    kernel_matmul_fp32(row_input, router_b, row_output,
-                                       thread_pool, Activation::NONE, 0, -1, true);
-                }
-            } else {
-                kernel_matmul_fp32(hidden, router_b, router_out, thread_pool);
-            }
         }
-        if (profile) moe_profile_add(MoeProfileStage::Router, stage_start);
-
-        const float* bias_data = router_bias && router_bias->data
-            ? router_bias->ptr<float>() : nullptr;
-        mollm::detail::MoeRoutingParams routing;
-        routing.num_experts = num_experts;
-        routing.top_k = top_k;
-        routing.score_func = router_score_func;
-        routing.normalize_topk = norm_topk_prob;
-        routing.num_groups = n_group;
-        routing.topk_groups = topk_group;
-        routing.scaling_factor = routed_scaling_factor;
-        if (profile) stage_start = moe_profile_now();
-        {
-            mollm_trace::ScopedEvent trace_topk("compute", "moe.topk", trace_layer_args);
-            bool selected = false;
-            if (exact_hash_route) {
-                selected = mollm::detail::select_moe_hash_routes(
-                    router_logits.data(), seq_len,
-                    inputs[token_ids_input]->ptr<int32_t>(),
-                    inputs[hash_table_input]->ptr<int32_t>(),
-                    static_cast<int>(inputs[hash_table_input]->shape[1]),
-                    routing, top_idx, top_w);
-            } else {
-                selected = mollm::detail::select_moe_routes(
-                    router_logits.data(), seq_len, bias_data, routing,
-                    top_idx, top_w);
-            }
-            if (!selected) {
-                std::fprintf(stderr, "MOE: failed to select routed experts\n");
-                return false;
-            }
-        }
-        if (profile) moe_profile_add(MoeProfileStage::TopK, stage_start);
     }
+    if (profile) moe_profile_add(MoeProfileStage::TopK, stage_start);
 
     std::vector<int> selected_experts;
     bool stream_expert_window = false;

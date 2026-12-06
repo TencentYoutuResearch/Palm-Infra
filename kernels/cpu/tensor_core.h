@@ -3,6 +3,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 // Host model of one NVIDIA tensor-core multiply-accumulate with an FP32
@@ -24,6 +25,20 @@
 //      zero to 24 significant bits.
 // One call consumes the products of one instruction: 16 for BF16, 32 for E4M3.
 namespace mollm_tensor_core {
+
+// Emulating the instruction in software is several times slower than a plain
+// FMA dot product, and the difference it removes is in the last bits. It is
+// therefore off unless MOLLM_V41_REFERENCE_ARITHMETIC is set, which turns on
+// every host path that follows the DeepSeek V4.1 reference operation for
+// operation: this model, and exponentials and RMSNorm taken from the device.
+// Use it to check an operator against the reference, not to serve tokens.
+inline bool reference_arithmetic() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MOLLM_V41_REFERENCE_ARITHMETIC");
+        return value && *value && *value != '0';
+    }();
+    return enabled;
+}
 
 inline int exponent_of(float value) {
     uint32_t bits;

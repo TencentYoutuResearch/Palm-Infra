@@ -27,7 +27,7 @@ bool scalar(const Tensor* t) {
 // find the same device allocation even when reference dispatch clears device.buffer.
 const CudaBackend::Impl::Fp8Weight* CudaBackend::Impl::find_fp8(const Tensor& t, bool grouped) const {
     if (t.prec != Precision::FP8_E4M3 || t.device.offset || !t.data ||
-        (!t.is_fp8_block128 && (!grouped || t.group_size != 32)) || !t.is_contiguous() || t.shape[2] != 1 || t.shape[3] != 1)
+        !t.is_fp8_block128 || !t.is_contiguous() || t.shape[2] != 1 || t.shape[3] != 1)
         return nullptr;
     auto range = fp8_weights.equal_range(t.data);
     for (auto it = range.first; it != range.second; ++it) {
@@ -43,42 +43,12 @@ bool CudaBackend::prepare_fp8_weight(const Tensor& t, bool grouped, bool& handle
     handled = false;
     if (t.prec == Precision::FP8_E4M3 && !t.is_fp8_block128 && t.group_size == 32)
         impl_->reference_arithmetic = true;
-    if (!available() || t.prec != Precision::FP8_E4M3 ||
-        (!t.is_fp8_block128 && (!grouped || t.group_size != 32)) || !t.data ||
+    if (!available() || t.prec != Precision::FP8_E4M3 || !t.is_fp8_block128 || !t.data ||
         !t.e8m0_scales || !t.is_contiguous() || t.device.offset || t.shape[2] != 1 || t.shape[3] != 1 ||
         t.shape[0] <= 0 || t.shape[0] > INT_MAX - 127 || t.shape[1] <= 0 || t.shape[1] > INT_MAX - 127)
         return true;
     if (impl_->find_fp8(t, grouped)) { handled = true; return true; }
     const int n = int(t.shape[0]), k = int(t.shape[1]);
-    if (!t.is_fp8_block128) {
-        const size_t elements = size_t(n) * k;
-        const size_t scales = size_t((n + 31) / 32) * ((k + 31) / 32);
-        void* pack = nullptr;
-        if (!mollm_cuda::malloc_device(&pack, elements * sizeof(uint16_t), "V4.1 grouped BF16 weight"))
-            return false;
-        const auto cleanup = [&] { cudaFree(pack); };
-        if (!impl_->reserve(impl_->activation, impl_->activation_bytes, elements + scales)) {
-            cleanup();
-            return false;
-        }
-        auto* codes = static_cast<uint8_t*>(impl_->activation);
-        if (!mollm_cuda::copy_memory(codes, t.data, elements, cudaMemcpyHostToDevice, "V4.1 grouped FP8 codes") ||
-            !mollm_cuda::copy_memory(codes + elements, t.e8m0_scales, scales,
-                                     cudaMemcpyHostToDevice, "V4.1 grouped FP8 scales") ||
-            !mollm_cuda::report_cuda(mollm_cuda::unpack_grouped_fp8_bf16(
-                codes, codes + elements, n, k, pack, cudaStreamPerThread), "V4.1 grouped BF16 unpack") ||
-            !mollm_cuda::report_cuda(cudaStreamSynchronize(cudaStreamPerThread), "V4.1 grouped BF16 pack")) {
-            cleanup();
-            return false;
-        }
-        auto* device = static_cast<uint8_t*>(pack);
-        impl_->device_allocations.push_back(device);
-        impl_->fp8_weights.emplace(t.data, Impl::Fp8Weight{
-            t.e8m0_scales, n, k, true, false, device, elements * sizeof(uint16_t), 0});
-        impl_->fp8_grouped_bytes += elements * sizeof(uint16_t);
-        handled = true;
-        return true;
-    }
     const void* codes = t.data;
     const void* scales = t.e8m0_scales;
     size_t code_bytes = size_t(n) * k, scale_bytes = size_t((n + 127) / 128) * ((k + 127) / 128);
@@ -287,23 +257,11 @@ bool CudaBackend::try_hc_decode(const GraphNode& node, const std::vector<const T
         auto* scratch = static_cast<float*>(impl_->activation);
         const float norm_eps = graph_params::get_f32(node.params, 0, 1e-6f);
         const float hc_eps = graph_params::get_f32(node.params, 1, 1e-6f);
-        // The reference's FP32 mean uses a fixed extent for the V4.1 Flash residual.
-        const bool reference_projection = pre && carry && h == 5120 && impl_->cublas;
-        if (reference_projection) {
-            const float one = 1.f, zero = 0.f;
-            if (!mollm_cuda::report_cublas(cublasSgemm(
-                    impl_->cublas, CUBLAS_OP_T, CUBLAS_OP_N, projections, tokens, 4 * h,
-                    &one, ptr(1), 4 * h, ptr(0), 4 * h, &zero, scratch,
-                    mollm_cuda::hc_pre_scratch_floats), "V4.1 HC projection")) {
-                impl_->failed = true;
-                return true;
-            }
-        }
         status = head ? mollm_cuda::launch_hc_head4(ptr(0), ptr(1), ptr(2), ptr(3), h,
                                                    norm_eps, hc_eps, scratch, y, nullptr, tokens)
                       : mollm_cuda::launch_hc_pre4(ptr(0), ptr(1), ptr(2), ptr(3), h, iters,
                                                   norm_eps, hc_eps, scratch, y, nullptr, tokens,
-                                                  carry, has_previous ? ptr(4) : nullptr, reference_projection);
+                                                  carry, has_previous ? ptr(4) : nullptr);
     } else {
         if (!matrix(in[0], fp, h, tokens) || !matrix(in[1], fp, 4 * h, tokens) ||
             !matrix(in[2], fp, packed, tokens)) return false;
@@ -456,89 +414,6 @@ bool CudaBackend::try_indexer_decode(const GraphNode& node, const std::vector<co
     return true;
 }
 
-// DeepSeek V4.1 keeps a few linear layers in BF16 (the ratio-1 compressor and
-// the indexer's key and head-weight projections). Its reference runs them as
-// PyTorch BF16 matmuls, that is cuBLAS BF16 GEMMs with FP32 accumulation, and
-// the result differs in the last BF16 bit from an FP16 or FP32 product often
-// enough to change a quantized cache entry. Issue the same GEMM.
-bool CudaBackend::try_bf16_reference_projection(const GraphNode& node,
-                                                const std::vector<const Tensor*>& inputs, Tensor* output) {
-    if (node.op_type != OpType::MATMUL || !impl_->cublas ||
-        impl_->segment_mode != Impl::SegmentMode::NONE || inputs.size() != 2 || !inputs[0] || !inputs[1] ||
-        !output || graph_params::get_i32(node.params, 0, 0) != 0)
-        return false;
-    const auto& weight = *inputs[1];
-    if (weight.prec != Precision::FP32 || !weight.bf16_values || !weight.data || !weight.is_contiguous() ||
-        weight.shape[2] != 1 || weight.shape[3] != 1 ||
-        weight.shape[0] < 1 || weight.shape[0] > INT_MAX || weight.shape[1] < 1 || weight.shape[1] > INT_MAX)
-        return false;
-    const int rows = int(weight.shape[0]), inner = int(weight.shape[1]);
-    const auto tokens = inputs[0]->shape[1];
-    if (tokens < 1 || tokens > 65535 ||
-        !matrix(inputs[0], Precision::FP32, inner, tokens) || !matrix(output, Precision::FP32, rows, tokens))
-        return false;
-    auto fail = [&] { impl_->failed = true; return true; };
-    const size_t weight_elements = size_t(rows) * inner;
-    auto found = impl_->reference_bf16_weights.find(weight.data);
-    if (found == impl_->reference_bf16_weights.end()) {
-        void* copy = nullptr;
-        if (!mollm_cuda::malloc_device(&copy, weight_elements * sizeof(uint16_t), "V4.1 BF16 weight")) return fail();
-        impl_->device_allocations.push_back(copy);
-        if (!impl_->reserve(impl_->activation, impl_->activation_bytes, weight_elements * sizeof(float)) ||
-            !mollm_cuda::copy_memory(impl_->activation, weight.data, weight_elements * sizeof(float),
-                                     cudaMemcpyHostToDevice, "V4.1 BF16 weight upload") ||
-            !mollm_cuda::report_cuda(mollm_cuda::cast_float_to_bf16(
-                static_cast<const float*>(impl_->activation), copy, weight_elements, cudaStreamPerThread),
-                "V4.1 BF16 weight cast") ||
-            !mollm_cuda::report_cuda(cudaStreamSynchronize(cudaStreamPerThread), "V4.1 BF16 weight cast"))
-            return fail();
-        found = impl_->reference_bf16_weights.emplace(weight.data, copy).first;
-    }
-    const size_t input_elements = size_t(inner) * tokens, output_elements = size_t(rows) * tokens;
-    if (!impl_->reserve(impl_->activation, impl_->activation_bytes,
-                        (input_elements + output_elements) * sizeof(uint16_t)))
-        return fail();
-    auto* input = static_cast<uint16_t*>(impl_->activation);
-    auto* result = input + input_elements;
-    const float one = 1.f, zero = 0.f;
-    cublasMath_t old_mode;
-    if (!mollm_cuda::report_cuda(mollm_cuda::cast_float_to_bf16(
-            device_pointer_const<float>(*inputs[0]), input, input_elements, cudaStreamPerThread),
-            "V4.1 BF16 activation cast") ||
-        !mollm_cuda::report_cublas(cublasGetMathMode(impl_->cublas, &old_mode), "read cuBLAS math mode") ||
-        !mollm_cuda::report_cublas(cublasSetMathMode(impl_->cublas,
-            CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION), "set V4.1 BF16 math mode"))
-        return fail();
-    // PyTorch gives cuBLAS a 32 MiB workspace and keeps it for every call, and
-    // cuBLAS chooses its GEMM kernels with that in view: without it this
-    // product differs from PyTorch's once there are enough rows. Install it
-    // once and leave it; handing the workspace back changes the kernels the
-    // later SGEMMs get.
-    constexpr size_t reference_workspace_bytes = size_t(32) << 20;
-    if (!impl_->reference_cublas_workspace) {
-        void* workspace = nullptr;
-        if (!mollm_cuda::malloc_device(&workspace, reference_workspace_bytes, "V4.1 cuBLAS workspace"))
-            return fail();
-        impl_->device_allocations.push_back(workspace);
-        if (!mollm_cuda::report_cublas(cublasSetWorkspace(impl_->cublas, workspace, reference_workspace_bytes),
-                                       "set V4.1 cuBLAS workspace"))
-            return fail();
-        impl_->reference_cublas_workspace = workspace;
-    }
-    // Row-major [rows, inner] weights are a column-major [inner, rows] matrix,
-    // so y = W x is op(A) = transpose, as PyTorch issues it.
-    const auto gemm = cublasGemmEx(impl_->cublas, CUBLAS_OP_T, CUBLAS_OP_N, rows, int(tokens), inner, &one,
-        found->second, CUDA_R_16BF, inner, input, CUDA_R_16BF, inner, &zero, result, CUDA_R_16BF, rows,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    const auto restore = cublasSetMathMode(impl_->cublas, old_mode);
-    if (!mollm_cuda::report_cublas(gemm, "V4.1 BF16 matmul") ||
-        !mollm_cuda::report_cublas(restore, "restore cuBLAS math mode") ||
-        !mollm_cuda::report_cuda(mollm_cuda::widen_grouped_bf16(
-            result, device_pointer<float>(*output), output_elements, cudaStreamPerThread), "V4.1 BF16 widen"))
-        return fail();
-    return true;
-}
-
 // Both projection layouts are immutable backend-owned device allocations.
 bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
                                             const std::vector<const Tensor*>& inputs, Tensor* output) {
@@ -547,14 +422,13 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
         return false;
 
     const auto& weight = *inputs[1];
-    const bool grouped = node.op_type == OpType::DSV4_GROUPED_LINEAR;
-    if (weight.prec != Precision::FP8_E4M3 ||
-        (!weight.is_fp8_block128 && (!grouped || weight.group_size != 32)) || !weight.is_contiguous() ||
+    if (weight.prec != Precision::FP8_E4M3 || !weight.is_fp8_block128 || !weight.is_contiguous() ||
         weight.device.offset || weight.shape[2] != 1 || weight.shape[3] != 1 || weight.shape[0] < 1 ||
         weight.shape[0] > INT_MAX || weight.shape[1] < 1 || weight.shape[1] > INT_MAX)
         return false;
     const int rows = static_cast<int>(weight.shape[0]);
     const int inner = static_cast<int>(weight.shape[1]);
+    const bool grouped = node.op_type == OpType::DSV4_GROUPED_LINEAR;
     const auto* prepared = impl_->find_fp8(weight, grouped);
     if (!prepared) return false;
     const int groups = grouped ? graph_params::get_i32(node.params, 0, 8) : 1;
@@ -566,41 +440,7 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
     const float* x = device_pointer_const<float>(*inputs[0]);
     float* y = device_pointer<float>(*output);
     cudaError_t status;
-    if (!weight.is_fp8_block128) {
-        if (!impl_->cublas || inner % 32 || groups > INT_MAX / inner) return false;
-        const int rank = rows / groups;
-        const int width = groups * inner;
-        const size_t input_elements = size_t(width) * tokens;
-        const size_t output_elements = size_t(rows) * tokens;
-        if (!impl_->reserve(impl_->activation, impl_->activation_bytes,
-                            (input_elements + output_elements) * sizeof(uint16_t))) {
-            impl_->failed = true;
-            return true;
-        }
-        auto* input = static_cast<uint16_t*>(impl_->activation);
-        auto* result = input + input_elements;
-        const float one = 1.f, zero = 0.f;
-        cublasMath_t old_mode;
-        if (!mollm_cuda::report_cuda(mollm_cuda::quantize_grouped_fp8_bf16(
-                 x, input, width, int(tokens), cudaStreamPerThread), "V4.1 grouped activation") ||
-            !mollm_cuda::report_cublas(cublasGetMathMode(impl_->cublas, &old_mode), "read cuBLAS math mode") ||
-            !mollm_cuda::report_cublas(cublasSetMathMode(impl_->cublas,
-                CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION), "set V4.1 grouped math mode")) {
-            impl_->failed = true;
-            return true;
-        }
-        const auto gemm = cublasGemmStridedBatchedEx(impl_->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-            rank, int(tokens), inner, &one, prepared->data, CUDA_R_16BF, inner,
-            static_cast<long long>(rank) * inner, input, CUDA_R_16BF, width, inner, &zero,
-            result, CUDA_R_16BF, rows, rank, groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        const auto restore = cublasSetMathMode(impl_->cublas, old_mode);
-        if (!mollm_cuda::report_cublas(gemm, "V4.1 grouped BF16 matmul") ||
-            !mollm_cuda::report_cublas(restore, "restore cuBLAS math mode")) {
-            impl_->failed = true;
-            return true;
-        }
-        status = mollm_cuda::widen_grouped_bf16(result, y, output_elements, cudaStreamPerThread);
-    } else if (grouped) {
+    if (grouped) {
         const int rank = rows / groups;
         const bool half = prepared->host_half;
         // A non-tile-aligned group in the CPU reference may switch weight views.

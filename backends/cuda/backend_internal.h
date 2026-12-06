@@ -48,9 +48,6 @@ struct CudaBackend::Impl : HostMoeFfn {
     // reference for that model is compared element for element, so shared
     // operators follow its arithmetic order.
     bool reference_arithmetic = false;
-    // Device BF16 copies of projection weights the reference multiplies in BF16.
-    std::unordered_map<const void*, void*> reference_bf16_weights;
-    void* reference_cublas_workspace = nullptr;
     struct Fp8Weight {
         const uint8_t* source_scales;
         int rows, inner;

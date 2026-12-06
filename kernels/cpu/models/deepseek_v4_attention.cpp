@@ -215,6 +215,19 @@ void reset_compressor_state(Tensor& kv_state, Tensor& score_state,
         cache.ptr<float>() + cache.nelements(), 0.0f);
 }
 
+// output += scale * value
+void add_scaled(float* output, const float* value, float scale, int count) {
+    int i = 0;
+#if HAS_NEON
+    const float32x4_t scale4 = vdupq_n_f32(scale);
+    for (; i + 7 < count; i += 8) {
+        vst1q_f32(output + i, vfmaq_f32(vld1q_f32(output + i), vld1q_f32(value + i), scale4));
+        vst1q_f32(output + i + 4, vfmaq_f32(vld1q_f32(output + i + 4), vld1q_f32(value + i + 4), scale4));
+    }
+#endif
+    for (; i < count; ++i) output[i] += scale * value[i];
+}
+
 float dot_product(const float* left, const float* right, int count) {
 #if HAS_NEON
     float32x4_t sum0 = vdupq_n_f32(0.0f);
@@ -248,8 +261,10 @@ std::atomic<Dsv4ExpBatch> g_reference_exp{nullptr};
 void dsv4_set_reference_exp(Dsv4ExpBatch function) { g_reference_exp.store(function); }
 
 void dsv4_reference_exp(float* values, size_t count) {
-    if (const Dsv4ExpBatch function = g_reference_exp.load()) {
-        if (function(values, count)) return;
+    if (mollm_tensor_core::reference_arithmetic()) {
+        if (const Dsv4ExpBatch function = g_reference_exp.load()) {
+            if (function(values, count)) return;
+        }
     }
     for (size_t i = 0; i < count; ++i) values[i] = std::exp(values[i]);
 }
@@ -261,6 +276,7 @@ std::atomic<Dsv4RmsNormBatch> g_reference_rms_norm{nullptr};
 void dsv4_set_reference_rms_norm(Dsv4RmsNormBatch function) { g_reference_rms_norm.store(function); }
 
 bool dsv4_reference_rms_norm(float* values, const float* weight, int rows, int width, float epsilon) {
+    if (!mollm_tensor_core::reference_arithmetic()) return false;
     const Dsv4RmsNormBatch function = g_reference_rms_norm.load();
     return function && function(values, weight, rows, width, epsilon);
 }
@@ -938,6 +954,9 @@ bool kernel_dsv4_sparse_attention(
         //     its reciprocal.
         constexpr int kTile = 64;
         constexpr int kTileArguments = kTile + 1;  // rescale, then one per slot
+        // The tensor-core model and the device exponentials are opt-in; the
+        // default keeps the same structure with FMA dot products.
+        const bool exact = mollm_tensor_core::reference_arithmetic();
         const float negative_infinity = -std::numeric_limits<float>::infinity();
         std::vector<std::vector<const float*>> token_keys(sequence);
         std::vector<size_t> token_offset(sequence + 1, 0);
@@ -980,9 +999,9 @@ bool kernel_dsv4_sparse_attention(
                 for (int slot = 0; slot < kTile; ++slot) {
                     const size_t key = tile * kTile + slot;
                     const float* value = key < keys.size() ? keys[key] : nullptr;
-                    const float score = value
-                        ? mollm_tensor_core::dot(head_query, value, config.head_dim, 16) * scale
-                        : negative_infinity;
+                    const float score = !value ? negative_infinity
+                        : exact ? mollm_tensor_core::dot(head_query, value, config.head_dim, 16) * scale
+                                : dot_product(head_query, value, config.head_dim) * scale;
                     tile_arguments[1 + slot] = score;
                     tile_max = std::max(tile_max, score);
                 }
@@ -1042,6 +1061,11 @@ bool kernel_dsv4_sparse_attention(
                         weights[used++] = mollm_round_to_bf16(probability[slot]);
                     }
                     if (!used) continue;
+                    if (!exact) {
+                        for (int i = 0; i < used; ++i)
+                            add_scaled(head_output, group_values[i], weights[i], config.head_dim);
+                        continue;
+                    }
                     float column[16];
                     for (int dim = 0; dim < config.head_dim; ++dim) {
                         for (int i = 0; i < used; ++i) column[i] = group_values[i][dim];

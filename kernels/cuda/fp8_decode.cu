@@ -1,7 +1,6 @@
 #include "kernels/cuda/fp8_decode.h"
 #include "kernels/cuda/fp8.cuh"
 #include <cuda_fp16.h>
-#include <cuda_bf16.h>
 #include "kernels/cuda/bf16.cuh"
 #if CUDART_VERSION >= 11080
 #include <cuda_fp8.h>
@@ -91,39 +90,6 @@ __device__ float decode_e4m3(uint8_t code) {
     return code & 128 ? -v : v;
 #endif
 }
-__global__ void unpack_grouped_bf16(const uint8_t* codes, const uint8_t* scales,
-                                   int inner, size_t elements, __nv_bfloat16* output) {
-    const size_t row_stride = 1 + (inner - 1) / 32;
-    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < elements;
-         i += size_t(gridDim.x) * blockDim.x) {
-        const size_t row = i / inner;
-        const int col = int(i % inner);
-        const uint8_t exponent = scales[(row / 32) * row_stride + col / 32];
-        output[i] = __float2bfloat16_rn(decode_e4m3(codes[i]) * detail::e8m0(exponent));
-    }
-}
-
-__global__ void quantize_grouped_bf16_input(const float* input, __nv_bfloat16* output,
-                                             size_t elements) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= elements) return;
-    const float value = input[i];
-    const float scale = detail::activation_e8m0_scale(detail::warp_max(fabsf(value)));
-    output[i] = __float2bfloat16_rn(detail::round_e4m3(value / scale) * scale);
-}
-
-template <typename Source>
-__global__ void cast_to_bf16(const Source* input, __nv_bfloat16* output, size_t elements) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < elements) output[i] = __float2bfloat16(float(input[i]));
-}
-
-__global__ void widen_grouped_bf16_output(const __nv_bfloat16* input, float* output,
-                                            size_t elements) {
-    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < elements) output[i] = __bfloat162float(input[i]);
-}
-
 __global__ void unpack_grouped_half(const uint8_t* codes, const uint8_t* scales, int rows,
                                     int k, size_t elements, __half* packed) {
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < elements;
@@ -171,41 +137,6 @@ __global__ void grouped_fp8(const float* x, const uint8_t* weights, const uint8_
     if (!lane) y[row] = sum;
 }
 } // namespace
-
-cudaError_t unpack_grouped_fp8_bf16(const uint8_t* codes, const uint8_t* scales,
-                                   int rows, int inner, void* packed, cudaStream_t stream) {
-    const size_t elements = size_t(rows) * inner;
-    unpack_grouped_bf16<<<unsigned(std::min((elements + 255) / 256, size_t(4096))), 256, 0, stream>>>(
-        codes, scales, inner, elements, static_cast<__nv_bfloat16*>(packed));
-    return cudaGetLastError();
-}
-
-cudaError_t quantize_grouped_fp8_bf16(const float* input, void* packed,
-                                     int width, int tokens, cudaStream_t stream) {
-    const size_t elements = size_t(width) * tokens;
-    quantize_grouped_bf16_input<<<unsigned((elements + 255) / 256), 256, 0, stream>>>(
-        input, static_cast<__nv_bfloat16*>(packed), elements);
-    return cudaGetLastError();
-}
-
-cudaError_t cast_half_to_bf16(const void* input, void* output, size_t elements, cudaStream_t stream) {
-    cast_to_bf16<__half><<<unsigned((elements + 255) / 256), 256, 0, stream>>>(
-        static_cast<const __half*>(input), static_cast<__nv_bfloat16*>(output), elements);
-    return cudaGetLastError();
-}
-
-cudaError_t cast_float_to_bf16(const float* input, void* output, size_t elements, cudaStream_t stream) {
-    cast_to_bf16<float><<<unsigned((elements + 255) / 256), 256, 0, stream>>>(
-        input, static_cast<__nv_bfloat16*>(output), elements);
-    return cudaGetLastError();
-}
-
-cudaError_t widen_grouped_bf16(const void* input, float* output,
-                                size_t elements, cudaStream_t stream) {
-    widen_grouped_bf16_output<<<unsigned((elements + 255) / 256), 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(input), output, elements);
-    return cudaGetLastError();
-}
 
 cudaError_t unpack_grouped_fp8_half(const uint8_t* codes, const uint8_t* scales, int rows,
                                     int inner, void* packed, cudaStream_t stream) {

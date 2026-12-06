@@ -1,7 +1,5 @@
 #pragma once
 
-namespace mollm::detail { struct MoeRoutingSelection; }
-
 #include "runtime/accelerator_backend.h"
 
 #include <memory>
@@ -180,15 +178,12 @@ private:
     bool try_indexer_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool read_decode_scalars(const Tensor& position, const Tensor& length, int& pos, int& valid);
     bool try_fp8_decode_projection(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
-    bool try_bf16_reference_projection(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_engram_inject(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_hc_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_compressor_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_dsv4_sparse_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_nvfp4_moe(const GraphNode& node,
                        const std::vector<const Tensor*>& inputs, Tensor* output);
-    bool try_v41_moe_routes(const GraphNode& node, const std::vector<const Tensor*>& inputs,
-                            mollm::detail::MoeRoutingSelection& routes);
     bool try_dense_moe(const GraphNode& node,
                      const std::vector<const Tensor*>& inputs, Tensor* output);
     struct Impl;
