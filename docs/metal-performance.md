@@ -1805,3 +1805,13 @@ Actual expert buffers also release after every clear. Metal debug validation
 passes. This resolves the reproduced table accumulation; a full-model rerun
 is still required before claiming a flat full-model plateau or a speed gain.
 Logs: `bench-results/metal-resource-lifetime/tables-{before,after,validation}.log`.
+
+A guarded full-model check on 13db1c4 now confirms the reproduced drift is gone:
+six clear/warm/full-hit arms exercise both component and joined allocation.
+After the initial cold clear, all five subsequent post-clear GPU totals equal
+3411230720 bytes. All six measured 128-ID greedy sequences match, with no timed
+misses, transfers or replays. Sampled peak footprint is 14387.88 MiB, global
+swap growth zero, and disk free stays above 58.66 GiB. This is a bounded memory
+and correctness check, not a throughput experiment or an unbounded leak proof.
+Artifacts: `bench-results/metal-tables-lifetime-model/` (sources, hashes, logs,
+monitoring and summary); temporary archives and objects were removed.
