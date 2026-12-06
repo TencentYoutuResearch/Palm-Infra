@@ -6,6 +6,7 @@
 #include "runtime/trace.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cerrno>
@@ -1089,10 +1090,31 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     }
 #if defined(__APPLE__)
     else if(weight_storage_allocator_) {
-        if(!entry->gate_up_data.resize_native(gate_up->spec.data_bytes,weight_storage_allocator_) ||
-           !entry->gate_up_scales.resize_native(gate_up->spec.scales_bytes,weight_storage_allocator_) ||
-           !entry->down_data.resize_native(down->spec.data_bytes,weight_storage_allocator_) ||
-           !entry->down_scales.resize_native(down->spec.scales_bytes,weight_storage_allocator_))return nullptr;
+        const std::array<size_t,4> sizes{{size_t(gate_up->spec.data_bytes),size_t(gate_up->spec.scales_bytes),
+            size_t(down->spec.data_bytes),size_t(down->spec.scales_bytes)}};
+        // Release a recycled victim before allocating its replacement backing.
+        for(uint8_t part=0;part<4;++part)component_buffer(*entry,part).reset();
+        // One independently evictable expert pair, not a multi-entry arena.
+        // Aligned component sizes permit exact slices without unbudgeted padding.
+        const bool can_join=std::all_of(sizes.begin(),sizes.end(),[](size_t n){return n%16==0;});
+        auto backing=can_join?weight_storage_allocator_(required):HostVisibleWeightStorage{};
+        if(backing && backing.bytes>=required && backing.device_offset<=SIZE_MAX-required) {
+            size_t position=0;
+            HostVisibleWeightAllocator slice=[&](size_t bytes) {
+                auto result=backing;result.data=static_cast<uint8_t*>(backing.data)+position;
+                result.device_offset+=position;result.bytes=bytes;position+=bytes;return result;
+            };
+            for(uint8_t part=0;part<4;++part)
+                if(!component_buffer(*entry,part).resize_native(sizes[part],slice))return nullptr;
+        } else {
+            // Preserve odd-sized layouts and allocators whose per-buffer limit
+            // can hold the components but cannot hold the whole pair.
+            backing={};
+            if(!entry->gate_up_data.resize_native(gate_up->spec.data_bytes,weight_storage_allocator_) ||
+               !entry->gate_up_scales.resize_native(gate_up->spec.scales_bytes,weight_storage_allocator_) ||
+               !entry->down_data.resize_native(down->spec.data_bytes,weight_storage_allocator_) ||
+               !entry->down_scales.resize_native(down->spec.scales_bytes,weight_storage_allocator_))return nullptr;
+        }
     }
 #endif
     else if (resident_arena_) {

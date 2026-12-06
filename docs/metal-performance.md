@@ -1733,3 +1733,53 @@ was independently exercised with a bounded allocation that deliberately trips
 its cap. Small regression jobs use a 1 GiB cap and no swap growth was observed.
 Large-model performance testing must use the actual model process under these
 checks; the old unmonitored clear/reload benchmark must not be reused.
+
+## Keep a native expert pair in one independently evictable buffer
+
+A fixed-input decode comparison at b841dc0 measured full-hit cache throughput at
+84.18% of resident throughput (40.816 vs 48.486 tokens/s). Each mode had four
+independent processes, one warmup and three measurements per process, ordered
+ABBA then BAAB. The 127 decode inputs are fixed from an offload greedy trace;
+decode and sampling still execute in full. A single-token prefill chunk gives
+the same predicted-ID sequence in both modes; this is a fixed-input diagnostic,
+not a normal greedy-generation benchmark or proof of identical hidden tensors.
+All measured cache misses/transport bytes/replays are zero. Both order blocks
+show a similar gap (85.03% and 83.65%); absolute clocks vary substantially.
+Baseline logs and an 8-second CPU sample are in
+`bench-results/metal-resident-gap-b841/`. The sample identifies resource
+use declarations and Objective-C retain/release as significant CPU work.
+
+Native cache allocation now places gate/up data, scales, down data and scales
+in exact slices of one backing allocation per expert pair. This reduces four
+independent Metal resource handles to one, preserving the existing per-pair
+capacity/eviction/lifetime boundary. There is no multi-entry demand arena or
+new padding. Component sizes must preserve 16-byte alignment; odd sizes and
+allocators unable to hold a whole pair retain component allocation. Recycled
+victims are released before allocating replacements. CUDA storage is unchanged.
+
+On top of the 3c94a56 lifetime fix, 12 randomized generation-level pairs reuse
+one Engine/dense weights/pipelines. Each arm first clears the cache and warms a
+full generation outside timing, then measures the same pp33/tg128 greedy work
+(127 timed steps), 12 GiB cache, threads4, ctx2048 and eight I/O workers. Both
+layouts use current descriptor reuse and queued backups. All 24 measured
+128-ID sequences match, with zero timed misses, transferred bytes or replays.
+Median paired CPU reduction is 36.38%, all 12 pairs positive (CPU medians
+0.875628 -> 0.560951 seconds). Throughput's paired median is +2.78%, but only
+7/12 pairs improve, ranging -21.66% to +11.24%; these data do not establish a
+reliable throughput gain. Allocation changes cannot use per-token interleaving.
+
+The actual benchmark PID is guarded at 24 GiB footprint, 512 MiB global swap
+growth and 40 GiB disk free. Sampled peak footprint is 14533.66 MiB, swap growth
+is zero, and minimum disk free is 58.75 GiB. GPU allocation drops by about
+9 GiB at cache clear. Post-clear totals still drift 3.411 -> 3.469 GB across
+24 arms, so argument-table lifetime cleanup remains separate pending work;
+this does not claim completely flat total resource usage. The pre-fix low-swap
+run remains invalid and is never pooled with these results.
+
+All 109 tests and Metal validation pass. Added tests check exact-capacity
+accounting, parent-buffer offsets, scatter-read bytes, whole-pair release before
+replacement, and fallback for per-buffer allocation limits. Model checks compare
+31 x 248320 raw logits bit for bit with 31 active ready transactions per arm,
+force 127 replays with identical 128 IDs, and exercise real eviction in a
+512 MiB cache with identical 16 IDs. Sources, logs, monitoring records and
+reproduction scripts are in `bench-results/metal-expert-pair-storage/`.

@@ -572,6 +572,63 @@ void test_aligned_reads() {
 #endif
 
 
+#if defined(__APPLE__)
+void test_native_pair_storage() {
+    struct Bytes final : mollm::RangeTransport {
+        std::vector<uint8_t> bytes;
+        uint64_t size() const override{return bytes.size();}
+        const char* kind() const override{return "native-pair-test";}
+        ReadResult do_read(uint64_t at,void* dst,size_t n) override {
+            if(at>bytes.size() || n>bytes.size()-at)return {false,0};
+            std::memcpy(dst,bytes.data()+at,n);return {true,n};
+        }
+    };
+    for(bool limited:{false,true}) {
+        auto transport=std::make_shared<Bytes>();transport->bytes.resize(1248);
+        for(size_t n=0;n<transport->bytes.size();++n)transport->bytes[n]=uint8_t(n*13+7);
+        MoeExpertTensorSpec g;g.weight_ref="native-g";g.layer=0;g.num_experts=2;
+        g.rows=32;g.cols=16;g.precision=Precision::NVFP4;g.group_size=16;g.groups_per_row=1;
+        g.data_bytes=256;g.scales_bytes=160;g.scales_offset=512;
+        auto d=g;d.weight_ref="native-d";d.rows=16;d.data_offset=832;d.data_bytes=128;d.scales_offset=1088;d.scales_bytes=80;
+        std::vector<size_t> requests;std::vector<std::weak_ptr<void>> owners;
+        MoeExpertCache cache;
+        check(cache.open(transport,624,2) && cache.add_source(g) && cache.add_source(d),"open exact-capacity native pair cache");
+        check(cache.set_weight_storage_allocator([&](size_t bytes) -> HostVisibleWeightStorage {
+            requests.push_back(bytes);if(limited && bytes>256)return {};
+            if(!limited && !owners.empty())check(owners.back().expired(),"recycled native victim is freed before replacement allocation");
+            auto owner=std::make_shared<std::vector<uint8_t>>(bytes+64);
+            owners.push_back(owner);HostVisibleWeightStorage result;
+            result.owner=owner;result.data=owner->data()+64;result.device_buffer=owner.get();result.device_offset=64;result.bytes=bytes;return result;
+        }),"native slice allocator exposes a nonzero backing offset");
+        auto* gs=cache.find_source(g.weight_ref);auto* ds=cache.find_source(d.weight_ref);
+        size_t previous=0;
+        for(int expert=0;expert<2;++expert) {
+            cache.begin_forward_pass();ExpertLease lease;
+            const bool borrowed=cache.borrow_native(gs,ds,expert,lease,true);
+            check(borrowed,"native expert loads through exact-capacity eviction");if(!borrowed)break;
+            check(std::memcmp(lease.gate_up.data,transport->bytes.data()+g.data_file_offset(expert),256)==0 &&
+                  std::memcmp(lease.gate_up.nvfp4_scales,transport->bytes.data()+g.scales_file_offset(expert),160)==0 &&
+                  std::memcmp(lease.down.data,transport->bytes.data()+d.data_file_offset(expert),128)==0 &&
+                  std::memcmp(lease.down.nvfp4_scales,transport->bytes.data()+d.scales_file_offset(expert),80)==0,
+                  "native pair slices preserve every payload byte across scatter reads");
+            if(!limited)check(lease.gate_up.device.buffer==lease.gate_up.device.scales_buffer &&
+                lease.gate_up.device.buffer==lease.down.device.buffer && lease.down.device.buffer==lease.down.device.scales_buffer &&
+                lease.gate_up.device.offset==64 && lease.gate_up.device.scales_offset==320 &&
+                lease.down.device.offset==480 && lease.down.device.scales_offset==608,
+                "one allocation gives four disjoint native views including the parent offset");
+            else check(lease.gate_up.device.buffer!=lease.gate_up.device.scales_buffer &&
+                       lease.gate_up.device.buffer!=lease.down.device.buffer,"small per-buffer limits fall back to independent component allocations");
+            check(cache.stats().resident_bytes==624,"joined storage adds no hidden capacity padding");
+            for(size_t n=0;n<previous;++n)check(owners[n].expired(),"eviction frees the entire prior native pair");
+            previous=owners.size();lease.finish_use();
+        }
+        check(requests.size()==size_t(limited?10:2),"native pair uses one allocation or the bounded-size fallback");
+        check(cache.clear_resident(),"native pair cache clears without allocation owners escaping");
+        for(const auto& owner:owners)check(owner.expired(),"clear releases all joined and fallback owners");
+    }
+}
+#endif
+
 void test_ready_transactions() {
     const auto setup = [](MoeExpertCache& cache, size_t bytes) {
         auto g1 = spec("g1", 0), d1 = spec("d1", 12);
@@ -798,6 +855,7 @@ int main() {
 #endif
     test_readiness_counters();
 #if defined(__APPLE__)
+    test_native_pair_storage();
     test_aligned_reads();
 #endif
     const std::string path = "/tmp/mollm_test_expert_cache.bin";

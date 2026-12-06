@@ -476,6 +476,13 @@ int main(int argc,char** argv) {
         ExpertLease lease;
         check(cache.borrow(gate_source,down_source,0,lease,true) && lease.gate_up.device.buffer &&
               lease.gate_up.device.scales_buffer && lease.down.device.buffer,"leases expose native weight buffers");
+        check(lease.gate_up.device.buffer==lease.gate_up.device.scales_buffer &&
+              lease.gate_up.device.buffer==lease.down.device.buffer &&
+              lease.gate_up.device.buffer==lease.down.device.scales_buffer &&
+              lease.gate_up.device.offset<lease.gate_up.device.scales_offset &&
+              lease.gate_up.device.scales_offset<lease.down.device.offset &&
+              lease.down.device.offset<lease.down.device.scales_offset,
+              "native expert pair shares one buffer with distinct component offsets");
         lease.finish_use();
         if(resident) {
             ExpertLease view;
