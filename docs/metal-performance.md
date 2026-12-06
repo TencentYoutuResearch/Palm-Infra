@@ -1947,3 +1947,30 @@ hashes remain in `bench-results/metal-cache-residency/` (queue variant under
 `queue/`); temporary archives and objects were removed after terminal jobs.
 Next investigation targets the extra ready-guard GPU dispatch/barrier rather
 than adding more host resource-management machinery.
+
+
+The ready-guard fusion investigation also did not establish a useful gain.
+Separate-buffer fusion gives -0.105% throughput (6/12 positive), CPU -1.30%.
+Packing execution/actual IDs, ready bitmap and miss flag into one allocation
+while fusing the guard gives +0.487% throughput (9/12 positive, range
+-3.309% to +1.666%), CPU -0.761%. Both use twelve complementary-position
+token-interleaved pairs and preserve 24 output sequences, with no timed
+misses/transfers/replays. Packed routing passes 3840 ordinary, 4224 ready and
+306 bucket cases; API/GPU-validated native lifecycle allocation stays flat.
+The full 109-test and API/GPU routing checks apply to the first variant only;
+raw logits and forced replay were not run after rejecting performance.
+Both prototypes and added tests were removed; baseline rebuilt successfully.
+Monitored packed model footprint ends at 14265.68 MiB with zero swap growth.
+Sources, controls, logs and summary: `bench-results/metal-fused-ready-route/`.
+Latest accepted performance implementation remains c59db02. Further work
+should examine GPU memory layout differences between resident arena weights
+and independently evictable cache buffers, starting with bounded allocation
+measurements rather than assuming a cache-coloring benefit.
+
+A bounded Shared-buffer probe on this M5 Pro measures 1781760-byte expert-pair
+storage as 1785856 allocated bytes; lengths through 1785856 share that same
+allocation size, while +4352 bytes crosses to 1802240. Final device allocation
+returns to its baseline. This supports testing small aligned offsets within
+existing allocation slack without increasing driver-accounted size on this
+device, but establishes no cache-indexing or performance benefit. Probe source
+and watcher log: `bench-results/metal-allocation-layout/`.
