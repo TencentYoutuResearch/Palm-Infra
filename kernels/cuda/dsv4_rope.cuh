@@ -10,6 +10,7 @@ __device__ __forceinline__ float rotate_pair(const float* v, int width, int j, i
     const int d = j - (width - rotary);
     if (d < 0) return v[j];
     const float c = cosine[d / 2], s = inverse ? -sine[d / 2] : sine[d / 2];
-    return (d & 1) ? fmaf(v[j - 1], s, v[j] * c) : fmaf(v[j], c, -v[j + 1] * s);
+    // Same contraction as the reference's complex product: the cosine term is fused.
+    return (d & 1) ? fmaf(v[j], c, v[j - 1] * s) : fmaf(v[j], c, -(v[j + 1] * s));
 }
 } // namespace mollm_cuda::detail

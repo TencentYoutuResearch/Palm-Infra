@@ -1,4 +1,6 @@
 #include "kernels/cuda/dsv4_sparse.h"
+#include <climits>
+#include <mutex>
 #include "kernels/cuda/dsv4_rope.cuh"
 #include "kernels/cuda/fp8.cuh"
 #include "kernels/cuda/bf16.cuh"
@@ -103,7 +105,38 @@ __global__ void sparse_heads(SparseDecode512 p, const float* query, const float*
     for (int i = t; i < dim; i += blockDim.x)
         out[size_t(head) * dim + i] = detail::round_bf16(rotate(temp, i, p, true));
 }
+// expf as the checkpoint's generated kernels evaluate it. Its last step is the
+// hardware ex2 approximation, so the host cannot stand in for it.
+__global__ void reference_exp(float* values, size_t count) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) values[i] = expf(values[i]);
+}
 } // namespace
+
+bool dsv4_reference_exp_device(float* values, size_t count) {
+    if (!count) return true;
+    if (count > size_t(INT_MAX) * 256) return false;
+    static std::mutex mutex;
+    static float* buffer = nullptr;
+    static size_t capacity = 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (count > capacity) {
+        if (buffer) cudaFree(buffer);
+        buffer = nullptr;
+        capacity = 0;
+        void* allocation = nullptr;
+        if (cudaMalloc(&allocation, count * sizeof(float)) != cudaSuccess) return false;
+        buffer = static_cast<float*>(allocation);
+        capacity = count;
+    }
+    cudaStream_t stream = cudaStreamPerThread;
+    if (cudaMemcpyAsync(buffer, values, count * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        return false;
+    reference_exp<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(buffer, count);
+    return cudaGetLastError() == cudaSuccess &&
+           cudaMemcpyAsync(values, buffer, count * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+           cudaStreamSynchronize(stream) == cudaSuccess;
+}
 
 cudaError_t launch_dsv4_sparse512(const SparseDecode512& p, const float* query, const float* kv,
                                   const float* sink, float* window, const float* compressed,

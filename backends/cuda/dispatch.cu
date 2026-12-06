@@ -11,6 +11,7 @@
 #include "kernels/cuda/matmul.h"
 #include "kernels/cuda/recurrent.h"
 #include "kernels/cpu/ple.h"
+#include "kernels/cpu/moe/moe_routing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1346,6 +1347,7 @@ void CudaBackend::dispatch(const GraphNode& node,
 
     if (((node.op_type == OpType::MATMUL || node.op_type == OpType::DSV4_GROUPED_LINEAR) &&
          try_fp8_decode_projection(node, inputs, output)) ||
+        try_bf16_reference_projection(node, inputs, output) ||
         ((node.op_type == OpType::HC_PRE || node.op_type == OpType::HC_POST || node.op_type == OpType::HC_HEAD) && try_hc_decode(node, inputs, output)) ||
         (node.op_type == OpType::ENGRAM_RESIDUAL && try_engram_inject(node, inputs, output)) ||
         (node.op_type == OpType::DSV4_INDEXER && try_indexer_decode(node, inputs, output)) ||
@@ -1979,7 +1981,8 @@ void CudaBackend::dispatch(const GraphNode& node,
             mollm_cuda::launch_rms_norm(
                 source, weight, destination, width, rows,
                 graph_params::get_f32(node.params, 0, 1e-6f),
-                inputs[0]->shape[1] > 1 ? inputs[0]->stride[1] / sizeof(float) : width);
+                inputs[0]->shape[1] > 1 ? inputs[0]->stride[1] / sizeof(float) : width,
+                impl_->reference_arithmetic);
             if (!mollm_cuda::report_cuda(cudaGetLastError(), "rms_norm_cuda")) {
                 impl_->failed = true;
                 return;
@@ -2317,7 +2320,12 @@ void CudaBackend::dispatch(const GraphNode& node,
     if (mxfp4_offload) {
         impl_->mxfp4_group32_activations = inputs.size() >= 7 &&
             uses_group32_expert_activations(inputs[4]);
-        const bool computed = dispatch_cpu_moe(node, host_inputs, &host_output, thread_pool, impl_.get());
+        mollm::detail::MoeRoutingSelection routes;
+        const bool route_on_device = impl_->mxfp4_group32_activations &&
+            try_v41_moe_routes(node, inputs, routes);
+        const bool computed = !impl_->failed &&
+            dispatch_cpu_moe(node, host_inputs, &host_output, thread_pool, impl_.get(),
+                             route_on_device ? &routes : nullptr);
         impl_->mxfp4_group32_activations = false;
         if (!computed) {
             impl_->failed = true;

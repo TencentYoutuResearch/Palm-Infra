@@ -5,6 +5,15 @@
 #include <cstdint>
 
 namespace mollm_cuda {
+cudaError_t unpack_grouped_fp8_bf16(const uint8_t* codes, const uint8_t* scales,
+                                   int rows, int inner, void* packed, cudaStream_t stream);
+cudaError_t quantize_grouped_fp8_bf16(const float* input, void* packed,
+                                     int width, int tokens, cudaStream_t stream);
+// Plain casts to BF16 for the reference's BF16 GEMMs.
+cudaError_t cast_half_to_bf16(const void* input, void* output, size_t elements, cudaStream_t stream);
+cudaError_t cast_float_to_bf16(const float* input, void* output, size_t elements, cudaStream_t stream);
+cudaError_t widen_grouped_bf16(const void* input, float* output,
+                                size_t elements, cudaStream_t stream);
 // FP8 activation, Q8-dot weight sidecar [ceil(rows/8), inner/32, 8, 32].
 // The weight scales are row major. Scratch is private to the calling stream.
 size_t fp8_q8_decode_scratch(int inner);

@@ -44,6 +44,13 @@ struct CudaBackend::Impl : HostMoeFfn {
                                   float* output, ThreadPool*) override;
     uint64_t mxfp4_ffn_batches = 0, mxfp4_ffn_experts = 0;
     bool mxfp4_group32_activations = false;
+    // Set when the package carries DeepSeek V4.1's 32-wide FP8 blocks. The
+    // reference for that model is compared element for element, so shared
+    // operators follow its arithmetic order.
+    bool reference_arithmetic = false;
+    // Device BF16 copies of projection weights the reference multiplies in BF16.
+    std::unordered_map<const void*, void*> reference_bf16_weights;
+    void* reference_cublas_workspace = nullptr;
     struct Fp8Weight {
         const uint8_t* source_scales;
         int rows, inner;

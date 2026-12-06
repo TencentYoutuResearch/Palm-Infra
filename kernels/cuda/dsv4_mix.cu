@@ -22,11 +22,47 @@ __global__ void hc_projections(const float* x, const float* weights, int k, floa
     if (!threadIdx.x) scratch[blockIdx.y * 25 + blockIdx.x] = s;
 }
 
+__global__ void hc_reference_square_mean(const float* x, float* scratch, int wide, int reduction_width) {
+    // The reference squares first, then reduces four contiguous streams per lane.
+    const int id = threadIdx.x;
+    const int row = blockIdx.x;
+    float sums[4] = {};
+    for (int idx = id * 4; idx < wide; idx += 512 * 4)
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float value = x[size_t(row) * wide + idx + k];
+            sums[k] = __fadd_rn(sums[k], __fmul_rn(value, value));
+        }
+    __shared__ float partial[512];
+    float value=((sums[0] + sums[1]) + sums[2]) + sums[3];
+    partial[id] = value;
+    for (int shift = reduction_width / 2; shift >= 32; shift /= 2) {
+        __syncthreads();
+        if ((id % reduction_width) < shift) {
+            value += partial[id + shift];
+            partial[id] = value;
+        }
+    }
+    __syncthreads();
+    for (int shift = 16; shift > 0; shift /= 2)
+        value += __shfl_down_sync(0xffffffff, value, shift);
+    if (id % reduction_width == 0) partial[id] = value;
+    for (int shift = 256; shift >= reduction_width; shift /= 2) {
+        __syncthreads();
+        if (id < shift && id % reduction_width == 0) {
+            value += partial[id + shift];
+            partial[id] = value;
+        }
+    }
+    if (id == 0)
+        scratch[size_t(row) * hc_pre_scratch_floats + 24] = value * (1.f / wide);
+}
+
 __global__ void hc_coefficients(float* mix, const float* scale, const float* base, float* post, int wide,
-                                int iters, float rms_eps, float eps, int parts, bool carry_pre_mix) {
+                                int iters, float rms_eps, float eps, int parts, bool carry_pre_mix, bool reference_projection) {
     mix += size_t(blockIdx.x) * hc_pre_scratch_floats;
     post += size_t(blockIdx.x) * (wide / 4 + 20 + (carry_pre_mix ? 4 : 0));
-    if (threadIdx.x < 25) {
+    if (!reference_projection && threadIdx.x < 25) {
         float sum = mix[threadIdx.x];
         for (int p = 1; p < parts; ++p)
             sum += mix[p * 25 + threadIdx.x];
@@ -35,7 +71,8 @@ __global__ void hc_coefficients(float* mix, const float* scale, const float* bas
     __syncthreads();
     if (threadIdx.x >= 16) return;
     int j = threadIdx.x, row = j / 4, col = j % 4;
-    float norm = 1.f / sqrtf(mix[24] / wide + rms_eps);
+    const float norm = reference_projection ? rsqrtf(mix[24] + rms_eps)
+                                            : 1.f / sqrtf(mix[24] / wide + rms_eps);
     if (j < 4) {
         mix[j] = 1.f / (1.f + expf(-fmaf(mix[j] * norm, scale[0], base[j]))) + eps;
         post[j] = 2.f / (1.f + expf(-fmaf(mix[4 + j] * norm, scale[1], base[4 + j])));
@@ -50,12 +87,22 @@ __global__ void hc_coefficients(float* mix, const float* scale, const float* bas
     v = expf(v - largest);
     for (int i = 0; i < iters; ++i) {
         float rsum = 0;
-        for (int k = 0; k < 4; ++k)
-            rsum += __shfl_sync(mask, v, row * 4 + k);
+        if (reference_projection) {
+            rsum = v + __shfl_xor_sync(mask, v, 2);
+            rsum += __shfl_xor_sync(mask, rsum, 1);
+        } else {
+            for (int k = 0; k < 4; ++k)
+                rsum += __shfl_sync(mask, v, row * 4 + k);
+        }
         v = i == 0 ? v / rsum + eps : v / (rsum + eps);
         float csum = 0;
-        for (int k = 0; k < 4; ++k)
-            csum += __shfl_sync(mask, v, k * 4 + col);
+        if (reference_projection) {
+            csum = v + __shfl_xor_sync(mask, v, 8);
+            csum += __shfl_xor_sync(mask, csum, 4);
+        } else {
+            for (int k = 0; k < 4; ++k)
+                csum += __shfl_sync(mask, v, k * 4 + col);
+        }
         v /= csum + eps;
     }
     post[4 + j] = v;
@@ -390,11 +437,18 @@ cudaError_t launch_engram_inject(const float* residual, const float* projection,
 
 cudaError_t launch_hc_pre4(const float* x, const float* w, const float* scale, const float* bias, int h,
                            int iters, float re, float se, float* scratch, float* out,
-                           cudaStream_t stream, int tokens, bool carry_pre_mix, const float* previous) {
+                           cudaStream_t stream, int tokens, bool carry_pre_mix, const float* previous, bool reference_projection) {
     const int parts = h >= 1024 ? hc_partitions : 1;
-    hc_projections<<<dim3(25, parts, tokens), 256, 0, stream>>>(x, w, 4 * h, scratch);
+    if (reference_projection) {
+        int reduction_width = 512;
+        for (int rows = tokens; rows >= 2 && reduction_width > 32; rows /= 2)
+            reduction_width /= 2;
+        hc_reference_square_mean<<<tokens, 512, 0, stream>>>(x, scratch, 4 * h, reduction_width);
+    } else {
+        hc_projections<<<dim3(25, parts, tokens), 256, 0, stream>>>(x, w, 4 * h, scratch);
+    }
     hc_coefficients<<<tokens, 32, 0, stream>>>(scratch, scale, bias, out + h, 4 * h,
-                                               iters, re, se, parts, carry_pre_mix);
+                                               iters, re, se, parts, carry_pre_mix, reference_projection);
     const int packed_stride = h + 20 + (carry_pre_mix ? 4 : 0);
     const float* coefficients = carry_pre_mix ? (previous ? previous + h + 20 : nullptr) : scratch;
     const int coefficient_stride = carry_pre_mix ? packed_stride : hc_pre_scratch_floats;

@@ -5,6 +5,11 @@
 
 namespace mollm::detail {
 
+struct MoeRoutingSelection {
+    std::vector<int> indices;
+    std::vector<float> weights;
+};
+
 struct MoeRoutingParams {
     int num_experts = 0;
     int top_k = 0;

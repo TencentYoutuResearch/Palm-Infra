@@ -4,6 +4,8 @@
 
 #include <vector>
 
+namespace mollm::detail { struct MoeRoutingSelection; }
+
 class ThreadPool;
 class HostMoeFfn;
 
@@ -58,7 +60,8 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                       int hash_table_input = -1,
                       float swiglu_limit = 0.0f,
                       float shared_swiglu_limit = -1.0f,
-                      HostMoeFfn* host_moe_ffn = nullptr);
+                      HostMoeFfn* host_moe_ffn = nullptr,
+                      const mollm::detail::MoeRoutingSelection* routes = nullptr);
 
 extern "C" int mollm_moe_profile_enabled();
 extern "C" void mollm_reset_moe_profile();

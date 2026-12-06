@@ -1,3 +1,4 @@
+#include "kernels/cpu/tensor_core.h"
 #include "kernels/cpu/matmul/matmul_internal.h"
 #include "core/bf16.h"
 #include "runtime/threading.h"
@@ -243,10 +244,13 @@ void matmul_fp8_reference_range(
                 if (block_size == 32) {
                     // V4.1's native FP8 GEMM accumulates each 32-element
                     // dot separately, then combines the scaled partials.
-                    float partial = 0.0f;
+                    // Each dot is one tensor-core instruction there, so
+                    // it carries that instruction's truncation.
+                    float block_weights[32];
                     for (int k = start; k < end; ++k)
-                        partial += a_row[k] * values[w_row[k]];
-                    sum += partial * scale;
+                        block_weights[k - start] = values[w_row[k]];
+                    sum += mollm_tensor_core::accumulate(
+                               0.0f, a_row + start, block_weights, end - start) * scale;
                 } else {
                     for (int k = start; k < end; ++k)
                         sum += a_row[k] * values[w_row[k]] * scale;

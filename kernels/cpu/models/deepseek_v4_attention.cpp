@@ -4,9 +4,12 @@
 #include "backends/cpu/platform.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include "kernels/cpu/norm.h"
+#include "kernels/cpu/tensor_core.h"
 #include "runtime/threading.h"
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -238,6 +241,30 @@ float dot_product(const float* left, const float* right, int count) {
 
 }  // namespace
 
+namespace {
+std::atomic<Dsv4ExpBatch> g_reference_exp{nullptr};
+}
+
+void dsv4_set_reference_exp(Dsv4ExpBatch function) { g_reference_exp.store(function); }
+
+void dsv4_reference_exp(float* values, size_t count) {
+    if (const Dsv4ExpBatch function = g_reference_exp.load()) {
+        if (function(values, count)) return;
+    }
+    for (size_t i = 0; i < count; ++i) values[i] = std::exp(values[i]);
+}
+
+namespace {
+std::atomic<Dsv4RmsNormBatch> g_reference_rms_norm{nullptr};
+}
+
+void dsv4_set_reference_rms_norm(Dsv4RmsNormBatch function) { g_reference_rms_norm.store(function); }
+
+bool dsv4_reference_rms_norm(float* values, const float* weight, int rows, int width, float epsilon) {
+    const Dsv4RmsNormBatch function = g_reference_rms_norm.load();
+    return function && function(values, weight, rows, width, epsilon);
+}
+
 void dsv4_rope_angles(int position, const Dsv4RopeConfig& config,
                       float* cosines, float* sines) {
     for (int pair = 0; pair < config.rope_dim / 2; ++pair) {
@@ -263,9 +290,14 @@ void dsv4_apply_rope(float* values, int width, int position,
         const float sine = std::sin(angle);
         const float real = rotary[pair * 2];
         const float imaginary = rotary[pair * 2 + 1];
-        rotary[pair * 2] = real * cosine - imaginary * sine;
-        rotary[pair * 2 + 1] =
-            real * sine + imaginary * cosine;
+        // The reference multiplies complex pairs on the GPU, where the
+        // compiler fuses the cosine products: re = fma(re, cos, -(im * sin))
+        // and im = fma(im, cos, re * sin). Measured on a million pairs. Spell
+        // it out so the host compiler cannot pick a different contraction.
+        const float cross_real = imaginary * sine;
+        const float cross_imaginary = real * sine;
+        rotary[pair * 2] = std::fma(real, cosine, -cross_real);
+        rotary[pair * 2 + 1] = std::fma(imaginary, cosine, cross_imaginary);
     }
 }
 
@@ -830,6 +862,203 @@ bool kernel_dsv4_sparse_attention(
     float* output_data = output.ptr<float>();
     const int tasks = sequence * config.num_heads;
 
+    auto collect_keys = [&](int token, std::vector<const float*>& keys) {
+        const int position = start_pos + token;
+        const int first_position =
+            std::max(0, position - config.window_size + 1);
+        keys.clear();
+        keys.reserve(
+            static_cast<size_t>(config.window_size) +
+            std::max(selected_width, 0));
+        if (config.quantize_full_kv && start_pos != 0) {
+            const int unfilled = std::max(0, config.window_size - (position + 1));
+            keys.resize(unfilled, nullptr);
+        }
+        for (int key_position = first_position;
+             key_position <= position; ++key_position) {
+            if (key_position >= start_pos) {
+                keys.push_back(
+                    rotated_kv.data() +
+                    static_cast<size_t>(
+                        key_position - start_pos) *
+                        config.head_dim);
+            } else {
+                keys.push_back(
+                    old_window +
+                    static_cast<size_t>(
+                        key_position % config.window_size) *
+                        config.head_dim);
+            }
+        }
+        if (config.quantize_full_kv && start_pos == 0)
+            keys.resize(std::min(config.window_size, sequence), nullptr);
+
+        if (config.compress_ratio > 0) {
+            if (selected) {
+                const int32_t* token_indices =
+                    selected +
+                    static_cast<size_t>(token) * selected_width;
+                for (int rank = 0; rank < selected_width; ++rank) {
+                    if (token_indices[rank] < 0)
+                        continue;
+                    const int cache_index = token_indices[rank];
+                    if (cache_index >= 0 &&
+                        cache_index < compressed_capacity) {
+                        keys.push_back(
+                            compressed +
+                            static_cast<size_t>(cache_index) *
+                                config.head_dim);
+                    }
+                }
+            } else {
+                const int available = std::min(
+                    compressed_capacity,
+                    (position + 1) / config.compress_ratio);
+                for (int cache_index = 0;
+                     cache_index < available; ++cache_index) {
+                    keys.push_back(
+                        compressed +
+                        static_cast<size_t>(cache_index) *
+                            config.head_dim);
+                }
+            }
+        }
+    };
+
+    if (config.quantize_full_kv) {
+        // V4.1 follows the checkpoint's sparse-attention kernel operation for
+        // operation, because its logits respond to single last-bit changes:
+        //   - Q.K and the probability/value product are tensor-core GEMMs;
+        //   - keys are consumed in 64-slot tiles with a running maximum,
+        //     masked window slots included;
+        //   - each tile's probabilities are added in the kernel's reduction
+        //     tree and folded into the denominator with a fused multiply-add;
+        //   - exponentials come from the device (see dsv4_set_reference_exp);
+        //   - the output is divided by the denominator, not multiplied by
+        //     its reciprocal.
+        constexpr int kTile = 64;
+        constexpr int kTileArguments = kTile + 1;  // rescale, then one per slot
+        const float negative_infinity = -std::numeric_limits<float>::infinity();
+        std::vector<std::vector<const float*>> token_keys(sequence);
+        std::vector<size_t> token_offset(sequence + 1, 0);
+        for (int token = 0; token < sequence; ++token) {
+            collect_keys(token, token_keys[token]);
+            const size_t tiles = (token_keys[token].size() + kTile - 1) / kTile;
+            token_offset[token + 1] = token_offset[token] +
+                static_cast<size_t>(config.num_heads) * (tiles * kTileArguments + 1);
+        }
+        std::vector<float> exponentials(token_offset[sequence]);
+        auto task_arguments = [&](int token, int head, size_t& tiles) {
+            tiles = (token_keys[token].size() + kTile - 1) / kTile;
+            return exponentials.data() + token_offset[token] +
+                   static_cast<size_t>(head) * (tiles * kTileArguments + 1);
+        };
+        auto for_each_task = [&](const std::function<void(int, int)>& body) {
+            auto range = [&](int, int begin, int end) {
+                for (int task = begin; task < end; ++task)
+                    body(task / config.num_heads, task % config.num_heads);
+            };
+            if (thread_pool && thread_pool->num_threads() > 1 && tasks > 1)
+                thread_pool->parallel_for(
+                    0, tasks, std::max(1, tasks / (thread_pool->num_threads() * 4)), range);
+            else
+                range(0, 0, tasks);
+        };
+
+        // Scores and the arguments of every exponential.
+        for_each_task([&](int token, int head) {
+            const auto& keys = token_keys[token];
+            size_t tiles;
+            float* arguments = task_arguments(token, head, tiles);
+            const float* head_query = rotated_query.data() +
+                static_cast<size_t>(token) * query_width +
+                static_cast<size_t>(head) * config.head_dim;
+            float running_max = -1e30f;
+            for (size_t tile = 0; tile < tiles; ++tile) {
+                float* tile_arguments = arguments + tile * kTileArguments;
+                float tile_max = negative_infinity;
+                for (int slot = 0; slot < kTile; ++slot) {
+                    const size_t key = tile * kTile + slot;
+                    const float* value = key < keys.size() ? keys[key] : nullptr;
+                    const float score = value
+                        ? mollm_tensor_core::dot(head_query, value, config.head_dim, 16) * scale
+                        : negative_infinity;
+                    tile_arguments[1 + slot] = score;
+                    tile_max = std::max(tile_max, score);
+                }
+                const float next_max = std::max(running_max, tile_max);
+                tile_arguments[0] = running_max - next_max;
+                for (int slot = 0; slot < kTile; ++slot)
+                    tile_arguments[1 + slot] -= next_max;
+                running_max = next_max;
+            }
+            arguments[tiles * kTileArguments] = sink[head] - running_max;
+        });
+
+        dsv4_reference_exp(exponentials.data(), exponentials.size());
+
+        for_each_task([&](int token, int head) {
+            const auto& keys = token_keys[token];
+            size_t tiles;
+            const float* values = task_arguments(token, head, tiles);
+            float* head_output = output_data +
+                static_cast<size_t>(token) * query_width +
+                static_cast<size_t>(head) * config.head_dim;
+            std::fill(head_output, head_output + config.head_dim, 0.0f);
+            float denominator = 0.0f;
+            for (size_t tile = 0; tile < tiles; ++tile) {
+                const float rescale = values[tile * kTileArguments];
+                const float* probability = values + tile * kTileArguments + 1;
+                // Reduction tree of the kernel: adjacent slots, then tiles of
+                // eight slots four, two and one apart, then slot pairs two
+                // and one apart.
+                float pair[8][4];
+                for (int group = 0; group < 8; ++group)
+                    for (int lane = 0; lane < 4; ++lane)
+                        pair[group][lane] = probability[group * 8 + lane * 2] +
+                                            probability[group * 8 + lane * 2 + 1];
+                float lane_sum[4];
+                for (int lane = 0; lane < 4; ++lane) {
+                    const float a0 = pair[0][lane] + pair[4][lane];
+                    const float a1 = pair[1][lane] + pair[5][lane];
+                    const float a2 = pair[2][lane] + pair[6][lane];
+                    const float a3 = pair[3][lane] + pair[7][lane];
+                    lane_sum[lane] = (a0 + a2) + (a1 + a3);
+                }
+                const float tile_sum = (lane_sum[0] + lane_sum[2]) + (lane_sum[1] + lane_sum[3]);
+                denominator = std::fma(denominator, rescale, tile_sum);
+                for (int dim = 0; dim < config.head_dim; ++dim)
+                    head_output[dim] *= rescale;
+                // The value GEMM takes sixteen slots per instruction. Masked
+                // slots hold zero and add nothing.
+                for (int group = 0; group < kTile; group += 16) {
+                    const float* group_values[16];
+                    float weights[16];
+                    int used = 0;
+                    for (int slot = group; slot < group + 16; ++slot) {
+                        const size_t key = tile * kTile + slot;
+                        if (key >= keys.size() || !keys[key]) continue;
+                        group_values[used] = keys[key];
+                        weights[used++] = mollm_round_to_bf16(probability[slot]);
+                    }
+                    if (!used) continue;
+                    float column[16];
+                    for (int dim = 0; dim < config.head_dim; ++dim) {
+                        for (int i = 0; i < used; ++i) column[i] = group_values[i][dim];
+                        head_output[dim] = mollm_tensor_core::accumulate(
+                            head_output[dim], weights, column, used);
+                    }
+                }
+            }
+            denominator += values[tiles * kTileArguments];
+            for (int dim = 0; dim < config.head_dim; ++dim)
+                head_output[dim] /= denominator;
+            mollm_round_to_bf16(head_output, static_cast<size_t>(config.head_dim));
+            dsv4_apply_rope(head_output, config.head_dim, start_pos + token, config.rope, true);
+            mollm_round_to_bf16(head_output, static_cast<size_t>(config.head_dim));
+        });
+    }
+
     auto process = [&](int, int begin, int end) {
         std::vector<const float*> keys;
         std::vector<float> scores;
@@ -837,66 +1066,7 @@ bool kernel_dsv4_sparse_attention(
             const int token = task / config.num_heads;
             const int head = task % config.num_heads;
             const int position = start_pos + token;
-            const int first_position =
-                std::max(0, position - config.window_size + 1);
-            keys.clear();
-            keys.reserve(
-                static_cast<size_t>(config.window_size) +
-                std::max(selected_width, 0));
-            if (config.quantize_full_kv && start_pos != 0) {
-                const int unfilled = std::max(0, config.window_size - (position + 1));
-                keys.resize(unfilled, nullptr);
-            }
-            for (int key_position = first_position;
-                 key_position <= position; ++key_position) {
-                if (key_position >= start_pos) {
-                    keys.push_back(
-                        rotated_kv.data() +
-                        static_cast<size_t>(
-                            key_position - start_pos) *
-                            config.head_dim);
-                } else {
-                    keys.push_back(
-                        old_window +
-                        static_cast<size_t>(
-                            key_position % config.window_size) *
-                            config.head_dim);
-                }
-            }
-            if (config.quantize_full_kv && start_pos == 0)
-                keys.resize(std::min(config.window_size, sequence), nullptr);
-
-            if (config.compress_ratio > 0) {
-                if (selected) {
-                    const int32_t* token_indices =
-                        selected +
-                        static_cast<size_t>(token) * selected_width;
-                    for (int rank = 0; rank < selected_width; ++rank) {
-                        if (token_indices[rank] < 0)
-                            continue;
-                        const int cache_index = token_indices[rank];
-                        if (cache_index >= 0 &&
-                            cache_index < compressed_capacity) {
-                            keys.push_back(
-                                compressed +
-                                static_cast<size_t>(cache_index) *
-                                    config.head_dim);
-                        }
-                    }
-                } else {
-                    const int available = std::min(
-                        compressed_capacity,
-                        (position + 1) / config.compress_ratio);
-                    for (int cache_index = 0;
-                         cache_index < available; ++cache_index) {
-                        keys.push_back(
-                            compressed +
-                            static_cast<size_t>(cache_index) *
-                                config.head_dim);
-                    }
-                }
-            }
-
+            collect_keys(token, keys);
             scores.resize(keys.size());
             const float* head_query =
                 rotated_query.data() +
@@ -910,8 +1080,7 @@ bool kernel_dsv4_sparse_attention(
             float maximum = -std::numeric_limits<float>::infinity();
             for (size_t key = 0; key < keys.size(); ++key) {
                 scores[key] =
-                    keys[key] ? dot_product(head_query, keys[key], config.head_dim) * scale
-                              : -std::numeric_limits<float>::infinity();
+                    dot_product(head_query, keys[key], config.head_dim) * scale;
                 maximum = std::max(maximum, scores[key]);
             }
             float* head_output =
@@ -920,29 +1089,12 @@ bool kernel_dsv4_sparse_attention(
                 static_cast<size_t>(head) * config.head_dim;
             std::fill(
                 head_output, head_output + config.head_dim, 0.0f);
-            float denominator = config.quantize_full_kv ? 0.0f : std::exp(sink[head] - maximum);
-            // V4.1 keeps masked window positions in the 64-column tiles.
-            // The running maximum changes the BF16 rounding of each tile's
-            // unnormalized probabilities before the value GEMM.
-            const size_t tile = config.quantize_full_kv ? 64 : keys.size();
-            float running_max = config.quantize_full_kv ? -1e30f : maximum;
-            for (size_t begin_key = 0; begin_key < keys.size(); begin_key += tile) {
-                const size_t end_key = std::min(begin_key + tile, keys.size());
-                if (config.quantize_full_kv) {
-                    const float tile_max = *std::max_element(scores.data() + begin_key,
-                                                              scores.data() + end_key);
-                    const float next_max = std::max(running_max, tile_max);
-                    const float correction = std::exp(running_max - next_max);
-                    denominator *= correction;
-                    for (int dim = 0; dim < config.head_dim; ++dim)
-                        head_output[dim] *= correction;
-                    running_max = next_max;
-                }
-                for (size_t key = begin_key; key < end_key; ++key) {
+            float denominator = std::exp(sink[head] - maximum);
+            {
+                for (size_t key = 0; key < keys.size(); ++key) {
                     const float* value = keys[key];
-                    if (!value) continue;
                     const float probability =
-                        std::exp(scores[key] - running_max);
+                        std::exp(scores[key] - maximum);
                     denominator += probability;
                     // The reference sparse-attention kernel casts the softmax
                     // probabilities to BF16 before the probability/value GEMM,
@@ -974,8 +1126,6 @@ bool kernel_dsv4_sparse_attention(
 #endif
                 }
             }
-            if (config.quantize_full_kv)
-                denominator += std::exp(sink[head] - running_max);
             if (denominator > 0.0f) {
                 const float inverse = 1.0f / denominator;
                 for (int dim = 0; dim < config.head_dim; ++dim)
@@ -990,7 +1140,8 @@ bool kernel_dsv4_sparse_attention(
                 head_output, static_cast<size_t>(config.head_dim));
         }
     };
-    if (thread_pool && thread_pool->num_threads() > 1 && tasks > 1) {
+    if (config.quantize_full_kv) {
+    } else if (thread_pool && thread_pool->num_threads() > 1 && tasks > 1) {
         thread_pool->parallel_for(
             0, tasks,
             std::max(1, tasks / (thread_pool->num_threads() * 4)),

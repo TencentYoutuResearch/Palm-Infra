@@ -33,8 +33,13 @@ void launch_unary_strided(
     size_t s0, size_t s1, size_t s2, size_t s3);
 void launch_swiglu(const float* input, float* output, size_t output_count,
                    size_t half);
+// The reference-order RMSNorm for host buffers, in place. False when the shape is
+// outside what the reference order covers or the device call failed.
+bool rms_norm_reference_host(float* values, const float* weight, int rows, int width, float epsilon);
+// reference_order selects PyTorch's CUDA reduction order where the shape allows it.
 void launch_rms_norm(const float* input, const float* weight, float* output,
-                     int width, int rows, float epsilon, size_t input_stride = 0);
+                     int width, int rows, float epsilon, size_t input_stride = 0,
+                     bool reference_order = false);
 void launch_group_rms_norm(const float* input, const float* weight,
                            float* output, int group_size, int groups,
                            int rows, float epsilon);

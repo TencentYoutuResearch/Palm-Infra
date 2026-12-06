@@ -33,7 +33,8 @@ __global__ void quantize_input(Mxfp4Jobs jobs, const float* input, int k, float 
                 gate = fminf(gate, limit);
                 up = fminf(fmaxf(up, -limit), limit);
             }
-            x = detail::round_bf16((gate * (1.0f / (1.0f + expf(-gate)))) * up *
+            // SiLU as the reference evaluates it: a division, not a reciprocal.
+            x = detail::round_bf16((gate / (1.0f + expf(-gate))) * up *
                                    jobs.experts[job].down_input_weight);
         } else {
             x = input[size_t(job) * k + index];
@@ -126,8 +127,18 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
                 residual = __dp4a(w, r, residual);
             }
             float dot;
-            if constexpr (exact)
-                dot = float(primary + residual * 128 + high * 16384) * a.scale;
+            if constexpr (exact) {
+                // The checkpoint's FP4 GEMM issues one tensor-core
+                // instruction per group, which truncates the exact sum
+                // toward zero to 24 bits. No single product is cut: the
+                // largest operand exponents here sum to 20, below the 25
+                // the instruction keeps.
+                const int total = primary + residual * 128 + high * 16384;
+                unsigned magnitude = total < 0 ? unsigned(-total) : unsigned(total);
+                const int excess = 8 - __clz(magnitude);
+                if (excess > 0) magnitude = (magnitude >> excess) << excess;
+                dot = (total < 0 ? -float(magnitude) : float(magnitude)) * a.scale;
+            }
             else
                 dot = fmaf(float(residual), a.residual_scale, float(primary) * a.scale);
             values[warp][g] = dot * (0.5f * detail::e8m0(scales[index]));

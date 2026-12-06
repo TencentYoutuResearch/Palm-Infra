@@ -4,6 +4,9 @@
 #include "backends/cuda/backend_internal.h"
 #include "backends/cuda/device_runtime.h"
 #include "backends/cuda/state_prefix_plan.h"
+#include "kernels/cpu/models/deepseek_v4_attention.h"
+#include "kernels/cuda/dsv4_sparse.h"
+#include "kernels/cuda/elementwise.h"
 #include "graph/hc_deferred_rms.h"
 
 #include <algorithm>
@@ -394,6 +397,9 @@ CudaBackend::CudaBackend(FusionPolicy policy) : impl_(std::make_unique<Impl>()) 
         !mollm_cuda::report_cublas(
             cublasCreate(&impl_->cublas), "cublasCreate"))
         return;
+    // DeepSeek V4.1's host attention takes its exponentials from the device.
+    dsv4_set_reference_exp(&mollm_cuda::dsv4_reference_exp_device);
+    dsv4_set_reference_rms_norm(&mollm_cuda::rms_norm_reference_host);
 #ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
     // cuBLAS does not inherit nvcc's per-thread default-stream setting.
     // Match our conversion/activation kernels, including during graph capture.

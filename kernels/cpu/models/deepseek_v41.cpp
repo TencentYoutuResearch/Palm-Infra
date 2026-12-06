@@ -6,6 +6,7 @@
 #include "kernels/cpu/matmul/matmul.h"
 #include "storage/range_transport.h"
 
+#include <climits>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -186,34 +187,61 @@ bool V41CompressorState::append(size_t position, size_t count, const float* kv,
         count > SIZE_MAX - position || count > SIZE_MAX / width_) return false;
     latent.clear();
     latent.reserve(((position % ratio_ + count) / ratio_) * width_);
+    // Token pairs that complete in this call, in the reference's layout:
+    // both members' values, then both members' gate scores.
+    std::vector<float> pairs, exponents;
     for (size_t i = 0; i < count; ++i) {
         const size_t slot = (position + i) % ratio_;
         std::copy_n(kv + i * width_, width_, kv_.data() + slot * width_);
         if (ratio_ == 2)
             std::copy_n(scores + i * width_, width_, scores_.data() + slot * width_);
         if (slot + 1 != ratio_) continue;
-
-        const size_t start = latent.size();
-        // The input has already been rounded to BF16. Accumulate its squares
-        // without serial FP32 drift before rounding the RMS statistic once.
-        // A latent one BF16 step away can change the next FP4 group's scale.
-        double square_sum = 0;
-        for (size_t j = 0; j < width_; ++j) {
-            float value = kv_[j];
-            if (ratio_ == 2) {
-                const float a = scores_[j], b = scores_[width_ + j];
-                const float maximum = std::max(a, b);
-                const float first = std::exp(a - maximum), second = std::exp(b - maximum);
-                value = (value * first + kv_[width_ + j] * second) / (first + second);
-            }
-            value = mollm_round_to_bf16(value);
-            latent.push_back(value);
-            square_sum += value * value;
+        if (ratio_ == 1) {
+            for (size_t j = 0; j < width_; ++j) latent.push_back(mollm_round_to_bf16(kv_[j]));
+            continue;
         }
-        const float mean_square = static_cast<float>(square_sum / double(width_));
-        const float rstd = 1.f / std::sqrt(mean_square + epsilon);
-        for (size_t j = 0; j < width_; ++j)
-            latent[start + j] = mollm_round_to_bf16(latent[start + j] * rstd * norm[j]);
+        pairs.insert(pairs.end(), kv_.begin(), kv_.begin() + 2 * width_);
+        for (size_t j = 0; j < width_; ++j) {
+            const float maximum = std::max(scores_[j], scores_[width_ + j]);
+            exponents.push_back(scores_[j] - maximum);
+            exponents.push_back(scores_[width_ + j] - maximum);
+        }
+    }
+    if (ratio_ == 2 && !pairs.empty()) {
+        // The reference pools on the GPU: softmax as exp / sum with the
+        // device's exponential, then two separately rounded products added.
+        dsv4_reference_exp(exponents.data(), exponents.size());
+        const size_t rows = pairs.size() / (2 * width_);
+        for (size_t row = 0; row < rows; ++row) {
+            const float* values = pairs.data() + row * 2 * width_;
+            const float* weights = exponents.data() + row * 2 * width_;
+            for (size_t j = 0; j < width_; ++j) {
+                const float first = weights[2 * j], second = weights[2 * j + 1];
+                const float sum = first + second;
+                // volatile keeps the compiler from fusing a product into the sum
+                volatile float left = values[j] * (first / sum);
+                volatile float right = values[width_ + j] * (second / sum);
+                latent.push_back(mollm_round_to_bf16(left + right));
+            }
+        }
+    }
+    const size_t rows = latent.size() / width_;
+    if (rows) {
+        // RMSNorm over the latents of this call. With a device, the mean of
+        // squares follows PyTorch's reduction order and its rsqrt; a latent
+        // one BF16 step away can change the next FP4 group's scale.
+        if (rows > size_t(INT_MAX) ||
+            !dsv4_reference_rms_norm(latent.data(), norm, int(rows), int(width_), epsilon)) {
+            for (size_t row = 0; row < rows; ++row) {
+                float* values = latent.data() + row * width_;
+                double square_sum = 0;
+                for (size_t j = 0; j < width_; ++j) square_sum += double(values[j]) * values[j];
+                const float mean_square = static_cast<float>(square_sum / double(width_));
+                const float rstd = 1.f / std::sqrt(mean_square + epsilon);
+                for (size_t j = 0; j < width_; ++j) values[j] = values[j] * rstd * norm[j];
+            }
+        }
+        mollm_round_to_bf16(latent.data(), latent.size());
     }
     next_position_ = position + count;
     return true;

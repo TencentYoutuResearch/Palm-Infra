@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "core/tensor.h"
 
 #include <vector>
@@ -49,6 +51,22 @@ struct Dsv4SparseAttentionConfig {
     bool quantize_full_kv = false;
     Dsv4RopeConfig rope;
 };
+
+// V4.1's reference kernel takes its exponentials from the GPU, whose expf ends
+// in a hardware approximation that host arithmetic cannot reproduce. A backend
+// with a device registers a batch evaluator here; it returns false when it
+// cannot serve a call, and the host's exp is used instead.
+using Dsv4ExpBatch = bool (*)(float* values, size_t count);
+void dsv4_set_reference_exp(Dsv4ExpBatch function);
+void dsv4_reference_exp(float* values, size_t count);
+
+// The same arrangement for RMSNorm: weight * (x * rsqrt(mean(x^2) + eps)) over
+// `rows` rows of `width`, in place, in PyTorch's CUDA reduction order with the
+// device's rsqrt. Returns false when no device evaluator served the call; the
+// values are then untouched.
+using Dsv4RmsNormBatch = bool (*)(float* values, const float* weight, int rows, int width, float epsilon);
+void dsv4_set_reference_rms_norm(Dsv4RmsNormBatch function);
+bool dsv4_reference_rms_norm(float* values, const float* weight, int rows, int width, float epsilon);
 
 // Stateful learned KV compression used by DeepSeek-V4.
 //
