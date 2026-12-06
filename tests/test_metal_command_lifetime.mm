@@ -1,4 +1,5 @@
 #include "backends/metal/command_context.h"
+#include "backends/metal/buffer_pool.h"
 #include "backends/metal/pipeline_cache.h"
 #include "backends/metal/state_snapshot.h"
 #include "backends/metal/backend.h"
@@ -20,6 +21,19 @@ int main(){@autoreleasepool {
         auto owner=std::make_shared<int>(42);std::weak_ptr<int> weak=owner;
         commands.retain_until_completed(owner);return weak;
     };
+    {
+        MetalBufferPool pool((__bridge void*)device);
+        __weak id<MTLBuffer> released[10]={};
+        for(int cycle=0;cycle<10;++cycle) {
+            void* buffer=pool.acquire(1024*1024);
+            released[cycle]=(__bridge id<MTLBuffer>)buffer;
+            std::memset(MetalBufferPool::contents(buffer),0,64);
+            pool.release(buffer,1024*1024);pool.clear();
+        }
+        int retained=0;for(auto buffer:released)retained+=buffer!=nil;
+        std::printf("POOL_CONTENTS RETAINED_BUFFERS %d/10\n",retained);
+        check(retained==0,"pool contents access does not postpone released buffer destruction");
+    }
     bool failed=false;
     {
         const char* library_path=std::getenv("MOLLM_METAL_LIBRARY");

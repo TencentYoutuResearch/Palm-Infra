@@ -72,7 +72,10 @@ void MetalBufferPool::release(void* buffer, size_t /*bytes*/) {
 
 void* MetalBufferPool::contents(void* buffer) {
     if (!buffer) return nullptr;
-    id<MTLBuffer> mtl = (__bridge id<MTLBuffer>)buffer;
+    // contents returns an interior pointer. The pool/caller already owns the
+    // buffer; a precise local lifetime prevents ARC extending it into the
+    // caller's autorelease pool after release()/clear().
+    id<MTLBuffer> mtl __attribute__((objc_precise_lifetime)) = (__bridge id<MTLBuffer>)buffer;
     return [mtl contents];
 }
 

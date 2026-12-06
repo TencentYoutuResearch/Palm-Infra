@@ -1783,3 +1783,13 @@ replacement, and fallback for per-buffer allocation limits. Model checks compare
 force 127 replays with identical 128 IDs, and exercise real eviction in a
 512 MiB cache with identical 16 IDs. Sources, logs, monitoring records and
 reproduction scripts are in `bench-results/metal-expert-pair-storage/`.
+
+The shared scratch-pool `contents()` helper also needs a precise ARC receiver
+lifetime: otherwise an interior-pointer return retains each accessed buffer
+until the caller autorelease pool drains, even after `clear()`. A bounded
+10 x 1 MiB weak-MTLBuffer regression changes from 10 retained objects to zero
+without draining that pool. The caller/pool still owns the returned pointer;
+GPU submission and pool-reuse rules are unchanged. This is a resource-lifetime
+fix, with no claimed throughput benefit or claim that the separate persistent
+argument-table drift above is resolved. Guarded reproduction logs are in
+`bench-results/metal-resource-lifetime/pool-{before,after}.log`.
