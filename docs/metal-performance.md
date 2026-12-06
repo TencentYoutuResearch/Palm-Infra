@@ -1815,3 +1815,18 @@ swap growth zero, and disk free stays above 58.66 GiB. This is a bounded memory
 and correctness check, not a throughput experiment or an unbounded leak proof.
 Artifacts: `bench-results/metal-tables-lifetime-model/` (sources, hashes, logs,
 monitoring and summary); temporary archives and objects were removed.
+
+The same fixed-input diagnostic was rerun on a88d5b8 after resource allocation
+and lifetime fixes: four independent sequential processes per mode, one warmup
+and three measurements each, ABBA then BAAB; every actual model PID guarded.
+Overall medians are resident 51.385737 and cache 50.013350 tok/s (97.33%), but
+individual throughput ranges are 31.47–65.19 and 31.33–58.44 respectively; the
+two block ratios are 87.97% and 99.25%. This large frequency variation prevents
+claiming a stable 97% resident ratio or a reliable improvement over b841dc0.
+CPU medians remain 0.212516 versus 0.551178 seconds per 127 steps, indicating
+substantial cache-path host overhead remains. Both modes predict the same IDs
+at all 128 positions, though 14 differ identically from the forced input trace;
+this does not establish identical raw logits. All timed misses/transfers/replays
+are zero. Peak sampled footprint is 22654.89 MiB, swap growth zero, disk free
+at least 58.65 GiB. Full protocol, per-process results, monitoring and sources:
+`bench-results/metal-resident-gap-a88/`. Intermediate archives/objects removed.
