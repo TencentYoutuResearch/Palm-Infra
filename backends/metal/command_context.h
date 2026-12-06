@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -54,6 +55,10 @@ public:
     };
     void record_schedule(const char* name,double milliseconds);
     void record_completed_command(id<MTLCommandBuffer> command);
+    // Native cache leases and indirect tables remain alive until their command
+    // is complete, without forcing an operator-local wait.
+    void retain_until_completed(std::shared_ptr<void> owner);
+    void release_completed_owners();
     void release_or_defer(void* buffer, size_t bytes);
     // Scratch remains unavailable for reuse until end_graph() completes all
     // queue work, including any asynchronously submitted graph prefixes.
@@ -71,6 +76,7 @@ public:
     std::vector<std::pair<void*, size_t>> pending_free;
 
 private:
+    std::vector<std::pair<id<MTLCommandBuffer>,std::shared_ptr<void>>> pending_owners_;
     MetalBufferPool* pool_ = nullptr;
     double gpu_time_ms_ = 0.0;
     uint64_t gpu_graphs_ = 0;

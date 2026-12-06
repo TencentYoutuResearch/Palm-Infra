@@ -520,6 +520,8 @@ int main(int argc,char** argv) {
         if(resident && m<=32)
             check(!cache.clear_resident(),"device routing table pins resident allocations until backend teardown");
         check(!cache.set_weight_storage_allocator(allocate),"live weight allocations reject allocator replacement");
+        if(!resident && m==1)
+            check(cache.clear_resident(),"demand expert batch releases leases before backend teardown");
         runner.reset(); // Backend releases persistent resident-table leases first.
         check(cache.clear_resident(),"GPU completion releases every native expert lease");
         check(std::all_of(allocations.begin(),allocations.end(),[](const auto& p){return p.expired();}),

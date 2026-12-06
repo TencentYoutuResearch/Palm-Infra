@@ -17,7 +17,30 @@ MetalCommandContext::MetalCommandContext(void* queue_handle,
       pool_(pool),
       signpost_log_(os_log_create("com.mollm.metal", "profiling")) {}
 
-MetalCommandContext::~MetalCommandContext() = default;
+MetalCommandContext::~MetalCommandContext() {
+    if(!pending_owners_.empty()) {
+        bool failed=false;
+        end_graph(failed);
+        for(auto& pending:pending_owners_) {
+            if(pending.first.status==MTLCommandBufferStatusCommitted ||
+               pending.first.status==MTLCommandBufferStatusScheduled)
+                [pending.first waitUntilCompleted];
+        }
+        pending_owners_.clear();
+    }
+}
+
+void MetalCommandContext::retain_until_completed(std::shared_ptr<void> owner) {
+    if(owner && cmd)pending_owners_.emplace_back(cmd,std::move(owner));
+}
+
+void MetalCommandContext::release_completed_owners() {
+    pending_owners_.erase(std::remove_if(pending_owners_.begin(),pending_owners_.end(),
+        [](const auto& pending) {
+            return pending.first.status==MTLCommandBufferStatusCompleted ||
+                   pending.first.status==MTLCommandBufferStatusError;
+        }),pending_owners_.end());
+}
 
 void MetalCommandContext::begin_graph() {
     cmd = [queue commandBuffer];
@@ -50,10 +73,11 @@ void MetalCommandContext::synchronize_for_host_read(bool& dispatch_failed) {
         [enc endEncoding];
         enc = nil;
     }
-    if (!cmd) return;
+    if (!cmd) {release_completed_owners();return;}
     [cmd commit];
     [cmd waitUntilCompleted];
     record_completed_command(cmd);
+    release_completed_owners();
     if (cmd.status == MTLCommandBufferStatusError) {
         NSError* error = cmd.error;
         std::fprintf(stderr, "MetalBackend: host-read sync failed: %s\n",
@@ -72,6 +96,7 @@ void MetalCommandContext::sync_point(bool& dispatch_failed) {
     if (cmd) {
         [cmd commit];
         [cmd waitUntilCompleted];
+        release_completed_owners();
         if (cmd.status == MTLCommandBufferStatusError) {
             NSError* error = cmd.error;
             std::fprintf(stderr,
@@ -130,6 +155,7 @@ void MetalCommandContext::end_graph(bool& dispatch_failed) {
         [cmd commit];
         [cmd waitUntilCompleted];
         record_completed_command(cmd);
+        release_completed_owners();
         if (cmd.status == MTLCommandBufferStatusError) {
             NSError* error = cmd.error;
             std::fprintf(stderr, "MetalBackend: command buffer error: %s\n",
@@ -149,6 +175,7 @@ void MetalCommandContext::end_graph(bool& dispatch_failed) {
         }
         cmd = nil;
     }
+    release_completed_owners();
     for (const auto& pending : pending_free)
         pool_->release(pending.first, pending.second);
     pending_free.clear();

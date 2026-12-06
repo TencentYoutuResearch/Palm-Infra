@@ -4,6 +4,37 @@ Optimizations belong to the backend's operators, storage formats and provider
 capabilities. Dispatch must not depend on a model name. Qwen4-35B-A3B is one
 local validation package; its name is not a kernel-selection condition.
 
+## Batch ready NVFP4 experts from the demand cache
+
+Single-token Metal MoE can borrow just the selected, already-ready native cache
+entries and submit their projections through one temporary argument table.
+The table and leases belong to the current command, rather than the model.
+The command context releases them after GPU completion at an existing host-read
+or graph boundary, removing the operator-local completion wait. A missing,
+loading or host-only entry keeps the bounded streaming/copy path. A demand
+cache remains evictable and never gains permanent resident-layer leases.
+Score order is preserved for cross-token cache retention; projection/reduction
+use expert order. No new kernel or runtime switch is added.
+
+On M5 Pro, the same 33-token real chat prompt with greedy 128-token generation,
+threads4, ctx2048 and a 12GiB cache reaches zero prefill/decode misses and zero
+expert transport bytes after warmup. The final frozen BAAB comparison
+(warmup2/repeat3) measured **29.205 → 34.390 decode tok/s**, a median paired
+**+17.20%**. All twelve generated sequences match. An earlier pre-cleanup ABBA
+measured +19.80%; use the final frozen result for this implementation.
+This is a demand-cache improvement, not parity with resident execution:
+CPU routing readback still requires one host synchronization per layer.
+
+All 108 CTests pass. GPU Validation covers extended provider/Metal operations
+and command-owner lifetimes, plus matched real-model 64-token output. The
+105/467-target decode loss CSVs are byte-identical to the previous demand path.
+Tests check host-only recycling, native cache offsets/layouts, release before
+backend teardown, asynchronous command prefixes and context destruction.
+Matched 512MiB-cache generation retains all 128 token IDs; its I/O-heavy timing
+is recorded separately and is not an all-hit throughput claim. Protocol,
+frozen binaries/metallibs and logs are under
+`bench-results/metal-demand-selected-batch/`.
+
 ## Fold scalar output scaling into pointwise activation fusion
 
 The generic executor can extend its existing MUL → SiLU/sigmoid fusion through
