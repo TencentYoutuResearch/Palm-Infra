@@ -56,12 +56,21 @@ struct MetalStateSnapshotPool::Impl {
         std::vector<Entry> entries;
         id<MTLBuffer> storage = nil;
         size_t size = 0;
+        mutable id<MTLCommandBuffer> backup_command = nil;
         explicit Snapshot(std::shared_ptr<Impl> pool) : owner(std::move(pool)) {}
         ~Snapshot() override {
+            wait(); // Never recycle backing while an abandoned capture is still writing it.
             if (storage && (!owner->idle || storage.length > owner->idle.length)) owner->idle = storage;
         }
         size_t bytes() const override { return size; }
-        bool copy(bool restore) const {
+        bool wait() const override {
+            if (!backup_command) return entries.empty();
+            const auto status = backup_command.status;
+            if (status == MTLCommandBufferStatusCommitted || status == MTLCommandBufferStatusScheduled)
+                [backup_command waitUntilCompleted];
+            return backup_command.status == MTLCommandBufferStatusCompleted;
+        }
+        bool copy(bool restore, bool synchronous = true) const {
             if (entries.empty()) return true;
             @autoreleasepool {
                 auto command = [owner->queue commandBuffer];
@@ -76,7 +85,9 @@ struct MetalStateSnapshotPool::Impl {
                                    toBuffer:storage destinationOffset:e.backup_offset size:e.bytes];
                 }
                 [blit endEncoding];
+                if (!restore) backup_command = command;
                 [command commit];
+                if (!synchronous) return true;
                 [command waitUntilCompleted];
                 return command.status == MTLCommandBufferStatusCompleted;
             }
@@ -88,7 +99,7 @@ struct MetalStateSnapshotPool::Impl {
                     e.tensor->device.offset != e.offset || e.tensor->data != e.host ||
                     e.tensor->view_span_bytes() != e.bytes)
                     return false;
-            return entries.empty() || (owner->synchronize() && copy(true));
+            return entries.empty() || (wait() && owner->synchronize() && copy(true));
         }
     };
 };
@@ -107,7 +118,7 @@ bool MetalStateSnapshotPool::supports(const std::vector<Tensor*>& states) const 
     return impl_->collect(states, entries, allocation, bytes);
 }
 
-std::unique_ptr<BackendStateSnapshot> MetalStateSnapshotPool::capture(const std::vector<Tensor*>& states) {
+std::unique_ptr<BackendStateSnapshot> MetalStateSnapshotPool::capture(const std::vector<Tensor*>& states, bool device_ordered) {
     auto snapshot = std::make_unique<Impl::Snapshot>(impl_);
     size_t allocation;
     if (!impl_->collect(states, snapshot->entries, allocation, snapshot->size)) return {};
@@ -120,6 +131,12 @@ std::unique_ptr<BackendStateSnapshot> MetalStateSnapshotPool::capture(const std:
             snapshot->storage = [impl_->queue.device newBufferWithLength:allocation options:MTLResourceStorageModeShared];
         if (!snapshot->storage) return {};
     }
-    if (!snapshot->copy(false)) return {};
+    // Cross-buffer ordering relies on tracked resources on the decode queue.
+    // Other callers/resources retain the synchronous contract.
+    const bool queued = device_ordered && impl_->commands && impl_->commands->queue == impl_->queue &&
+        std::all_of(snapshot->entries.begin(), snapshot->entries.end(), [](const Impl::Entry& entry) {
+            return entry.buffer.hazardTrackingMode == MTLHazardTrackingModeTracked;
+        });
+    if (!snapshot->copy(false, !queued)) return {};
     return snapshot;
 }

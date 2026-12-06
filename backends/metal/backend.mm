@@ -439,6 +439,13 @@ std::unique_ptr<BackendStateSnapshot> MetalBackend::capture_state_snapshot(const
     return snapshot;
 }
 
+std::unique_ptr<BackendStateSnapshot> MetalBackend::capture_device_state_snapshot(const std::vector<Tensor*>& states) {
+    if (!supports_state_snapshot(states)) return {};
+    auto snapshot = impl_->state_snapshots->capture(states, true);
+    if (!snapshot) impl_->dispatch_failed = true;
+    return snapshot;
+}
+
 // Debug: commit + wait after each op so intermediate device buffers are
 // host-readable for per-node CPU/Metal diffing. Enabled by MOLLM_METAL_SYNC_EACH.
 void MetalBackend::sync_point() {

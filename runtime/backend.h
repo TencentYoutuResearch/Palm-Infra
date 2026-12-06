@@ -52,6 +52,8 @@ public:
     virtual ~BackendStateSnapshot() = default;
     virtual bool restore() const = 0;
     virtual size_t bytes() const = 0;
+    // Completes a queued capture before host mutation or accepting a trial.
+    virtual bool wait() const { return true; }
 };
 
 // Optional native expert-cache trial. The backend/provider outlive this scope.
@@ -295,6 +297,11 @@ public:
     virtual void end_state_prefixes() {}
     virtual std::unique_ptr<BackendStateSnapshot> capture_state_snapshot(
         const std::vector<Tensor*>&) { return nullptr; }
+    // GPU-only continuation: state writes must use this backend's ordered device
+    // stream until snapshot.wait(). Host users keep synchronous capture above.
+    virtual std::unique_ptr<BackendStateSnapshot> capture_device_state_snapshot(
+        const std::vector<Tensor*>& states) { return capture_state_snapshot(states); }
+
 
     /// Explicit tensor transfer boundary. Device backends override these;
     /// the CPU implementation copies from ordinary host storage. Offsets are

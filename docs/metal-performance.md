@@ -1659,3 +1659,44 @@ Scheduling counters confirm 40
 table builds and 2440 reuses across the two enabled generations. Artifacts and
 reproducible control sources are in `bench-results/metal-ready-descriptor-cache/`
 in the workspace; controls are not part of the production build.
+
+## Queue recurrent backups before GPU-only cache trials
+
+Profiling the 2935eb4 ready-cache path over 127 steps measured 57 ms snapshot
+construction, 18 ms lease release, 11 ms replay-coverage proof and 224 ms state
+capture. These are instrumented inclusive wall times (commit includes release),
+not additive CPU costs. This pointed to capture's immediate GPU wait rather
+than individual lease-release locks.
+
+`capture_device_state_snapshot` permits GPU-only continuation on the backend's
+ordered stream, while the existing capture API remains synchronous for host
+callers. Metal queues the complete native blit backup before decode, allowing
+CPU preparation to overlap it. This applies only to tracked state resources on
+the same `MTLCommandQueue`; other cases keep synchronous capture. The ordering
+uses [command queue submission order](https://developer.apple.com/documentation/metal/mtlcommandbuffer)
+and [tracked resource synchronization](https://developer.apple.com/documentation/metal/resource-synchronization).
+The snapshot retains the command and buffers, checks completion before accepting
+a trial/restoring, and drains an abandoned capture before recycling storage.
+No backup bytes, replay coverage, expert policy or sampling state are omitted.
+
+The production implementation's 12 randomized complementary-position pairs
+used the same Engine/cache/weights, pp33/tg128 (127 timed steps), 12 GiB cache,
+threads4, ctx2048 and eight I/O workers. Artifact-only controls toggle queued
+capture; both arms include the new API/completion checks. Median paired
+throughput improves 2.63% (10/12 positive, range -0.78% to +4.63%). CPU time
+increases 2.32% paired; this is a scheduling-overlap gain, not a CPU reduction.
+All 24 sequences match with zero timed misses, transferred bytes or replays.
+The earlier prototype independently measured +2.28%, 12/12 positive, before the
+final guards/API were added; its data is retained separately, not pooled.
+
+All 109 CTests pass, and Metal validation passes the extended/native lifetime
+tests. New coverage includes ordered shared/private states, multiple live
+snapshots, abandoned-copy reuse, explicit completion before host mutation,
+untracked-resource fallback, empty captures and snapshots surviving backend
+teardown. Direct model tests compare all 31 x 248320 raw logits bit for bit,
+assert 31 active transactions per arm and 31 queued captures in the enabled arm.
+The forced-miss test asserts 127 queued captures/replays with all 128 greedy IDs
+matching and zero I/O. Artifact sources/logs are under
+`bench-results/metal-queued-state-backup/` in the workspace. A separate gate-scale
+classification trial was rejected (-0.33% paired throughput); no production
+implementation or switch from that trial remains.

@@ -14,7 +14,10 @@ public:
     MetalStateSnapshotPool(void* queue, MetalCommandContext* commands);
     ~MetalStateSnapshotPool();
     bool supports(const std::vector<Tensor*>& states) const;
-    std::unique_ptr<BackendStateSnapshot> capture(const std::vector<Tensor*>& states);
+    // Device-ordered captures may return before copying finishes. Until wait(),
+    // callers may mutate state only through this context/queue, never the CPU.
+    std::unique_ptr<BackendStateSnapshot> capture(const std::vector<Tensor*>& states,
+        bool device_ordered = false);
     // Called after the backend drains its commands. Existing snapshots retain
     // the queue and buffers, without a dangling command-context pointer.
     void detach();

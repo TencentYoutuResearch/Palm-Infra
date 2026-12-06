@@ -172,6 +172,53 @@ int main(){@autoreleasepool {
         commands.end_graph(failed);snapshots.detach();
     }
     {
+        MetalCommandContext commands((__bridge void*)queue,nullptr);
+        MetalStateSnapshotPool snapshots((__bridge void*)queue,&commands);
+        auto shared=[device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        auto hidden=[device newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+        auto staging=[device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        Tensor a=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1024,1,1,1,shared.contents);
+        Tensor b=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,1024,1,1,1,nullptr);
+        a.device.buffer=(__bridge void*)shared;b.device.buffer=(__bridge void*)hidden;
+        check(shared.hazardTrackingMode==MTLHazardTrackingModeTracked && hidden.hazardTrackingMode==MTLHazardTrackingModeTracked,
+              "ordered backup test uses tracked shared and private states");
+        auto fill=[&](uint8_t value) {
+            auto command=[queue commandBuffer];auto enc=[command blitCommandEncoder];
+            for(id<MTLBuffer> buffer:{shared,hidden})[enc fillBuffer:buffer range:NSMakeRange(0,4096) value:value];
+            [enc endEncoding];[command commit];return command;
+        };
+        auto matches=[&](uint8_t value) {
+            auto command=[queue commandBuffer];auto enc=[command blitCommandEncoder];
+            [enc copyFromBuffer:hidden sourceOffset:0 toBuffer:staging destinationOffset:0 size:4096];
+            [enc endEncoding];[command commit];[command waitUntilCompleted];
+            bool pass=command.status==MTLCommandBufferStatusCompleted;
+            for(size_t n=0;n<4096;++n)pass&=static_cast<uint8_t*>(shared.contents)[n]==value && static_cast<uint8_t*>(staging.contents)[n]==value;
+            return pass;
+        };
+        fill(0x31);auto first=snapshots.capture({&a,&b},true);
+        fill(0x52);auto second=snapshots.capture({&a,&b},true);
+        auto last=fill(0x74);[last waitUntilCompleted];
+        check(first && second && first->wait() && second->wait() && matches(0x74),
+              "queued captures complete without changing later GPU state writes");
+        check(first && first->restore() && matches(0x31) && second && second->restore() && matches(0x52),
+              "same-queue backup ordering preserves distinct shared/private checkpoints");
+        auto abandoned=snapshots.capture({&a,&b},true);abandoned.reset();
+        std::memset(shared.contents,0x19,4096);
+        auto reused=snapshots.capture({&a},true);
+        check(reused && reused->wait(),"abandoned queued copy completes before its backing is recycled");
+        std::memset(shared.contents,0,4096);
+        check(reused && reused->restore() && static_cast<uint8_t*>(shared.contents)[0]==0x19,
+              "queued snapshot can synchronize before coherent CPU state edits");
+        auto untracked=[device newBufferWithLength:4096 options:MTLResourceStorageModeShared|MTLResourceHazardTrackingModeUntracked];
+        Tensor u=a;u.data=untracked.contents;u.device.buffer=(__bridge void*)untracked;
+        std::memset(u.data,0x48,4096);auto fallback=snapshots.capture({&u},true);
+        std::memset(u.data,0,4096);
+        check(fallback && fallback->wait() && fallback->restore() && static_cast<uint8_t*>(u.data)[0]==0x48,
+              "untracked resources retain synchronous capture semantics");
+        auto empty=snapshots.capture({},true);
+        check(empty && empty->wait() && empty->restore() && !empty->bytes(),"empty queued snapshot is immediately complete");
+    }
+    for(bool queued:{false,true}) {
         Tensor state=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,8,1);
         std::unique_ptr<BackendStateSnapshot> saved;
         {
@@ -180,9 +227,10 @@ int main(){@autoreleasepool {
             backend.alloc_persistent(state,state.nbytes());
             std::memset(state.data,0x42,state.nbytes());
             check(backend.supports_state_snapshot({&state}),"backend admits native persistent state");
-            saved=backend.capture_state_snapshot({&state});
+            saved=queued?backend.capture_device_state_snapshot({&state}):backend.capture_state_snapshot({&state});
         }
         if(!saved)return 1;
+        check(saved->wait(),"snapshot completes after backend teardown before host mutation");
         std::memset(state.data,0,state.nbytes());
         check(saved->restore() && static_cast<uint8_t*>(state.data)[0]==0x42,
             "snapshot owns its queue and state backing after backend teardown");

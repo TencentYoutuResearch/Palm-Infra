@@ -1586,13 +1586,13 @@ int LLMEngine::decode(int token_id) {
     }
     if(!mollm::detail::decode_replay_states_covered(graph_decode_,states,append_only) ||
        !accelerator_backend_->supports_state_snapshot(states))return decode_step(token_id,true);
-    auto checkpoint=accelerator_backend_->capture_state_snapshot(states);
+    auto checkpoint=accelerator_backend_->capture_device_state_snapshot(states);
     if(!checkpoint)return -1;
     const int start=past_len_;const auto sampler=sampler_;
     expert_cache_->begin_forward_pass(exec_ctx_decode_.moe_cross_layer_prefetch);
     if(!transaction->start())return decode_step(token_id,false);
     const int result=decode_step(token_id,false);
-    if(result>=0 && !accelerator_backend_->dispatch_failed() && transaction->commit())return result;
+    if(result>=0 && !accelerator_backend_->dispatch_failed() && checkpoint->wait() && transaction->commit())return result;
     transaction->abort();
     if(!checkpoint->restore())return -1;
     past_len_=start;sampler_=sampler;
