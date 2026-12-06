@@ -35,6 +35,25 @@ is recorded separately and is not an all-hit throughput claim. Protocol,
 frozen binaries/metallibs and logs are under
 `bench-results/metal-demand-selected-batch/`.
 
+## Reuse temporary demand-cache descriptor buffers
+
+Ready NVFP4 cache batches allocate their argument tables from the existing
+Metal graph scratch pool. Tables are cleared before filling the current route,
+so unselected IDs cannot retain stale pointers. The pool reuses buffers only
+after graph completion; resident tables keep their model lifetime. Weight
+leases, eviction, transport, kernels and arithmetic are unchanged.
+
+The same all-hit 12GiB real-prompt protocol above measured
+**35.590 → 36.480 tok/s (+2.62% paired)** in ABBA (warmup1/repeat3), and
+**35.450 → 36.315 (+2.42%)** in reverse BAAB (warmup2/repeat3).
+All24 generated sequences match and timed decode misses are zero; a late
+31.95tok/s candidate sample remains included. All108 tests pass, including
+new repeated-graph/changed-route provider checks. Extended tests and a matched
+64-token model pass GPU Validation;105/467-target decode loss CSVs are
+byte-identical. An earlier reverse run contaminated by overlapping test
+compilation is explicitly invalidated and excluded. Frozen pairs, hashes and
+raw logs are under `bench-results/metal-demand-table-pool/`.
+
 ## Fold scalar output scaling into pointwise activation fusion
 
 The generic executor can extend its existing MUL → SiLU/sigmoid fusion through

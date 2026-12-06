@@ -54,7 +54,7 @@ private:
     std::unordered_map<const ExpertSource*,std::shared_ptr<Nvfp4ExpertBatch>> nvfp4_resident_layers_;
     std::shared_ptr<Nvfp4ExpertBatch> nvfp4_resident_layer(const ExpertSource*,const ExpertSource*,int);
     std::shared_ptr<Nvfp4ExpertBatch> make_nvfp4_expert_batch(const ExpertSource*,
-        std::vector<ExpertLease>,const std::vector<int>&,int);
+        std::vector<ExpertLease>,const std::vector<int>&,int,bool temporary=false);
     bool nvfp4_reduce_scales_normal(Nvfp4ExpertBatch&);
     bool prepare_nvfp4_reduce_scales(Nvfp4ExpertBatch&);
     bool dispatch_nvfp4(const GraphNode&, const std::vector<const Tensor*>&, Tensor&, bool);

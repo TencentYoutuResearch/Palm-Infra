@@ -488,6 +488,23 @@ int main(int argc,char** argv) {
         runner->set_operator_fallback_policy(OperatorFallbackPolicy::REQUIRE_NATIVE);
         run(*runner,OpType::MOE,inputs,out,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{route_scale,limit,-1});
         check(close(out,reference,2e-3f),"native storage MoE parity across expert waves");
+        if(!resident && m==1) {
+            // Reuse transient descriptors across graphs with different route IDs.
+            // Previously referenced experts must not leak into the new table.
+            std::vector<float> initial(out.ptr<float>(),out.ptr<float>()+h);
+            std::vector<__fp16> original(router.ptr<__fp16>(),router.ptr<__fp16>()+e*h);
+            for(int shift:{1,2}) {
+                for(int expert=0;expert<e;++expert)
+                    std::copy_n(original.data()+((expert+shift)%e)*h,h,router.ptr<__fp16>()+expert*h);
+                check(kernel_qwen3_moe(inputs,ref,nullptr,h,e,top,i,i,0,true,shared,1,1,route_scale,true,-1,-1,-1,limit,-1),
+                    "changed-route native provider host reference");
+                run(*runner,OpType::MOE,inputs,out,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{route_scale,limit,-1});
+                check(close(out,reference,2e-3f),"reused demand descriptors follow changed expert IDs");
+            }
+            std::copy(original.begin(),original.end(),router.ptr<__fp16>());
+            run(*runner,OpType::MOE,inputs,out,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{route_scale,limit,-1});
+            check(std::memcmp(out.data,initial.data(),h*4)==0,"reused demand descriptors preserve original output bits");
+        }
         if(resident && m==1 && h>=128) {
             // Test varied per-row/global scales against the exact unfused GPU
             // path. The CPU quantized reference is not a bitwise FP32 oracle

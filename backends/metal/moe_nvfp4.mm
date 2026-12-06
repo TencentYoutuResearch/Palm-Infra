@@ -43,7 +43,7 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::nvfp4_resident_layer
 }
 
 std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_batch(
-        const ExpertSource* down,std::vector<ExpertLease> leases,const std::vector<int>& ids,int experts) {
+        const ExpertSource* down,std::vector<ExpertLease> leases,const std::vector<int>& ids,int experts,bool temporary) {
     if(leases.empty() || leases.size()!=ids.size())return {};
     auto layer=std::make_shared<Nvfp4ExpertBatch>();layer->down_source=down;
     layer->leases=std::move(leases);
@@ -52,8 +52,14 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_ba
     std::unordered_set<void*> resource_handles;
     for(int projection=0;projection<2;++projection) {
         const size_t property_bytes=size_t(experts)*sizeof(uint32_t);
-        id<MTLBuffer> table=[device_ newBufferWithLength:arguments.encodedLength+property_bytes options:MTLResourceStorageModeShared];
+        const size_t table_bytes=arguments.encodedLength+property_bytes;
+        id<MTLBuffer> table=temporary?
+            (__bridge id<MTLBuffer>)commands_->acquire_graph_scratch(table_bytes):
+            [device_ newBufferWithLength:table_bytes options:MTLResourceStorageModeShared];
         if(!table)return {};
+        // Reused descriptors must not retain stale pointers for unselected IDs.
+        // The graph scratch pool cannot recycle this table before GPU completion.
+        if(temporary)std::memset(table.contents,0,table_bytes);
         layer->scale_class_offset=arguments.encodedLength;
         // GPU-owned classification: 0=unknown, 1=positive normal, 2=other.
         std::memset(static_cast<uint8_t*>(table.contents)+arguments.encodedLength,0,property_bytes);
@@ -271,7 +277,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
                 if(!native)break;
             }
             if(native) {
-                expert_batch=make_nvfp4_expert_batch(down_source,std::move(leases),selected,experts);
+                expert_batch=make_nvfp4_expert_batch(down_source,std::move(leases),selected,experts,true);
                 if(!expert_batch)return false;
                 // Partial tables contain only this route's pinned weights.
                 // Keep all leases through the final device completion, including
