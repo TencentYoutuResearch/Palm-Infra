@@ -1617,3 +1617,45 @@ only a small local improvement. All 24 generated sequences match, the separate
 105-target loss CSV is byte-identical, and all 103 CTests pass. Captured host
 binaries and their matching shader libraries, raw logs, hashes and a rerun
 script are in `bench-results/metal-selected-simdgroups/` in the workspace.
+
+## Reuse ready-cache descriptors without retaining expert weights
+
+Ready snapshots now expose an optional opaque layout token. The cache replaces
+it under its mutex when an entry becomes ready, is removed, or the cache is
+cleared. Epoch/route accounting alone preserves the token. Providers without a
+token keep the transient descriptor path.
+
+Metal reuses the two encoded NVFP4 argument tables and the deduplicated resource
+address list when source identities, expert geometry and token match. Cached
+addresses are unowned: the current snapshot still pins the actual entries and
+the current command batch retains its resources through GPU completion. A new
+generation allocates new tables; an in-flight batch can keep its old tables.
+There is no persistent expert lease, cache-policy change, model-name dispatch,
+shader arithmetic change, or new production debug switch.
+
+On M5 Pro, token-interleaved randomized complementary-position comparisons used
+one Engine/cache/weight set, a 33-token prompt, 128 greedy outputs (127 timed
+steps), 12 GiB cache, threads4, ctx2048 and eight I/O workers. Each of 12 pairs
+executes each token position once per mode. Disabling reuse in an artifact-only
+control retains the former transient-table/resource-enumeration path; both
+modes use the current ready-snapshot API and GPU decode transaction. Median
+paired throughput improves 1.37% (10/12 pairs positive, range -1.18% to +3.11%).
+Median paired CPU reduction is 19.48%, with all 12 pairs improving; CPU medians
+are 0.976353 -> 0.780819 seconds per 127 steps. Absolute rates vary with GPU
+frequency and are not comparable to earlier runs. All 24 sequences match,
+with zero timed misses, transport bytes or replays. The initial table-only
+prototype saved 1.46% CPU but just 0.13% throughput; rebuilding the resource
+hash set each step erased most of its benefit, so that implementation was
+replaced rather than retained behind a switch.
+
+All 109 CTests pass. Tests cover token stability across accounting/epochs,
+invalidation on ready publication/eviction/clear/reload, loading-entry exclusion,
+weight release while encoded tables remain alive, and exact GPU output after
+clearing/reloading the same sources while the backend remains alive. A direct
+model comparison checks all 31 x 248320 raw logits bit for bit before sampling,
+with active GPU transactions in both modes. A forced-miss test performs 127
+rollbacks/replays while preserving all 128 greedy token IDs and zero I/O.
+Scheduling counters confirm 40
+table builds and 2440 reuses across the two enabled generations. Artifacts and
+reproducible control sources are in `bench-results/metal-ready-descriptor-cache/`
+in the workspace; controls are not part of the production build.

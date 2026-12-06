@@ -505,6 +505,33 @@ int main(int argc,char** argv) {
             run(*runner,OpType::MOE,inputs,out,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{route_scale,limit,-1});
             check(std::memcmp(out.data,initial.data(),h*4)==0,"reused demand descriptors preserve original output bits");
         }
+        if(!resident && m==1 && h==128 && !shared && !packed) {
+            std::vector<float> expected(out.ptr<float>(),out.ptr<float>()+h);
+            std::vector<int> all(e);for(int id=0;id<e;++id)all[id]=id;
+            Graph plan;plan.nodes.resize(inputs.size()+1);plan.runtime.tensors.resize(plan.nodes.size());
+            for(size_t n=0;n<inputs.size();++n)plan.runtime.tensors[n]=*inputs[n];
+            auto& node=plan.nodes.back();node.op_type=OpType::MOE;
+            for(size_t n=0;n<inputs.size();++n)node.inputs.push_back(n);
+            node.params.i32={h,e,top,i,i,0,1,0,1,1,1,-1,-1,-1};node.params.f32={route_scale,limit,-1};
+            auto warm=[&] {
+                for(int id:all){ExpertLease l;check(cache.borrow_native(gate_source,down_source,id,l,true),"warm ready descriptor member");l.finish_use();}
+                for(int pass=0;pass<2;++pass){cache.begin_forward_pass();check(cache.request_many(gate_source,down_source,all),"establish hot ready descriptor history");}
+            };
+            auto trial=[&] {
+                auto tx=runner->prepare_expert_transaction(plan);
+                check(bool(tx),"native backend admits warmed descriptor transaction");if(!tx)return;
+                cache.begin_forward_pass();check(tx->start(),"ready descriptor snapshot starts");
+                runner->begin_execution();runner->begin_graph();runner->dispatch(node,inputs,&out,nullptr);runner->end_graph();
+                check(!runner->dispatch_failed(),"ready descriptor dispatch");
+                check(tx->commit(),"ready descriptor transaction commits actual GPU routes");
+                check(std::memcmp(out.data,expected.data(),h*4)==0,"ready descriptor reuse preserves ordinary GPU output bits");
+            };
+            warm();trial();trial();
+            check(cache.clear_resident(),"cached descriptors do not pin ready expert allocations");
+            check(std::all_of(allocations.begin(),allocations.end(),[](const auto& p){return p.expired();}),
+                  "cached descriptors release all native allocation owners");
+            warm();trial(); // Same source IDs with new native allocations must rebuild tables.
+        }
         if(m==1 && h>=128) {
             // Test varied per-row/global scales against the exact unfused GPU
             // path. The CPU quantized reference is not a bitwise FP32 oracle

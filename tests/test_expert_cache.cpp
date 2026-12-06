@@ -644,6 +644,29 @@ void test_ready_transactions() {
         check(cache.evict(g0, d0, 0), "last view release returns ordinary eviction eligibility");
     }
     {
+        MoeExpertCache cache;setup(cache,24);warm(cache,1,1);
+        auto* g=cache.find_source("g0");auto* d=cache.find_source("d0");
+        auto token=[&] {
+            auto tx=cache.begin_ready_transaction();auto view=tx->snapshot(g,d);
+            check(bool(view),"ready token probe has at least one ready member");
+            auto result=view?view->layout_token():std::shared_ptr<const void>{};tx->abort();return result;
+        };
+        auto original=token();
+        check(bool(original) && token()==original,"unchanged ready bindings share an opaque layout token");
+        cache.begin_forward_pass();
+        check(cache.request_many(g,d,{0}) && token()==original,"route accounting and epochs preserve descriptor identity");
+        ExpertLease lease;
+        check(cache.borrow_native(g,d,1,lease,true),"publish another ready descriptor member");lease.finish_use();
+        auto added=token();check(added!=original,"ready publication invalidates descriptor identity");
+        check(cache.evict(g,d,1),"evict an unpinned ready member");
+        auto removed=token();check(removed!=added,"eviction invalidates descriptor identity");
+        check(cache.borrow_native(g,d,1,lease,true),"reload an evicted descriptor member");lease.finish_use();
+        auto reloaded=token();check(reloaded!=removed,"reload cannot reuse stale encoded addresses");
+        check(cache.clear_resident(),"retained layout tokens do not pin cache storage");
+        check(cache.borrow_native(g,d,0,lease,true),"reload after clearing descriptor storage");lease.finish_use();
+        check(token()!=reloaded,"clear and reload invalidate descriptors even with old tokens alive");
+    }
+    {
         MoeExpertCache ordinary, transactional;
         setup(ordinary, 32); setup(transactional, 32);
         warm(ordinary, 2, 2); warm(transactional, 2, 2);
@@ -747,12 +770,17 @@ void test_ready_transactions() {
         auto* g = cache.find_source("g"); auto* d = cache.find_source("d");
         ExpertLease lease;
         check(cache.borrow_native(g, d, 0, lease, true), "prime ready member"); lease.finish_use();
+        auto before=cache.begin_ready_transaction();auto original=before->snapshot(g,d)->layout_token();before->abort();
         transport->pause(true);
         check(cache.request_many(g, d, {1}), "admit paused loading member");
         auto tx = cache.begin_ready_transaction(); auto view = tx->snapshot(g, d);
         check(view && view->expert_ids() == std::vector<int>{0} && !tx->commit({{view, {1}, {1}}}),
               "snapshot does not wait for or expose loading members");
+        check(view && view->layout_token()==original,"loading admission preserves existing ready descriptor bindings");
         tx->abort(); view.reset(); transport->pause(false);
+        check(cache.borrow_native(g,d,1,lease,true),"finish paused descriptor publication");lease.finish_use();
+        auto after=cache.begin_ready_transaction();auto published=after->snapshot(g,d);
+        check(published && published->layout_token()!=original,"completed I/O invalidates ready descriptors before publication");
     }
 }
 

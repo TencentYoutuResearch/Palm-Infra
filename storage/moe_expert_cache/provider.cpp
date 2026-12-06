@@ -316,10 +316,12 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
         std::vector<int> ids, positions;
         std::vector<Entry*> entries;
         std::vector<ExpertLease> leases;
+        std::shared_ptr<const void> layout;
         ~Snapshot() override { for (auto& lease : leases) lease.finish_use(); }
         const std::vector<int>& expert_ids() const override { return ids; }
         const Tensor& gate_up(size_t i) const override { return leases[i].gate_up; }
         const Tensor& down(size_t i) const override { return leases[i].down; }
+        std::shared_ptr<const void> layout_token() const override { return layout; }
     };
 
     MoeExpertCache& cache;
@@ -343,6 +345,7 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
             if (previous->gate == gate || previous->gate->layer == gate->layer) return {};
         view->gate = gate;
         view->down_source = down;
+        view->layout = cache.layer_layouts_.at(gate->spec.layer).ready_layout;
         view->positions.assign(gate->spec.num_experts, -1);
         view->ids.reserve(gate->spec.num_experts);
         view->entries.reserve(gate->spec.num_experts);

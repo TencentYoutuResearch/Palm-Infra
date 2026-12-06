@@ -22,6 +22,11 @@ public:
     virtual const std::vector<int>& expert_ids() const = 0;
     virtual const Tensor& gate_up(size_t index) const = 0;
     virtual const Tensor& down(size_t index) const = 0;
+    // Optional immutable layout generation, combined with source identities
+    // and geometry. Equal nonempty tokens guarantee identical IDs and native
+    // buffer/offset/layout bindings. The token owns only a tag, never weights
+    // or leases; unsupported providers return empty to disable table reuse.
+    virtual std::shared_ptr<const void> layout_token() const { return {}; }
 };
 
 struct ExpertSnapshotRoute {

@@ -154,7 +154,10 @@ bool MoeExpertCache::clear_resident() {
     retained_experts_.clear();
     retained_scores_.clear();
     advance_epoch_locked();
-    for (auto& layer : layer_layouts_) layer.second.hot_passes = 0;
+    for (auto& layer : layer_layouts_) {
+        layer.second.hot_passes = 0;
+        layer.second.ready_layout = std::make_shared<unsigned char>(0);
+    }
     resident_bytes_ = 0;
     active_layer_ = -1;
     return true;
@@ -921,6 +924,7 @@ std::unique_ptr<MoeExpertCache::Entry> MoeExpertCache::remove_entry_locked(
         return nullptr;
     }
 
+    layer_layouts_.at(layer).ready_layout = std::make_shared<unsigned char>(0);
     std::unique_ptr<Entry> removed = std::move(*location->second);
     eviction_entries_.erase(in_eviction_order);
     entries_.erase(location->second);

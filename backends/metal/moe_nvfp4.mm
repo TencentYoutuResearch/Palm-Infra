@@ -21,6 +21,18 @@ struct ArgumentBindingReset {
 };
 }
 
+// Persistent tables contain encoded addresses only. Snapshot leases and native
+// resource owners always belong to the current batch, never this cache.
+struct MetalMoeOps::Nvfp4ExpertDescriptor {
+    std::shared_ptr<const void> layout;
+    const ExpertSource* gate_source=nullptr;
+    int experts=0;
+    std::vector<void*> resource_handles; // Unowned addresses; matching live snapshot pins their owners.
+    id<MTLBuffer> gate_args=nil,down_args=nil;
+    bool gate_packed=false,down_packed=false;
+    NSUInteger scale_class_offset=0;
+};
+
 struct MetalMoeOps::Nvfp4ExpertBatch {
     bool finish_leases=false;
     ~Nvfp4ExpertBatch(){if(finish_leases)for(auto& lease:leases)lease.finish_use();}
@@ -56,11 +68,30 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::nvfp4_resident_layer
 }
 
 std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_batch(
-        const ExpertSource* down,std::vector<ExpertLease> leases,const std::vector<int>& ids,int experts,bool temporary,std::shared_ptr<const ExpertReadySnapshot> snapshot) {
+        const ExpertSource* down,std::vector<ExpertLease> leases,const std::vector<int>& ids,int experts,bool temporary,std::shared_ptr<const ExpertReadySnapshot> snapshot,const ExpertSource* gate_source) {
     if(ids.empty() || (snapshot?snapshot->expert_ids().size():leases.size())!=ids.size() ||
        std::any_of(ids.begin(),ids.end(),[&](int id){return id<0 || id>=experts;}))return {};
     auto layer=std::make_shared<Nvfp4ExpertBatch>();layer->down_source=down;
     layer->leases=std::move(leases);layer->snapshot=std::move(snapshot);
+    auto token=layer->snapshot?layer->snapshot->layout_token():std::shared_ptr<const void>{};
+    std::shared_ptr<Nvfp4ExpertDescriptor> cached;
+    if(token && gate_source) {
+        const auto found=nvfp4_ready_descriptors_.find(down);
+        if(found!=nvfp4_ready_descriptors_.end() && found->second->layout==token &&
+           found->second->gate_source==gate_source && found->second->experts==experts)cached=found->second;
+    }
+    if(cached) {
+        layer->gate_args=cached->gate_args;layer->down_args=cached->down_args;
+        layer->gate_packed=cached->gate_packed;layer->down_packed=cached->down_packed;
+        layer->scale_class_offset=cached->scale_class_offset;
+        // The current snapshot owns/pins exactly these native bindings. Retain
+        // resources for this batch only; the descriptor itself holds raw handles.
+        layer->resources.reserve(cached->resource_handles.size());
+        for(void* handle:cached->resource_handles)
+            layer->resources.push_back((__bridge id<MTLResource>)handle);
+        commands_->record_schedule("moe.decode.reused_ready_descriptor",0);
+        return layer;
+    }
     auto arguments=pipelines_->argument_encoder("matmul_selected_nvfp4_f32",0);
     if(!arguments)return {};
     ArgumentBindingReset reset{arguments};
@@ -68,13 +99,13 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_ba
     for(int projection=0;projection<2;++projection) {
         const size_t property_bytes=size_t(experts)*sizeof(uint32_t);
         const size_t table_bytes=arguments.encodedLength+property_bytes;
-        id<MTLBuffer> table=temporary?
+        id<MTLBuffer> table=temporary && !token?
             (__bridge id<MTLBuffer>)commands_->acquire_graph_scratch(table_bytes):
             [device_ newBufferWithLength:table_bytes options:MTLResourceStorageModeShared];
         if(!table)return {};
         // Reused descriptors must not retain stale pointers for unselected IDs.
         // The graph scratch pool cannot recycle this table before GPU completion.
-        if(temporary)std::memset(table.contents,0,table_bytes);
+        if(temporary || layer->snapshot)std::memset(table.contents,0,table_bytes);
         layer->scale_class_offset=arguments.encodedLength;
         // GPU-owned classification: 0=unknown, 1=positive normal, 2=other.
         std::memset(static_cast<uint8_t*>(table.contents)+arguments.encodedLength,0,property_bytes);
@@ -106,6 +137,18 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_ba
     }
     if(commands_->schedule_profile)
         commands_->schedule_stats["moe.resident_unique_resource"].calls+=layer->resources.size();
+    if(token && gate_source) {
+        auto descriptor=std::make_shared<Nvfp4ExpertDescriptor>();
+        descriptor->layout=std::move(token);descriptor->gate_source=gate_source;descriptor->experts=experts;
+        descriptor->gate_args=layer->gate_args;descriptor->down_args=layer->down_args;
+        descriptor->gate_packed=layer->gate_packed;descriptor->down_packed=layer->down_packed;
+        descriptor->scale_class_offset=layer->scale_class_offset;
+        descriptor->resource_handles.reserve(layer->resources.size());
+        for(id<MTLResource> resource:layer->resources)
+            descriptor->resource_handles.push_back((__bridge void*)resource);
+        nvfp4_ready_descriptors_[down]=std::move(descriptor);
+        commands_->record_schedule("moe.decode.built_ready_descriptor",0);
+    }
     return layer;
 }
 
@@ -361,7 +404,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         if(tokens!=1 || layer>=trial.layers.size() || trial.layers[layer].gate!=gate_source ||
            trial.layers[layer].down!=down_source || trial.layers[layer].top!=top)return false;
         auto view=trial.views[layer];
-        expert_batch=make_nvfp4_expert_batch(down_source,{},view->expert_ids(),experts,true,view);
+        expert_batch=make_nvfp4_expert_batch(down_source,{},view->expert_ids(),experts,true,view,gate_source);
         if(!expert_batch)return false;
         expert_batch->gate_adaptive_supported=false;borrowed_batch=true;
         Tensor actual=temporary(top,1,Precision::INT32),ready=temporary(experts,1,Precision::INT32);

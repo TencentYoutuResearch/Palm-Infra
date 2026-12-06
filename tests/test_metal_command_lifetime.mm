@@ -68,6 +68,15 @@ int main(){@autoreleasepool {
             check(std::memcmp(first.contents,second.contents,first.length)!=0,"reused encoder writes the new buffer offset");
         }
         check(weak_data==nil && weak_table==nil,"unbound cached encoder retains neither weight nor table buffer");
+        auto persistent=[device newBufferWithLength:encoder.encodedLength options:MTLResourceStorageModeShared];
+        @autoreleasepool {
+            auto data=[device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            weak_data=data;
+            [encoder setArgumentBuffer:persistent offset:0];[encoder setBuffer:data offset:0 atIndex:0];
+            [encoder setArgumentBuffer:nil offset:0];
+        }
+        check(persistent!=nil && weak_data==nil,"persistent encoded addresses do not retain expert weight buffers");
+
     }
     {
         MetalCommandContext commands((__bridge void*)queue,nullptr);

@@ -347,6 +347,7 @@ private:
         size_t pair_bytes = 0;
         uint64_t routed_epoch = 0;
         unsigned hot_passes = 0;
+        std::shared_ptr<const void> ready_layout = std::make_shared<unsigned char>(0);
         static constexpr unsigned kHotPasses = 2;
     };
     // Unissued candidates carry no cache slot. They share the target's
