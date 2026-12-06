@@ -1860,3 +1860,26 @@ job is guarded: sampled footprint stays below 14303 MiB, swap growth is zero,
 and disk free remains above 58.35 GiB. Protocol, original control body, runtime
 counters, reproduction sources, monitoring, summaries and hashes are retained
 in `bench-results/metal-ready-view-cache/`; temporary archives/objects removed.
+
+Two subsequent host-side candidates were rejected and fully reverted to c59db02:
+
+- Batch snapshot pin release under one mutex/CV notification: all 109 tests and
+  24 output sequences pass, but paired throughput is only +0.37% (6/12 positive)
+  and CPU reduction 0.86%. No helper or production switch retained. Artifacts:
+  `bench-results/metal-batched-snapshot-release/`.
+- A reusable retention membership mask replaces three linear searches without
+  changing sorting/decay/limits. CPU drops 3.12% (12/12 positive), but throughput
+  +0.91% is inconsistent (8/12 positive). A 512-step serialized old/new policy
+  comparison, all 109 tests, debug lifecycle validation, raw logits and forced
+  replay checks pass. Initial small-cache timing is anomalously slow; six random
+  pairs then eight pairs with balanced first-mode order remain noisy, with paired
+  medians -3.22% and -1.24% (3/6 and 3/8 positive). The latter geometric ratio is
+  -0.36%, spanning -5.47% to +8.65%. These data do not prove a persistent
+  regression, but do not justify adopting the small CPU saving. The mask and
+  comparison switches were removed; original logs were retained rather than
+  pooled or discarded. Artifacts: `bench-results/metal-retention-membership/`.
+
+Every model job was memory/swap/disk guarded and all observed swap growth was
+zero. Temporary archives/objects were removed after terminal jobs. Production
+remains at the accepted immutable-view implementation; its CI run 369 passed
+all eight jobs, including Linux sanitizers, CUDA compilation and macOS Metal.
