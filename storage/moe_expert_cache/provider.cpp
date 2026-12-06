@@ -309,19 +309,32 @@ bool MoeExpertCache::evict(const ExpertSource* gate, const ExpertSource* down,
     return release(expert_source(gate), expert_source(down), expert);
 }
 
+// Immutable, non-owning views of one ready layout. Publication/removal/clear
+// discard this metadata. Only each live Snapshot pins the referenced entries.
+struct MoeExpertCache::ReadyLayout {
+    const MoeExpertTensorSource* gate;
+    const MoeExpertTensorSource* down_source;
+    std::shared_ptr<const void> token;
+    std::vector<int> ids, positions;
+    std::vector<Entry*> entries;
+    std::vector<Tensor> gate_weights, down_weights;
+};
+
 struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
     struct Snapshot final : ExpertReadySnapshot {
+        MoeExpertCache* owner = nullptr;
         const MoeExpertTensorSource* gate;
         const MoeExpertTensorSource* down_source;
-        std::vector<int> ids, positions;
-        std::vector<Entry*> entries;
-        std::vector<ExpertLease> leases;
-        std::shared_ptr<const void> layout;
-        ~Snapshot() override { for (auto& lease : leases) lease.finish_use(); }
-        const std::vector<int>& expert_ids() const override { return ids; }
-        const Tensor& gate_up(size_t i) const override { return leases[i].gate_up; }
-        const Tensor& down(size_t i) const override { return leases[i].down; }
-        std::shared_ptr<const void> layout_token() const override { return layout; }
+        std::shared_ptr<const ReadyLayout> metadata;
+        std::vector<uint64_t> uses;
+        ~Snapshot() override {
+            if (owner) for (size_t i=0;i<metadata->entries.size();++i)
+                owner->release_consumed_lease(metadata->entries[i], uses[i]);
+        }
+        const std::vector<int>& expert_ids() const override { return metadata->ids; }
+        const Tensor& gate_up(size_t i) const override { return metadata->gate_weights[i]; }
+        const Tensor& down(size_t i) const override { return metadata->down_weights[i]; }
+        std::shared_ptr<const void> layout_token() const override { return metadata->token; }
     };
 
     MoeExpertCache& cache;
@@ -345,34 +358,38 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
             if (previous->gate == gate || previous->gate->layer == gate->layer) return {};
         view->gate = gate;
         view->down_source = down;
-        view->layout = cache.layer_layouts_.at(gate->spec.layer).ready_layout;
-        view->positions.assign(gate->spec.num_experts, -1);
-        view->ids.reserve(gate->spec.num_experts);
-        view->entries.reserve(gate->spec.num_experts);
-        view->leases.reserve(gate->spec.num_experts);
-        const auto layer = cache.layer_entries_.find(gate->layer);
-        if (layer != cache.layer_entries_.end())
-            for (Entry* entry : layer->second)
-                if (entry->gate_up == gate && entry->down == down && entry->is_ready())
-                    view->entries.push_back(entry);
-        std::sort(view->entries.begin(), view->entries.end(),
-                  [](const Entry* a, const Entry* b) { return a->expert < b->expert; });
-        for (Entry* entry : view->entries) {
-            const int id = entry->expert;
-            Tensor gu = cache.make_tensor(*gate, entry->gate_up_data.data(), entry->gate_up_scales.data());
-            Tensor dw = cache.make_tensor(*down, entry->down_data.data(), entry->down_scales.data());
+        auto& layout=cache.layer_layouts_.at(gate->spec.layer);
+        auto metadata=layout.ready_views;
+        if (!metadata || metadata->token!=layout.ready_layout || metadata->gate!=gate || metadata->down_source!=down) {
+            auto fresh=std::make_shared<ReadyLayout>();
+            fresh->gate=gate;fresh->down_source=down;fresh->token=layout.ready_layout;
+            fresh->positions.assign(gate->spec.num_experts,-1);
+            const auto layer=cache.layer_entries_.find(gate->layer);
+            if (layer!=cache.layer_entries_.end())
+                for (Entry* entry:layer->second)
+                    if (entry->gate_up==gate && entry->down==down && entry->is_ready())
+                        fresh->entries.push_back(entry);
+            std::sort(fresh->entries.begin(),fresh->entries.end(),
+                [](const Entry* a,const Entry* b){return a->expert<b->expert;});
+            if (fresh->entries.empty()) return {};
+            fresh->ids.reserve(fresh->entries.size());
+            fresh->gate_weights.reserve(fresh->entries.size());fresh->down_weights.reserve(fresh->entries.size());
+            for (Entry* entry:fresh->entries) {
+                Tensor gu=cache.make_tensor(*gate,entry->gate_up_data.data(),entry->gate_up_scales.data());
+                Tensor dw=cache.make_tensor(*down,entry->down_data.data(),entry->down_scales.data());
 #if defined(__APPLE__)
-            entry->gate_up_data.bind_data(gu);
-            entry->gate_up_scales.bind_scales(gu);
-            entry->down_data.bind_data(dw);
-            entry->down_scales.bind_scales(dw);
+                entry->gate_up_data.bind_data(gu);entry->gate_up_scales.bind_scales(gu);
+                entry->down_data.bind_data(dw);entry->down_scales.bind_scales(dw);
 #endif
-            view->positions[id] = static_cast<int>(view->ids.size());
-            view->ids.push_back(id);
-            ++entry->pins;
-            view->leases.emplace_back(cache, entry, gu, dw);
+                fresh->positions[entry->expert]=static_cast<int>(fresh->ids.size());
+                fresh->ids.push_back(entry->expert);
+                fresh->gate_weights.push_back(gu);fresh->down_weights.push_back(dw);
+            }
+            layout.ready_views=metadata=std::move(fresh);
         }
-        if (view->ids.empty()) return {};
+        view->uses.assign(metadata->entries.size(),0);
+        for (Entry* entry:metadata->entries) ++entry->pins;
+        view->metadata=std::move(metadata);view->owner=&cache;
         snapshots.push_back(view);
         return view;
     }
@@ -395,9 +412,9 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
                 if (selected != ranked || std::adjacent_find(selected.begin(), selected.end()) != selected.end())
                     return false;
                 for (int id : selected) {
-                    if (id < 0 || size_t(id) >= view->positions.size() || view->positions[id] < 0)
+                    if (id < 0 || size_t(id) >= view->metadata->positions.size() || view->metadata->positions[id] < 0)
                         return false;
-                    Entry* entry = view->entries[view->positions[id]];
+                    Entry* entry = view->metadata->entries[view->metadata->positions[id]];
                     if (!entry->is_ready() || entry->pins == 0) return false;
                 }
                 const auto layout = cache.layer_layouts_.find(view->gate->layer);
@@ -415,13 +432,12 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
                 cache.prepare_route_locked(view->gate, view->down_source, route.experts, missing, loading);
                 assert(missing.empty() && loading.empty());
                 for (int id : route.experts) {
-                    const int position = view->positions[id];
-                    Entry* entry = view->entries[position];
+                    const int position = view->metadata->positions[id];
+                    Entry* entry = view->metadata->entries[position];
                     cache.record_acquire_locked(entry, true, false);
-                    // Carry the actual use on the existing snapshot pin. A
-                    // second temporary lease would finish before this pin and
-                    // lose the final consumed_at update.
-                    view->leases[position].use_ = entry->used_at;
+                    // Record the actual use on this snapshot pin, preserving
+                    // the ordinary final-pin consumed_at update.
+                    view->uses[position] = entry->used_at;
                 }
             }
             close_locked();

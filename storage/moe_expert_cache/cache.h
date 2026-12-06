@@ -327,6 +327,7 @@ private:
     struct Entry;
     struct ReadyQueue;
     struct ReadyTransaction;
+    struct ReadyLayout;
     ReadyTransaction* ready_transaction_ = nullptr; // guarded by mutex_
     bool retain_for_next_forward_locked(const MoeExpertTensorSource*,
         const MoeExpertTensorSource*, const std::vector<int>&, bool);
@@ -348,6 +349,8 @@ private:
         uint64_t routed_epoch = 0;
         unsigned hot_passes = 0;
         std::shared_ptr<const void> ready_layout = std::make_shared<unsigned char>(0);
+        // Non-owning metadata; invalidate together with ready_layout.
+        std::shared_ptr<const ReadyLayout> ready_views;
         static constexpr unsigned kHotPasses = 2;
     };
     // Unissued candidates carry no cache slot. They share the target's

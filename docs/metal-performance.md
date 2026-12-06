@@ -1830,3 +1830,33 @@ this does not establish identical raw logits. All timed misses/transfers/replays
 are zero. Peak sampled footprint is 22654.89 MiB, swap growth zero, disk free
 at least 58.65 GiB. Full protocol, per-process results, monitoring and sources:
 `bench-results/metal-resident-gap-a88/`. Intermediate archives/objects removed.
+
+A fresh CPU sample on ddcd96f (`bench-results/metal-profile-ddcd/`) still shows
+ready snapshot construction/sorting/Tensor copies among cache-path host costs.
+The cache now reuses immutable sorted IDs, entry positions and non-owning Tensor
+headers under the existing ready-layout token. Ready publication, removal and
+clear invalidate this metadata; it never owns weights or permanent pins. Each
+snapshot independently pins entries, stores its own actual use records and
+releases through the existing consumption helper. Transport, eviction, GPU
+execution, route retention and replay behavior are unchanged.
+
+Twelve complementary-position token-interleaved pairs compare the complete old
+transaction implementation with the new one in one Engine, pp33/tg128 and a
+12 GiB cache. Runtime counters verify every measured decode selects the expected
+implementation. Median paired throughput improves 2.50%, all 12 pairs positive
+(range +0.20% to +5.35%); CPU falls 13.45%, all 12 positive, with medians
+0.509803 -> 0.443271 seconds per 127 steps. All 24 measured greedy sequences
+match; timed misses, transfers and replays are zero. This does not establish a
+new absolute resident/cache ratio. Production contains no comparison switch or
+legacy implementation.
+
+All 109 tests pass, including new immutable-view sharing, independent pin and
+publication-while-old-view-live regressions. Metal debug lifecycle validation
+passes 50 warm/GPU/clear cycles with actual buffer release and flat table usage.
+31 x 248320 raw logits match bit for bit, with 31 active ready transactions per
+arm; 127 forced replays preserve 128 IDs without I/O; a 512 MiB cache preserves
+16 IDs through real eviction and about 5.48 GB transferred per arm. Every model
+job is guarded: sampled footprint stays below 14303 MiB, swap growth is zero,
+and disk free remains above 58.35 GiB. Protocol, original control body, runtime
+counters, reproduction sources, monitoring, summaries and hashes are retained
+in `bench-results/metal-ready-view-cache/`; temporary archives/objects removed.

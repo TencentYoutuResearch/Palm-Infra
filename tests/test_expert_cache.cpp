@@ -703,6 +703,21 @@ void test_ready_transactions() {
     {
         MoeExpertCache cache;setup(cache,24);warm(cache,1,1);
         auto* g=cache.find_source("g0");auto* d=cache.find_source("d0");
+        auto first_tx=cache.begin_ready_transaction();auto first=first_tx->snapshot(g,d);first_tx->abort();
+        auto next_tx=cache.begin_ready_transaction();auto next=next_tx->snapshot(g,d);next_tx->abort();
+        check(first && next && &first->gate_up(0)==&next->gate_up(0) &&
+              &first->expert_ids()==&next->expert_ids(),"unchanged layout reuses immutable views across independently pinned snapshots");
+        ExpertLease lease;check(cache.borrow_native(g,d,1,lease,true),"publish ready entry while an old snapshot remains pinned");lease.finish_use();
+        auto added_tx=cache.begin_ready_transaction();auto added=added_tx->snapshot(g,d);added_tx->abort();
+        check(first->expert_ids()==std::vector<int>{0} && added->expert_ids()==std::vector<int>({0,1}) &&
+              &first->gate_up(0)!=&added->gate_up(0),"publication replaces metadata without mutating a live older snapshot");
+        first.reset();next.reset();
+        check(!cache.evict(g,d,0),"new snapshot owns an independent weight pin after older snapshots release");
+        added.reset();check(cache.evict(g,d,0) && cache.clear_resident(),"cached view metadata retains neither pins nor weight storage");
+    }
+    {
+        MoeExpertCache cache;setup(cache,24);warm(cache,1,1);
+        auto* g=cache.find_source("g0");auto* d=cache.find_source("d0");
         auto token=[&] {
             auto tx=cache.begin_ready_transaction();auto view=tx->snapshot(g,d);
             check(bool(view),"ready token probe has at least one ready member");

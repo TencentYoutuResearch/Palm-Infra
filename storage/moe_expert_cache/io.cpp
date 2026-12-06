@@ -471,8 +471,11 @@ void MoeExpertCache::complete_io_job(const IoJob& job, bool ok, int slot) {
                 entry->state = entry->state == Entry::State::LoadingFailed
                                    ? Entry::State::Failed
                                    : Entry::State::Ready;
-                if (entry->is_ready())
-                    layer_layouts_.at(entry->gate_up->spec.layer).ready_layout = std::make_shared<unsigned char>(0);
+                if (entry->is_ready()) {
+                    auto& layout = layer_layouts_.at(entry->gate_up->spec.layer);
+                    layout.ready_layout = std::make_shared<unsigned char>(0);
+                    layout.ready_views.reset();
+                }
                 for (auto& waiter : entry->waiters) {
                     if (auto queue = waiter.lock()) {
                         --queue->loading;
