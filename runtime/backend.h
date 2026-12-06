@@ -54,6 +54,17 @@ public:
     virtual size_t bytes() const = 0;
 };
 
+// Optional native expert-cache trial. The backend/provider outlive this scope.
+// start follows the normal forward-epoch advance. commit/abort follow device
+// completion; false commit means restore state and replay the same epoch once.
+class BackendExpertTransaction {
+public:
+    virtual ~BackendExpertTransaction() = default;
+    virtual bool start() = 0;
+    virtual bool commit() = 0;
+    virtual void abort() = 0;
+};
+
 class Backend {
 public:
     virtual ~Backend() = default;
@@ -269,6 +280,7 @@ public:
     virtual bool supports_state_snapshot(const std::vector<Tensor*>&) const {
         return false;
     }
+    virtual std::unique_ptr<BackendExpertTransaction> prepare_expert_transaction(const Graph&) { return {}; }
     // Optional post-token recurrent snapshots for speculative verification.
     // restore must validate complete coverage before changing any state.
     virtual bool begin_state_prefixes(const std::vector<Tensor*>&, int) { return false; }

@@ -12,6 +12,7 @@
 #include "backends/metal/pipeline_cache.h"
 #include "backends/metal/recurrent_ops.h"
 #include "backends/metal/resource_store.h"
+#include "backends/metal/state_snapshot.h"
 #include "backends/metal/rotary_ops.h"
 #include "graph/graph.h"
 #include "kernels/cpu/matmul/matmul.h"
@@ -53,6 +54,7 @@ struct MetalBackend::Impl {
     std::unique_ptr<MetalRecurrentOps> recurrent_ops;
     std::unique_ptr<MetalRotaryOps> rotary_ops;
     std::unique_ptr<MetalResourceStore> resources;
+    std::unique_ptr<MetalStateSnapshotPool> state_snapshots;
 
     bool                     dispatch_failed = false;
 
@@ -128,6 +130,7 @@ MetalBackend::MetalBackend(const std::string& metallib_path) : impl_(new Impl) {
         impl_->pool.reset(new MetalBufferPool((__bridge void*)impl_->device));
         impl_->commands.reset(new MetalCommandContext(
             (__bridge void*)queue, impl_->pool.get()));
+        impl_->state_snapshots = std::make_unique<MetalStateSnapshotPool>((__bridge void*)queue, impl_->commands.get());
         impl_->attention_ops.reset(new MetalAttentionOps(
             impl_->pipeline_cache.get(), impl_->pool.get(),
             impl_->commands.get()));
@@ -176,6 +179,8 @@ MetalBackend::MetalBackend(const std::string& metallib_path) : impl_(new Impl) {
 
 MetalBackend::~MetalBackend() {
     if (impl_) {
+        if (impl_->commands) impl_->commands->end_graph(impl_->dispatch_failed);
+        if (impl_->state_snapshots) impl_->state_snapshots->detach();
         dump_profile();  // report per-op GPU time table if MOLLM_METAL_PROFILE
         impl_->moe_ops.reset();
         impl_->ple_ops.reset();
@@ -417,6 +422,21 @@ void MetalBackend::begin_graph() {
 void MetalBackend::synchronize_for_host_read() {
     if (impl_->commands)
         impl_->commands->synchronize_for_host_read(impl_->dispatch_failed);
+}
+
+std::unique_ptr<BackendExpertTransaction> MetalBackend::prepare_expert_transaction(const Graph& graph) {
+    return available() && !impl_->dispatch_failed ? impl_->moe_ops->prepare_ready_decode(graph) : nullptr;
+}
+
+bool MetalBackend::supports_state_snapshot(const std::vector<Tensor*>& states) const {
+    return available() && !impl_->dispatch_failed && impl_->state_snapshots && impl_->state_snapshots->supports(states);
+}
+
+std::unique_ptr<BackendStateSnapshot> MetalBackend::capture_state_snapshot(const std::vector<Tensor*>& states) {
+    if (!supports_state_snapshot(states)) return {};
+    auto snapshot = impl_->state_snapshots->capture(states);
+    if (!snapshot) impl_->dispatch_failed = true;
+    return snapshot;
 }
 
 // Debug: commit + wait after each op so intermediate device buffers are

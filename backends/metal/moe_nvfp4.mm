@@ -5,6 +5,7 @@
 #include "backends/metal/pipeline_cache.h"
 #include "kernels/metal/metal_common.h"
 #include "runtime/expert_provider.h"
+#include "runtime/backend.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include <array>
 #include <algorithm>
@@ -25,6 +26,11 @@ struct MetalMoeOps::Nvfp4ExpertBatch {
     ~Nvfp4ExpertBatch(){if(finish_leases)for(auto& lease:leases)lease.finish_use();}
     const ExpertSource* down_source=nullptr;
     std::vector<ExpertLease> leases;
+    std::shared_ptr<const ExpertReadySnapshot> snapshot;
+    const Tensor& weight(bool down,size_t index) const {
+        return snapshot ? (down?snapshot->down(index):snapshot->gate_up(index)) :
+                          (down?leases[index].down:leases[index].gate_up);
+    }
     id<MTLBuffer> gate_args=nil,down_args=nil,reduce_args=nil,reduce_scales=nil;
     bool reduce_scales_attempted=false,reduce_scales_checked=false,reduce_scales_normal=false;
     bool down_validation_attempted=false;
@@ -50,10 +56,11 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::nvfp4_resident_layer
 }
 
 std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_batch(
-        const ExpertSource* down,std::vector<ExpertLease> leases,const std::vector<int>& ids,int experts,bool temporary) {
-    if(leases.empty() || leases.size()!=ids.size())return {};
+        const ExpertSource* down,std::vector<ExpertLease> leases,const std::vector<int>& ids,int experts,bool temporary,std::shared_ptr<const ExpertReadySnapshot> snapshot) {
+    if(ids.empty() || (snapshot?snapshot->expert_ids().size():leases.size())!=ids.size() ||
+       std::any_of(ids.begin(),ids.end(),[&](int id){return id<0 || id>=experts;}))return {};
     auto layer=std::make_shared<Nvfp4ExpertBatch>();layer->down_source=down;
-    layer->leases=std::move(leases);
+    layer->leases=std::move(leases);layer->snapshot=std::move(snapshot);
     auto arguments=pipelines_->argument_encoder("matmul_selected_nvfp4_f32",0);
     if(!arguments)return {};
     ArgumentBindingReset reset{arguments};
@@ -78,8 +85,8 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_ba
         bool& pair=projection?layer->down_packed:layer->gate_packed;
         for(size_t index=0;index<ids.size();++index) {
             const int e=ids[index];
-            const Tensor& t=projection?layer->leases[index].down:layer->leases[index].gate_up;
-            const Tensor& first=projection?layer->leases.front().down:layer->leases.front().gate_up;
+            const Tensor& t=layer->weight(projection,index);
+            const Tensor& first=layer->weight(projection,0);
             const size_t scale_bytes=size_t(t.shape[0])*(t.shape[1]/16);
             if(t.prec!=Precision::NVFP4 || !t.device.buffer || !t.device.scales_buffer ||
                !t.data || !t.nvfp4_scales || !t.nvfp4_row_scales || t.shape[1]%16 ||
@@ -157,6 +164,92 @@ bool MetalMoeOps::prepare_nvfp4_reduce_scales(Nvfp4ExpertBatch& layer) {
 // A correctness-first NVFP4 path shared by resident tensors and provider leases.
 // Routing/projections/activation/scatter execute on device. Host work only
 // schedules storage and groups route metadata; no CPU MoE kernel is called.
+struct MetalMoeOps::ReadyDecode final : BackendExpertTransaction {
+    struct Layer {const ExpertSource* gate;const ExpertSource* down;int top,experts;};
+    struct Record {
+        std::shared_ptr<const ExpertReadySnapshot> view;
+        std::vector<int> ids;
+        std::vector<float> weights;
+        bool valid=false,missed=true;
+    };
+    struct Readback {
+        std::shared_ptr<Record> record;
+        id<MTLCommandBuffer> command;
+        Tensor ids,weights,missed;
+        ~Readback() {
+            if(command.status!=MTLCommandBufferStatusCompleted)return;
+            std::memcpy(record->ids.data(),ids.data,record->ids.size()*sizeof(int));
+            std::memcpy(record->weights.data(),weights.data,record->weights.size()*sizeof(float));
+            record->missed=missed.ptr<uint32_t>()[0]!=0;record->valid=true;
+        }
+    };
+    MetalMoeOps& owner;
+    ExpertProvider* provider=nullptr;
+    std::vector<Layer> layers;
+    std::unique_ptr<ExpertReadyTransaction> transaction;
+    std::vector<std::shared_ptr<const ExpertReadySnapshot>> views;
+    std::vector<std::shared_ptr<Record>> records;
+    bool started=false;
+    explicit ReadyDecode(MetalMoeOps& ops):owner(ops){}
+    ~ReadyDecode() override {abort();}
+    bool start() override {
+        if(started || owner.ready_decode_)return false;
+        transaction=provider->begin_ready_transaction();if(!transaction)return false;
+        for(const auto& layer:layers) {
+            auto view=transaction->snapshot(layer.gate,layer.down);
+            if(!view || view->expert_ids().size()<size_t(layer.top) ||
+               std::any_of(view->expert_ids().begin(),view->expert_ids().end(),[&](int id){return id<0 || id>=layer.experts;})){abort();return false;}
+            for(size_t i=0;i<view->expert_ids().size();++i)
+                if(!view->gate_up(i).device.buffer || !view->gate_up(i).device.scales_buffer ||
+                   !view->down(i).device.buffer || !view->down(i).device.scales_buffer){abort();return false;}
+            views.push_back(std::move(view));
+        }
+        started=true;owner.ready_decode_=this;return true;
+    }
+    bool commit() override {
+        if(!started || owner.dispatch_failed_ || records.size()!=layers.size())return false;
+        std::vector<ExpertSnapshotRoute> routes;routes.reserve(records.size());
+        for(const auto& record:records) {
+            if(!record->valid || record->missed)return false;
+            std::vector<int> order(record->ids.size()),ranked(record->ids.size());
+            for(size_t i=0;i<order.size();++i)order[i]=int(i);
+            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return record->weights[a]>record->weights[b];});
+            for(size_t i=0;i<order.size();++i)ranked[i]=record->ids[order[i]];
+            routes.push_back({record->view,record->ids,std::move(ranked)});
+        }
+        if(!transaction->commit(routes))return false;
+        owner.ready_decode_=nullptr;started=false;records.clear();views.clear();transaction.reset();return true;
+    }
+    void abort() override {
+        if(started)owner.commands_->synchronize_for_host_read(owner.dispatch_failed_);
+        if(owner.ready_decode_==this)owner.ready_decode_=nullptr;
+        if(transaction)transaction->abort();
+        transaction.reset();records.clear();views.clear();started=false;
+    }
+};
+
+std::unique_ptr<BackendExpertTransaction> MetalMoeOps::prepare_ready_decode(const Graph& graph) {
+    if(!native_only_ || ready_decode_ || graph.runtime.tensors.size()!=graph.nodes.size())return {};
+    auto trial=std::make_unique<ReadyDecode>(*this);
+    std::vector<std::pair<const ExpertSource*,const ExpertSource*>> pairs;
+    for(const auto& node:graph.nodes)if(node.op_type==OpType::MOE) {
+        if(node.inputs.size()<4 || std::any_of(node.inputs.begin(),node.inputs.end(),[&](uint32_t id){return id>=graph.runtime.tensors.size();}))return {};
+        const Tensor& gate=graph.runtime.tensors[node.inputs[2]];
+        const Tensor& down=graph.runtime.tensors[node.inputs[3]];
+        const auto* g=gate.expert_source;const auto* d=down.expert_source;
+        const auto arg=[&](size_t i,int fallback){return graph_params::get_i32(node.params,i,fallback);};
+        const int experts=arg(1,0),top=arg(2,0);
+        if(gate.prec!=Precision::NVFP4 || down.prec!=Precision::NVFP4 || !g || !d ||
+           !g->provider || g->provider!=d->provider || experts<1 || experts>1024 || top<1 || top>32 || top>experts ||
+           arg(0,0)<1 || arg(3,0)<1 || arg(5,0)!=0 || arg(8,1)!=1 || arg(11,-1)>=0 || arg(12,-1)>=0 ||
+           (trial->provider && trial->provider!=g->provider))return {};
+        for(const auto& pair:pairs)if(pair.first==g || pair.first->layer==g->layer)return {};
+        trial->provider=g->provider;trial->layers.push_back({g,d,top,experts});pairs.emplace_back(g,d);
+    }
+    if(pairs.empty() || !trial->provider->ready_transaction_allowed(pairs))return {};
+    return trial;
+}
+
 bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         const std::vector<const Tensor*>& in,Tensor& out,bool has_tensor) {
     auto arg=[&](size_t i,int d){return i<node.params.i32.size()?node.params.i32[i]:d;};
@@ -263,6 +356,28 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
     bool routes_on_host=false;
     std::vector<ExpertLease> ready_leases;
     bool borrowed_batch=false;
+    if(ready_decode_) {
+        auto& trial=*ready_decode_;const size_t layer=trial.records.size();
+        if(tokens!=1 || layer>=trial.layers.size() || trial.layers[layer].gate!=gate_source ||
+           trial.layers[layer].down!=down_source || trial.layers[layer].top!=top)return false;
+        auto view=trial.views[layer];
+        expert_batch=make_nvfp4_expert_batch(down_source,{},view->expert_ids(),experts,true,view);
+        if(!expert_batch)return false;
+        expert_batch->gate_adaptive_supported=false;borrowed_batch=true;
+        Tensor actual=temporary(top,1,Precision::INT32),ready=temporary(experts,1,Precision::INT32);
+        Tensor missed=temporary(1,1,Precision::INT32);
+        if(dispatch_failed_)return false;
+        std::memset(ready.data,0,ready.nbytes());missed.ptr<uint32_t>()[0]=0;
+        for(int id:view->expert_ids())ready.ptr<uint32_t>()[id]=1;
+        const uint32_t guard[4]={uint32_t(experts),uint32_t(view->expert_ids().front()),uint32_t(top),0};
+        launch("moe_guard_ready_routes",{&ids,&actual,&ready,&missed},guard,sizeof(guard),top);
+        auto record=std::make_shared<ReadyDecode::Record>();record->view=view;
+        record->ids.resize(top);record->weights.resize(top);trial.records.push_back(record);
+        auto readback=std::make_shared<ReadyDecode::Readback>();readback->record=record;
+        readback->command=commands_->cmd;readback->ids=actual;readback->weights=weights;readback->missed=missed;
+        commands_->retain_until_completed(std::move(readback));
+        commands_->record_schedule("moe.decode.ready_snapshot",0);
+    }
     if(!expert_batch && provider && tokens==1 && experts<=1024) {
         wait_for_device();routes_on_host=true;
         if(dispatch_failed_)return false;
@@ -299,9 +414,10 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
         }
     }
     if(expert_batch) {
-        const auto& first=borrowed_batch?native_wave.leases.front():expert_batch->leases.front();
-        const auto& gu=first.gate_up;
-        const auto& dw=first.down;
+        const auto& gu=expert_batch->snapshot?expert_batch->snapshot->gate_up(0):
+            borrowed_batch?native_wave.leases.front().gate_up:expert_batch->leases.front().gate_up;
+        const auto& dw=expert_batch->snapshot?expert_batch->snapshot->down(0):
+            borrowed_batch?native_wave.leases.front().down:expert_batch->leases.front().down;
         if(expert_batch->down_source!=down_source || gu.shape[0]!=2*inter || gu.shape[1]!=hidden ||
            dw.shape[0]!=hidden || dw.shape[1]!=inter)return false;
         id<MTLComputePipelineState> reduce_pipeline=nil;

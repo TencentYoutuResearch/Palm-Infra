@@ -460,6 +460,7 @@ if(MOLLM_METAL)
         backends/metal/pipeline_cache.mm
         backends/metal/recurrent_ops.mm
         backends/metal/resource_store.mm
+        backends/metal/state_snapshot.mm
         backends/metal/rotary_ops.mm
         backends/metal/ssd_expert_cache.mm
         backends/metal/ssd_shared_expert.mm)
@@ -483,6 +484,7 @@ if(MOLLM_METAL)
         backends/metal/pipeline_cache.mm
         backends/metal/recurrent_ops.mm
         backends/metal/resource_store.mm
+        backends/metal/state_snapshot.mm
         backends/metal/rotary_ops.mm
         backends/metal/ssd_expert_cache.mm
         backends/metal/ssd_shared_expert.mm
@@ -781,6 +783,7 @@ if(MOLLM_BUILD_TESTS)
     add_mollm_test(test_moe           tests/test_moe.cpp)
     add_mollm_test(test_expert_cache       tests/test_expert_cache.cpp)
     add_mollm_test(test_expert_provider tests/test_expert_provider.cpp)
+    add_mollm_test(test_decode_replay_plan tests/test_decode_replay_plan.cpp)
     add_mollm_test(test_range_transport tests/test_range_transport.cpp)
     add_mollm_test(test_hyper_connection tests/test_hyper_connection.cpp)
     add_mollm_test(test_gated_residual tests/test_gated_residual.cpp)

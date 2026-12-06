@@ -15,7 +15,7 @@ const MoeExpertTensorSource* expert_source(const ExpertSource* source) {
 uint64_t MoeExpertCache::prefetch_epoch(const ExpertSource* gate, const ExpertSource* down,
                                      size_t route_width, bool exact) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stop_io_ || fully_resident_ ||
+    if (stop_io_ || fully_resident_ || ready_transaction_ ||
         !can_prefetch_pairs_locked(expert_source(gate), expert_source(down), route_width))
         return 0;
     const auto layout = layer_layouts_.find(gate->layer);
@@ -306,4 +306,159 @@ bool MoeExpertCache::is_ready(const ExpertSource* gate, const ExpertSource* down
 bool MoeExpertCache::evict(const ExpertSource* gate, const ExpertSource* down,
                        int expert) {
     return release(expert_source(gate), expert_source(down), expert);
+}
+
+struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
+    struct Snapshot final : ExpertReadySnapshot {
+        const MoeExpertTensorSource* gate;
+        const MoeExpertTensorSource* down_source;
+        std::vector<int> ids, positions;
+        std::vector<Entry*> entries;
+        std::vector<ExpertLease> leases;
+        ~Snapshot() override { for (auto& lease : leases) lease.finish_use(); }
+        const std::vector<int>& expert_ids() const override { return ids; }
+        const Tensor& gate_up(size_t i) const override { return leases[i].gate_up; }
+        const Tensor& down(size_t i) const override { return leases[i].down; }
+    };
+
+    MoeExpertCache& cache;
+    const uint64_t epoch;
+    bool closed = false;
+    std::vector<std::shared_ptr<Snapshot>> snapshots;
+
+    ReadyTransaction(MoeExpertCache& owner, uint64_t forward)
+        : cache(owner), epoch(forward) {}
+    ~ReadyTransaction() override { abort(); }
+
+    std::shared_ptr<const ExpertReadySnapshot> snapshot(
+            const ExpertSource* gate_source, const ExpertSource* down_source) override {
+        auto view = std::make_shared<Snapshot>();
+        const auto* gate = expert_source(gate_source);
+        const auto* down = expert_source(down_source);
+        std::lock_guard<std::mutex> lock(cache.mutex_);
+        if (closed || cache.ready_transaction_ != this || epoch != cache.forward_epoch_ ||
+            !cache.valid_pair(gate, down, 0)) return {};
+        for (const auto& previous : snapshots)
+            if (previous->gate == gate || previous->gate->layer == gate->layer) return {};
+        view->gate = gate;
+        view->down_source = down;
+        view->positions.assign(gate->spec.num_experts, -1);
+        view->ids.reserve(gate->spec.num_experts);
+        view->entries.reserve(gate->spec.num_experts);
+        view->leases.reserve(gate->spec.num_experts);
+        for (int id = 0; id < gate->spec.num_experts; ++id) {
+            Entry* entry = cache.find_entry_locked(gate, down, id);
+            if (!entry || !entry->is_ready()) continue;
+            Tensor gu = cache.make_tensor(*gate, entry->gate_up_data.data(), entry->gate_up_scales.data());
+            Tensor dw = cache.make_tensor(*down, entry->down_data.data(), entry->down_scales.data());
+#if defined(__APPLE__)
+            entry->gate_up_data.bind_data(gu);
+            entry->gate_up_scales.bind_scales(gu);
+            entry->down_data.bind_data(dw);
+            entry->down_scales.bind_scales(dw);
+#endif
+            view->positions[id] = static_cast<int>(view->ids.size());
+            view->ids.push_back(id);
+            view->entries.push_back(entry);
+            ++entry->pins;
+            view->leases.emplace_back(cache, entry, gu, dw);
+        }
+        if (view->ids.empty()) return {};
+        snapshots.push_back(view);
+        return view;
+    }
+
+    bool commit(const std::vector<ExpertSnapshotRoute>& routes) override {
+        {
+            std::lock_guard<std::mutex> lock(cache.mutex_);
+            if (closed || cache.ready_transaction_ != this || epoch != cache.forward_epoch_ ||
+                routes.size() != snapshots.size() || routes.empty()) return false;
+            // Validate every layer and permutation before changing any usage,
+            // score, prediction feedback or counter, including an earlier hit.
+            for (size_t layer = 0; layer < routes.size(); ++layer) {
+                const auto& route = routes[layer];
+                const auto& view = snapshots[layer];
+                if (route.snapshot.get() != view.get() || route.experts.empty()) return false;
+                auto selected = route.experts;
+                auto ranked = route.ranked_experts;
+                std::sort(selected.begin(), selected.end());
+                std::sort(ranked.begin(), ranked.end());
+                if (selected != ranked || std::adjacent_find(selected.begin(), selected.end()) != selected.end())
+                    return false;
+                for (int id : selected) {
+                    if (id < 0 || size_t(id) >= view->positions.size() || view->positions[id] < 0)
+                        return false;
+                    Entry* entry = view->entries[view->positions[id]];
+                    if (!entry->is_ready() || entry->pins == 0) return false;
+                }
+                const auto layout = cache.layer_layouts_.find(view->gate->layer);
+                if (layout == cache.layer_layouts_.end() || !layout->second.pair_bytes) return false;
+            }
+            for (size_t layer = 0; layer < routes.size(); ++layer) {
+                const auto& route = routes[layer];
+                auto& view = snapshots[layer];
+                const bool retained = cache.retain_for_next_forward_locked(
+                    view->gate, view->down_source, route.ranked_experts, true);
+                assert(retained);
+                (void)retained;
+                std::vector<int> missing;
+                std::vector<Entry*> loading;
+                cache.prepare_route_locked(view->gate, view->down_source, route.experts, missing, loading);
+                assert(missing.empty() && loading.empty());
+                for (int id : route.experts) {
+                    const int position = view->positions[id];
+                    Entry* entry = view->entries[position];
+                    cache.record_acquire_locked(entry, true, false);
+                    // Carry the actual use on the existing snapshot pin. A
+                    // second temporary lease would finish before this pin and
+                    // lose the final consumed_at update.
+                    view->leases[position].use_ = entry->used_at;
+                }
+            }
+            close_locked();
+        }
+        snapshots.clear(); // lease destruction must run outside mutex_
+        cache.io_cv_.notify_all();
+        return true;
+    }
+
+    void abort() override {
+        {
+            std::lock_guard<std::mutex> lock(cache.mutex_);
+            if (!closed) close_locked();
+        }
+        snapshots.clear();
+        cache.io_cv_.notify_all();
+    }
+
+    void close_locked() {
+        if (cache.ready_transaction_ == this) cache.ready_transaction_ = nullptr;
+        closed = true;
+        cache.io_generation_.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+std::unique_ptr<ExpertReadyTransaction> MoeExpertCache::begin_ready_transaction() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_io_ || fully_resident_ || ready_transaction_) return {};
+    auto transaction = std::make_unique<ReadyTransaction>(*this, forward_epoch_);
+    ready_transaction_ = transaction.get();
+    return transaction;
+}
+
+bool MoeExpertCache::ready_transaction_allowed(
+        const std::vector<std::pair<const ExpertSource*, const ExpertSource*>>& pairs) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pairs.empty() || stop_io_ || fully_resident_ || ready_transaction_ ||
+        !io_jobs_.empty() || !low_priority_io_jobs_.empty() || prefetch_in_flight_) return false;
+    for (const auto& pair : pairs) {
+        const auto* gate = expert_source(pair.first);
+        const auto* down = expert_source(pair.second);
+        if (!valid_pair(gate, down, 0)) return false;
+        const auto layer = layer_layouts_.find(gate->layer);
+        if (layer == layer_layouts_.end() || layer->second.routed_epoch != forward_epoch_ ||
+            layer->second.hot_passes < LayerLayout::kHotPasses) return false;
+    }
+    for (const auto& entry : entries_) if (entry->is_loading()) return false;
+    return true;
 }

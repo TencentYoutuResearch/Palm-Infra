@@ -390,7 +390,7 @@ bool MoeExpertCache::read_job(const IoJob& job) {
 // have one owner; blocking transports may have several workers under mutex_.
 // Each admitted logical expert is charged until its last component completes.
 void MoeExpertCache::admit_next_hint_locked() {
-    if (prefetch_in_flight_ >= kPrefetchWindow ||
+    if (ready_transaction_ || prefetch_in_flight_ >= kPrefetchWindow ||
         (read_queue_ && !read_queue_->can_dispatch_hint()))
         return;
     for (auto& target : pending_predictions_) {

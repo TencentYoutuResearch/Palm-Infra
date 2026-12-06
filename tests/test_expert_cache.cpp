@@ -571,9 +571,183 @@ void test_aligned_reads() {
 }
 #endif
 
+
+void test_ready_transactions() {
+    const auto setup = [](MoeExpertCache& cache, size_t bytes) {
+        auto g1 = spec("g1", 0), d1 = spec("d1", 12);
+        g1.layer = d1.layer = 1;
+        check(cache.open(std::make_shared<PausedReads>(), bytes, 1, true, false) &&
+              cache.add_source(spec("g0", 0)) && cache.add_source(spec("d0", 12)) &&
+              cache.add_source(g1) && cache.add_source(d1) && cache.set_global_capacity_pool(true),
+              "set up snapshot cache");
+    };
+    const auto warm = [](MoeExpertCache& cache, int layers, int experts) {
+        for (int layer = 0; layer < layers; ++layer) {
+            const auto* g = cache.find_source(layer ? "g1" : "g0");
+            const auto* d = cache.find_source(layer ? "d1" : "d0");
+            for (int id = 0; id < experts; ++id) {
+                ExpertLease lease;
+                check(cache.borrow_native(g, d, id, lease, true), "warm snapshot expert");
+                lease.finish_use();
+            }
+        }
+        cache.begin_forward_pass();
+        cache.reset_stats();
+    };
+    {
+        MoeExpertCache cache;
+        setup(cache, 32);
+        warm(cache, 2, 2);
+        const auto* g0 = cache.find_source("g0");
+        const auto* d0 = cache.find_source("d0");
+        const auto* g1 = cache.find_source("g1");
+        const auto* d1 = cache.find_source("d1");
+        const uint64_t epoch = cache.prefetch_epoch(g0, d0, 1, true);
+        auto tx = cache.begin_ready_transaction();
+        check(bool(tx) && !cache.begin_ready_transaction(), "only one ready transaction per provider");
+        auto first = tx->snapshot(g0, d0), second = tx->snapshot(g1, d1);
+        check(first && second && first->expert_ids() == std::vector<int>({0, 1}) &&
+              first->gate_up(0).data && first->down(0).data,
+              "snapshot only ready native weight views in ID order");
+        check(!tx->snapshot(g0, d0), "reject duplicate layer snapshot");
+        check(!cache.evict(g0, d0, 0) && !cache.clear_resident(), "snapshot keeps weights pinned");
+        check(cache.prefetch_epoch(g0, d0, 1, true) == 0 &&
+              !cache.prefetch_many(g0, d0, {2}), "snapshot suppresses new prediction reads");
+        cache.hint_experts(g0, d0, epoch, {2}, {1}, true);
+        check(!cache.contains(g0, d0, 2), "already captured hint cannot admit during transaction");
+        std::vector<ExpertSnapshotRoute> routes{{first, {0}, {0}}, {second, {2}, {2}}};
+        check(!tx->commit(routes) && cache.stats().hits == 0 &&
+              cache.stats().expert_bytes_acquired == 0, "late miss commits no earlier-layer use");
+        routes = {{second, {0}, {0}}, {first, {0}, {0}}};
+        check(!tx->commit(routes), "reject route records out of execution order");
+        routes = {{first, {0, 0}, {0, 0}}, {second, {0}, {0}}};
+        check(!tx->commit(routes), "reject duplicate execution IDs");
+        routes = {{first, {0}, {1}}, {second, {0}, {0}}};
+        check(!tx->commit(routes), "reject a rank list that changes the selected set");
+        tx->abort();
+        check(cache.prefetch_epoch(g0, d0, 1, true) == epoch && cache.stats().hits == 0 &&
+              cache.stats().transport.transferred_bytes == 0, "abort preserves epoch and demand/I/O counters");
+        check(!cache.evict(g0, d0, 0), "external device view stays pinned after abort");
+        routes.clear(); first.reset(); second.reset();
+        check(cache.evict(g0, d0, 0), "last view release returns ordinary eviction eligibility");
+    }
+    {
+        MoeExpertCache ordinary, transactional;
+        setup(ordinary, 32); setup(transactional, 32);
+        warm(ordinary, 2, 2); warm(transactional, 2, 2);
+        auto tx = transactional.begin_ready_transaction();
+        std::vector<ExpertSnapshotRoute> routes;
+        for (int layer = 0; layer < 2; ++layer) {
+            const auto* g = ordinary.find_source(layer ? "g1" : "g0");
+            const auto* d = ordinary.find_source(layer ? "d1" : "d0");
+            const std::vector<int> selected = layer ? std::vector<int>{0} : std::vector<int>{1, 0};
+            const std::vector<int> ranked = layer ? std::vector<int>{0} : std::vector<int>{0, 1};
+            check(ordinary.retain_for_next_forward(g, d, ranked) && ordinary.request_many(g, d, selected),
+                  "record ordinary reference route");
+            for (int id : selected) {
+                ExpertLease lease;
+                check(ordinary.borrow_native(g, d, id, lease, false), "reference borrows ready route");
+                lease.finish_use();
+            }
+            auto view = tx->snapshot(transactional.find_source(layer ? "g1" : "g0"),
+                                     transactional.find_source(layer ? "d1" : "d0"));
+            routes.push_back({view, selected, ranked});
+        }
+        check(tx->commit(routes) && !tx->commit(routes), "commit exactly once");
+        const auto a = ordinary.stats(), b = transactional.stats();
+        check(a.hits == b.hits && a.misses == b.misses && a.expert_bytes_acquired == b.expert_bytes_acquired &&
+              a.resident_bytes == b.resident_bytes && a.layers.size() == b.layers.size(),
+              "transaction matches ordinary usage/capacity accounting");
+        for (size_t i = 0; i < a.layers.size() && i < b.layers.size(); ++i)
+            check(a.layers[i].demand_acquires == b.layers[i].demand_acquires &&
+                  a.layers[i].demand_hits == b.layers[i].demand_hits &&
+                  a.layers[i].demand_misses == b.layers[i].demand_misses &&
+                  a.layers[i].acquires_ready_at_lookup == b.layers[i].acquires_ready_at_lookup,
+                  "transaction counts only actual selected experts");
+        routes.clear();
+        for (auto* cache : {&ordinary, &transactional}) {
+            ExpertLease lease;
+            check(cache->request_many(cache->find_source("g1"), cache->find_source("d1"), {2}) &&
+                  cache->borrow_native(cache->find_source("g1"), cache->find_source("d1"), 2, lease, true),
+                  "refill after accepted snapshot");
+            lease.finish_use();
+        }
+        for (int layer = 0; layer < 2; ++layer)
+            for (int id = 0; id < 3; ++id)
+                check(ordinary.contains(ordinary.find_source(layer ? "g1" : "g0"), ordinary.find_source(layer ? "d1" : "d0"), id) ==
+                      transactional.contains(transactional.find_source(layer ? "g1" : "g0"), transactional.find_source(layer ? "d1" : "d0"), id),
+                      "ordered commit preserves reference eviction victims");
+    }
+    {
+        MoeExpertCache cache;
+        setup(cache, 8); warm(cache, 1, 1);
+        auto* g = cache.find_source("g0"); auto* d = cache.find_source("d0");
+        auto tx = cache.begin_ready_transaction(); auto view = tx->snapshot(g, d);
+        std::vector<ExpertSnapshotRoute> routes{{view, {0}, {0}}};
+        check(tx->commit(routes) && cache.retain_for_next_forward(g, d, {0}, false),
+              "commit consumption on snapshot pin and drop retention");
+        auto* ng = cache.find_source("g1"); auto* nd = cache.find_source("d1");
+        const auto rejected = cache.stats().cross_layer_rejected;
+        check(cache.prefetch_many(ng, nd, {1}), "offer while completed view is still held");
+        check(wait_until([&] { return cache.stats().cross_layer_rejected > rejected; }) && cache.contains(g, d, 0),
+              "view lifetime prevents premature overwrite after commit");
+        routes.clear(); view.reset();
+        check(cache.prefetch_many(ng, nd, {1}) && wait_until([&] { return cache.is_ready(ng, nd, 1); }),
+              "final snapshot pin records consumed_at so active unretained slot can yield");
+    }
+    {
+        MoeExpertCache cache;
+        setup(cache, 24); warm(cache, 1, 1);
+        auto* g = cache.find_source("g0"); auto* d = cache.find_source("d0");
+        auto tx = cache.begin_ready_transaction(); auto view = tx->snapshot(g, d);
+        cache.begin_forward_pass();
+        check(!tx->commit({{view, {0}, {0}}}) && cache.stats().expert_bytes_acquired == 0,
+              "epoch change rejects stale snapshot without accounting");
+        tx.reset(); view.reset();
+        check(bool(cache.begin_ready_transaction()), "RAII abort reopens transaction capability");
+    }
+    {
+        MoeExpertCache cache;setup(cache,24);warm(cache,1,1);
+        auto* g=cache.find_source("g0");auto* d=cache.find_source("d0");
+        std::vector<std::pair<const ExpertSource*,const ExpertSource*>> pairs{{g,d}};
+        check(!cache.ready_transaction_allowed(pairs),"cold route history declines speculative admission");
+        for(int pass=0;pass<2;++pass) {
+            if(pass)cache.begin_forward_pass();
+            ExpertLease lease;
+            check(cache.request_many(g,d,{0}) && cache.borrow_native(g,d,0,lease,false),"establish consecutive hot passes");
+            lease.finish_use();
+        }
+        check(cache.ready_transaction_allowed(pairs),"stable hot route admits ready transaction");
+        auto tx=cache.begin_ready_transaction();
+        check(!cache.ready_transaction_allowed(pairs),"active transaction declines nested admission");tx->abort();
+        check(cache.ready_transaction_allowed(pairs),"abort preserves the accepted hot epoch");
+        cache.begin_forward_pass();
+        check(!cache.ready_transaction_allowed(pairs),"unrouted epoch cannot reuse stale hot admission");
+        ExpertLease lease;
+        check(cache.request_many(g,d,{1}) && cache.borrow_native(g,d,1,lease,true),"load a changed route");lease.finish_use();
+        check(!cache.ready_transaction_allowed(pairs),"a real miss restores ordinary demand execution");
+    }
+    {
+        auto transport = std::make_shared<PausedReads>();
+        MoeExpertCache cache;
+        check(cache.open(transport, 24, 1) && cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)),
+              "set up mixed ready/loading snapshot");
+        auto* g = cache.find_source("g"); auto* d = cache.find_source("d");
+        ExpertLease lease;
+        check(cache.borrow_native(g, d, 0, lease, true), "prime ready member"); lease.finish_use();
+        transport->pause(true);
+        check(cache.request_many(g, d, {1}), "admit paused loading member");
+        auto tx = cache.begin_ready_transaction(); auto view = tx->snapshot(g, d);
+        check(view && view->expert_ids() == std::vector<int>{0} && !tx->commit({{view, {1}, {1}}}),
+              "snapshot does not wait for or expose loading members");
+        tx->abort(); view.reset(); transport->pause(false);
+    }
+}
+
 } // namespace
 
 int main() {
+    test_ready_transactions();
     test_layer_hints();
     test_hint_does_not_refresh_cache();
     test_consumed_active_victim();

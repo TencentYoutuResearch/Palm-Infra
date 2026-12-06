@@ -18,6 +18,8 @@ class MetalSsdSharedExpert;
 class ThreadPool;
 class MetalMatmulOps;
 class ExpertLease;
+class ExpertReadySnapshot;
+class BackendExpertTransaction;
 struct ExpertSource;
 struct MoeExpertTensorSource;
 namespace mollm::detail {
@@ -43,6 +45,8 @@ public:
                   bool has_tensor, std::string& profile_label,
                   bool& abort_dispatch);
 
+    std::unique_ptr<BackendExpertTransaction> prepare_ready_decode(const Graph&);
+
     void set_native_only(bool value) { native_only_ = value; }
 
     bool dispatch_host(const GraphNode& node,
@@ -50,11 +54,13 @@ public:
                        Tensor* output, ThreadPool* thread_pool, bool& success);
 
 private:
+    struct ReadyDecode;
+    ReadyDecode* ready_decode_ = nullptr;
     struct Nvfp4ExpertBatch;
     std::unordered_map<const ExpertSource*,std::shared_ptr<Nvfp4ExpertBatch>> nvfp4_resident_layers_;
     std::shared_ptr<Nvfp4ExpertBatch> nvfp4_resident_layer(const ExpertSource*,const ExpertSource*,int);
     std::shared_ptr<Nvfp4ExpertBatch> make_nvfp4_expert_batch(const ExpertSource*,
-        std::vector<ExpertLease>,const std::vector<int>&,int,bool temporary=false);
+        std::vector<ExpertLease>,const std::vector<int>&,int,bool temporary=false,std::shared_ptr<const ExpertReadySnapshot> snapshot={});
     bool nvfp4_reduce_scales_normal(Nvfp4ExpertBatch&);
     bool prepare_nvfp4_reduce_scales(Nvfp4ExpertBatch&);
     bool dispatch_nvfp4(const GraphNode&, const std::vector<const Tensor*>&, Tensor&, bool);

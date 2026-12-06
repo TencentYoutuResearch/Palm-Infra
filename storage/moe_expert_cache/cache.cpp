@@ -1204,6 +1204,12 @@ bool MoeExpertCache::retain_for_next_forward(
     if (!gate_up || !down || !valid_pair(gate_up, down, 0))
         return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    return retain_for_next_forward_locked(gate_up, down, experts, keep_cross_token);
+}
+
+bool MoeExpertCache::retain_for_next_forward_locked(
+    const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down,
+    const std::vector<int>& experts, bool keep_cross_token) {
     if (!global_capacity_pool_)
         return true;
     const int layer = gate_up->spec.layer;
@@ -1357,7 +1363,7 @@ Tensor MoeExpertCache::make_tensor(const MoeExpertTensorSource& source,
 bool MoeExpertCache::offer_prediction_locked(const MoeExpertTensorSource* gate, const MoeExpertTensorSource* down,
                                            uint64_t epoch, const std::vector<int>& ranked,
                                            const std::vector<float>& confidence, size_t count, bool learn) {
-    if (!valid_pair(gate, down, 0) || stop_io_ || fully_resident_ || epoch != forward_epoch_ ||
+    if (!valid_pair(gate, down, 0) || stop_io_ || fully_resident_ || ready_transaction_ || epoch != forward_epoch_ ||
         layer_layouts_.at(gate->layer).routed_epoch == epoch)
         return false;
 
@@ -1418,6 +1424,50 @@ void MoeExpertCache::score_prediction_locked(int layer, const std::vector<int>& 
     pending_predictions_.erase(it);
 }
 
+void MoeExpertCache::prepare_route_locked(const MoeExpertTensorSource* gate_up,
+    const MoeExpertTensorSource* down, const std::vector<int>& experts,
+    std::vector<int>& missing, std::vector<Entry*>& demanded_loading_entries) {
+    std::vector<uint8_t> seen(static_cast<size_t>(gate_up->spec.num_experts), 0);
+    const int layer = gate_up->layer;
+    active_layer_ = layer;
+    auto& layout = layer_layouts_.at(layer);
+    const uint64_t previous_route = layout.routed_epoch;
+    layout.routed_epoch = forward_epoch_;
+    score_prediction_locked(layer, experts);
+    size_t requested_width = 0;
+    bool all_hot = !experts.empty();
+
+    // Protect the complete resident part of the route before allocating
+    // misses; a cold member must not evict a later hit in the same route.
+    for (int expert : experts) {
+        if (expert < 0 || expert >= gate_up->spec.num_experts || seen[expert]) continue;
+        seen[expert] = 1;
+        ++requested_width;
+        auto* entry = find_entry_locked(gate_up, down, expert);
+        if (entry && entry->state == Entry::State::Failed && remove_entry_locked(entry, false))
+            entry = nullptr;
+        if (!entry) {
+            all_hot = false;
+            missing.push_back(expert);
+            continue;
+        }
+        // A ready entry that nobody has used since its speculative read
+        // still represents real demand for I/O in this pass.
+        if (!entry->is_ready() || entry->speculative) all_hot = false;
+        entry->used_at = ++clock_;
+        entry->forward_epoch = forward_epoch_;
+        if (entry->is_loading() && !low_priority_io_jobs_.empty()) demanded_loading_entries.push_back(entry);
+    }
+    if (!all_hot) {
+        layout.hot_passes = 0;
+    } else if (previous_route != forward_epoch_) {
+        layout.hot_passes = previous_route + 1 == forward_epoch_
+            ? std::min(layout.hot_passes + 1, LayerLayout::kHotPasses) : 1;
+    }
+    auto& route_width = layer_route_widths_[layer];
+    route_width = previous_route == forward_epoch_ ? std::max(route_width, requested_width) : requested_width;
+}
+
 bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down,
                                const std::vector<int>& experts) {
     if (!valid_pair(gate_up, down, 0)) {
@@ -1425,49 +1475,13 @@ bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const Mo
         return false;
     }
     const uint64_t trace_start = mollm_trace::now_ns();
-    std::vector<uint8_t> seen(static_cast<size_t>(gate_up->spec.num_experts), 0);
     std::vector<int> missing;
     std::vector<Entry*> queued_entries;
     bool promoted_reads = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const int layer = gate_up->layer;
-        active_layer_ = layer;
-        auto& layout = layer_layouts_.at(layer);
-        const uint64_t previous_route = layout.routed_epoch;
-        layout.routed_epoch = forward_epoch_;
-        score_prediction_locked(layer, experts);
-        size_t requested_width = 0;
-        bool all_hot = !experts.empty();
         std::vector<Entry*> demanded_loading_entries;
-
-        // Protect the complete resident part of the route before allocating
-        // misses; a cold member must not evict a later hit in the same route.
-        for (int expert : experts) {
-            if (expert < 0 || expert >= gate_up->spec.num_experts || seen[expert]) continue;
-            seen[expert] = 1;
-            ++requested_width;
-            auto* entry = find_entry_locked(gate_up, down, expert);
-            if (entry && entry->state == Entry::State::Failed && remove_entry_locked(entry, false))
-                entry = nullptr;
-            if (!entry) {
-                all_hot = false;
-                missing.push_back(expert);
-                continue;
-            }
-            // A ready entry that nobody has used since its speculative read
-            // still represents real demand for I/O in this pass.
-            if (!entry->is_ready() || entry->speculative) all_hot = false;
-            entry->used_at = ++clock_;
-            entry->forward_epoch = forward_epoch_;
-            if (entry->is_loading() && !low_priority_io_jobs_.empty()) demanded_loading_entries.push_back(entry);
-        }
-        if (!all_hot) {
-            layout.hot_passes = 0;
-        } else if (previous_route != forward_epoch_) {
-            layout.hot_passes = previous_route + 1 == forward_epoch_
-                ? std::min(layout.hot_passes + 1, LayerLayout::kHotPasses) : 1;
-        }
+        prepare_route_locked(gate_up, down, experts, missing, demanded_loading_entries);
         // A legacy layout may still have components outstanding from an
         // admitted hint. Give its remaining components demand priority.
         for (auto job = low_priority_io_jobs_.begin(); job != low_priority_io_jobs_.end();) {
@@ -1481,9 +1495,6 @@ bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const Mo
                 ++job;
             }
         }
-        // A streaming refill submits one missing member of the already-routed layer.
-        auto& route_width = layer_route_widths_[layer];
-        route_width = previous_route == forward_epoch_ ? std::max(route_width, requested_width) : requested_width;
         queued_entries.reserve(missing.size());
         for (int expert : missing) {
             auto* entry = reserve_entry_locked(gate_up, down, expert);
@@ -1640,6 +1651,31 @@ bool MoeExpertCache::acquire(const MoeExpertTensorSource* gate_up,
     return acquire_impl(gate_up, down, expert, gate_up_out, down_out, nullptr, true);
 }
 
+void MoeExpertCache::record_acquire_locked(Entry* entry, bool ready_at_lookup, bool waited) {
+    const bool fresh_miss = entry->fresh_miss;
+    expert_bytes_acquired_ += entry->bytes();
+    entry->used_at = ++clock_;
+    entry->forward_epoch = forward_epoch_;
+    if (entry->speculative) {
+        ++cross_layer_used_;
+        useful_prefetch_bytes_ += entry->bytes();
+        entry->speculative = false;
+    }
+    entry->prediction_epoch = 0;
+    entry->prediction_confidence = 0.0f;
+    if (fresh_miss) {
+        entry->fresh_miss = false;
+    } else {
+        ++hits_;
+    }
+    LayerCounters& layer_counters = layer_stats_[entry->gate_up->spec.layer];
+    ++layer_counters.demand_acquires;
+    if (ready_at_lookup) ++layer_counters.acquires_ready_at_lookup;
+    if (waited) ++layer_counters.acquires_waited;
+    if (fresh_miss) ++layer_counters.demand_misses;
+    else ++layer_counters.demand_hits;
+}
+
 bool MoeExpertCache::acquire_impl(const MoeExpertTensorSource* gate_up,
                               const MoeExpertTensorSource* down, int expert,
                               Tensor& gate_up_out, Tensor& down_out,
@@ -1727,22 +1763,7 @@ bool MoeExpertCache::acquire_impl(const MoeExpertTensorSource* gate_up,
         std::fprintf(stderr, "Expert cache: failed to load expert %d\n", expert);
         return false;
     }
-    const bool fresh_miss = entry->fresh_miss;
-    expert_bytes_acquired_ += entry->bytes();
-    entry->used_at = ++clock_;
-    entry->forward_epoch = forward_epoch_;
-    if (entry->speculative) {
-        ++cross_layer_used_;
-        useful_prefetch_bytes_ += entry->bytes();
-        entry->speculative = false;
-    }
-    entry->prediction_epoch = 0;
-    entry->prediction_confidence = 0.0f;
-    if (fresh_miss) {
-        entry->fresh_miss = false;
-    } else {
-        ++hits_;
-    }
+    record_acquire_locked(entry, ready_at_lookup, waited);
     gate_up_out = make_tensor(
         *gate_up, entry->gate_up_data.data(), entry->gate_up_scales.data());
     down_out = make_tensor(
@@ -1755,11 +1776,6 @@ bool MoeExpertCache::acquire_impl(const MoeExpertTensorSource* gate_up,
     bind_native(down_out,entry->down_data,entry->down_scales);
 #endif
     LayerCounters& layer_counters = layer_stats_[gate_up->spec.layer];
-    ++layer_counters.demand_acquires;
-    if (ready_at_lookup) ++layer_counters.acquires_ready_at_lookup;
-    if (waited) ++layer_counters.acquires_waited;
-    if (fresh_miss) ++layer_counters.demand_misses;
-    else ++layer_counters.demand_hits;
     if (waited) {
         layer_counters.acquire_wait_ns +=
             static_cast<uint64_t>(

@@ -10,6 +10,38 @@
 class ExpertProvider;
 class ExpertReadyQueue;
 class MoeExpertCache;
+struct ExpertSource;
+class ExpertReadyTransaction;
+
+// A sparse, native view of already-ready pairs. No I/O or demand accounting
+// occurs when capturing it. The provider must outlive the view, as for leases;
+// consumers must retain it until their last device access has completed.
+class ExpertReadySnapshot {
+public:
+    virtual ~ExpertReadySnapshot() = default;
+    virtual const std::vector<int>& expert_ids() const = 0;
+    virtual const Tensor& gate_up(size_t index) const = 0;
+    virtual const Tensor& down(size_t index) const = 0;
+};
+
+struct ExpertSnapshotRoute {
+    std::shared_ptr<const ExpertReadySnapshot> snapshot;
+    std::vector<int> experts;         // execution order, unique IDs
+    std::vector<int> ranked_experts;  // same IDs, descending router score
+};
+
+// One forward pass, one consumer. Snapshots and route records follow execution
+// order. Commit validates the complete route set before updating any demand
+// state; a miss/invalid record commits nothing. Abort releases the transaction's
+// views without marking them consumed and does not advance the forward epoch.
+class ExpertReadyTransaction {
+public:
+    virtual ~ExpertReadyTransaction() = default;
+    virtual std::shared_ptr<const ExpertReadySnapshot> snapshot(
+        const ExpertSource*, const ExpertSource*) = 0;
+    virtual bool commit(const std::vector<ExpertSnapshotRoute>&) = 0;
+    virtual void abort() = 0;
+};
 
 // Stable source identity. The provider owns sources and outlives all leases.
 // Storage-specific descriptors belong to the provider, not to compute code.
@@ -88,6 +120,13 @@ public:
         return borrow(gate, down, expert, lease, wait);
     }
     virtual bool materialize_host(ExpertLease&) { return true; }
+    // Optional demand-cache transaction. Unlike full residency, this only pins
+    // ready entries for the consumer's bounded execution. Predictions are
+    // suppressed until commit/abort so failed trial routes cannot issue I/O.
+    virtual std::unique_ptr<ExpertReadyTransaction> begin_ready_transaction() { return {}; }
+    virtual bool ready_transaction_allowed(const std::vector<std::pair<const ExpertSource*, const ExpertSource*>>&) const {
+        return false;
+    }
     // Optional resident capability: pin the complete layer, in expert-ID
     // order, without I/O. Only providers configured for full residency should
     // opt in; a large demand cache must not accidentally become permanently

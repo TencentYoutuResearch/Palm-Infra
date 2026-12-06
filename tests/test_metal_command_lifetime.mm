@@ -1,5 +1,7 @@
 #include "backends/metal/command_context.h"
 #include "backends/metal/pipeline_cache.h"
+#include "backends/metal/state_snapshot.h"
+#include "backends/metal/backend.h"
 #import <Foundation/Foundation.h>
 #include <vector>
 #include <cstring>
@@ -29,6 +31,26 @@ int main(){@autoreleasepool {
         check(encoder && other,"argument encoders materialize optional constants");if(!encoder || !other)return 1;
         check(encoder==pipelines.argument_encoder("matmul_selected_nvfp4_f32",0),"same function/index reuses encoder");
         check(encoder!=other,"different functions retain independent encoder state");
+        {
+            auto guard=pipelines.pipeline("moe_guard_ready_routes");
+            auto ids=[device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            auto actual=[device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            auto ready=[device newBufferWithLength:12 options:MTLResourceStorageModeShared];
+            auto missed=[device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+            const int original[4]={-1,0,1,256},availability[3]={1,0,1};
+            std::memcpy(ids.contents,original,16);std::memcpy(ready.contents,availability,12);
+            *static_cast<uint32_t*>(missed.contents)=0;const uint32_t params[4]={3,2,4,0};
+            auto command=[queue commandBuffer];auto enc=[command computeCommandEncoder];
+            [enc setComputePipelineState:guard];[enc setBuffer:ids offset:0 atIndex:0];
+            [enc setBuffer:actual offset:0 atIndex:1];[enc setBuffer:ready offset:0 atIndex:2];
+            [enc setBuffer:missed offset:0 atIndex:3];[enc setBytes:params length:sizeof(params) atIndex:7];
+            [enc dispatchThreads:MTLSizeMake(4,1,1) threadsPerThreadgroup:MTLSizeMake(4,1,1)];
+            [enc endEncoding];[command commit];[command waitUntilCompleted];
+            const int expected[4]={2,0,2,2};
+            check(command.status==MTLCommandBufferStatusCompleted && std::memcmp(actual.contents,original,16)==0 &&
+                  std::memcmp(ids.contents,expected,16)==0 && *static_cast<uint32_t*>(missed.contents)==1,
+                "GPU ready guard preserves true routes and bounds invalid/missing execution IDs");
+        }
         __weak id<MTLBuffer> weak_data=nil,weak_table=nil;
         @autoreleasepool {
             auto data=[device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -70,6 +92,91 @@ int main(){@autoreleasepool {
         if(had)setenv("MOLLM_METAL_SYNC_EACH",saved.c_str(),1);else unsetenv("MOLLM_METAL_SYNC_EACH");
         check(synced.expired(),"debug synchronization also completes owners");
         commands.end_graph(failed);
+    }
+    {
+        MetalCommandContext commands((__bridge void*)queue,nullptr);
+        MetalStateSnapshotPool snapshots((__bridge void*)queue,&commands);
+        auto first_buffer=[device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+        auto second_buffer=[device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+        auto tensor=[](id<MTLBuffer> buffer,size_t offset,int width) {
+            Tensor t=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,width,1,1,1,
+                static_cast<uint8_t*>(buffer.contents)+offset);
+            t.device.buffer=(__bridge void*)buffer;t.device.offset=offset;return t;
+        };
+        Tensor first=tensor(first_buffer,256,8),second=tensor(second_buffer,512,16);
+        commands.begin_graph();[commands.enc endEncoding];commands.enc=nil;
+        auto fill=[commands.cmd blitCommandEncoder];
+        [fill fillBuffer:first_buffer range:NSMakeRange(256,32) value:0x3a];
+        [fill fillBuffer:second_buffer range:NSMakeRange(512,64) value:0x7b];[fill endEncoding];
+        auto saved=snapshots.capture({&first,&second,&first,nullptr});
+        check(saved && saved->bytes()==96,"native capture deduplicates views and flushes pending producers");
+        if(!saved)return 1;
+        check(static_cast<uint8_t*>(first.data)[0]==0x3a && static_cast<uint8_t*>(second.data)[0]==0x7b,
+            "capture waits for the graph producer");
+        std::memset(first.data,0x11,32);std::memset(second.data,0x22,64);
+        second.shape[0]=8;second.compute_strides();
+        check(!saved->restore() && static_cast<uint8_t*>(first.data)[0]==0x11,
+            "changed later span rejects restore before any earlier write");
+        second.shape[0]=16;second.compute_strides();
+        const auto original_offset=second.device.offset;second.device.offset+=4;
+        check(!saved->restore() && static_cast<uint8_t*>(first.data)[0]==0x11,
+            "changed device offset rejects the complete restore");second.device.offset=original_offset;
+        void* original_buffer=second.device.buffer;second.device.buffer=(__bridge void*)first_buffer;
+        check(!saved->restore(),"changed backing buffer rejects native restore");second.device.buffer=original_buffer;
+        void* host=second.data;second.data=first.data;
+        check(!saved->restore(),"changed host mapping rejects native restore");second.data=host;
+        commands.begin_graph();[commands.enc endEncoding];commands.enc=nil;
+        fill=[commands.cmd blitCommandEncoder];
+        [fill fillBuffer:first_buffer range:NSMakeRange(256,32) value:0x55];[fill endEncoding];
+        check(saved->restore() && static_cast<uint8_t*>(first.data)[0]==0x3a &&
+            static_cast<uint8_t*>(second.data)[0]==0x7b,"restore flushes pending writes then restores all views");
+        auto has_byte=[](const Tensor& t,size_t size,uint8_t value) {
+            const auto* p=static_cast<const uint8_t*>(t.data);
+            for(size_t i=0;i<size;++i)if(p[i]!=value)return false;return true;
+        };
+        check(has_byte(first,32,0x3a) && has_byte(second,64,0x7b),"native restore preserves every saved byte");
+        auto another=snapshots.capture({&first,&second});
+        std::memset(first.data,0x66,32);
+        auto newer=snapshots.capture({&first});
+        check(another && newer && another->restore() && has_byte(first,32,0x3a) &&
+              newer->restore() && has_byte(first,32,0x66),"live snapshots have independent backing buffers");
+        saved.reset();another.reset();newer.reset();
+        auto reused=snapshots.capture({&second});std::memset(second.data,0,64);
+        check(reused && reused->restore() && has_byte(second,64,0x7b),"reused backup captures fresh state");
+        Tensor strided=tensor(first_buffer,512,4);strided.shape[1]=2;strided.stride[1]=32;
+        const size_t span=strided.view_span_bytes();std::memset(strided.data,0x29,span);
+        auto strided_copy=snapshots.capture({&strided});std::memset(strided.data,0,span);
+        check(span==48 && strided_copy && strided_copy->bytes()==span && strided_copy->restore() &&
+              has_byte(strided,span,0x29),"native snapshot copies the full strided state span including gaps");
+        Tensor host_only=first;host_only.device.buffer=nullptr;
+        Tensor mirrored=first;mirrored.data=second.data;
+        Tensor unaligned=first;unaligned.device.offset=1;unaligned.data=static_cast<uint8_t*>(first_buffer.contents)+1;
+        Tensor outside=first;outside.device.offset=first_buffer.length;
+        Tensor byte_view=Tensor::create(Precision::INT8,MemoryType::EXTERNAL,3,1,1,1,first.data);
+        byte_view.device=first.device;
+        check(!snapshots.supports({&first,&host_only}) && !snapshots.capture({&first,&host_only}) &&
+              !snapshots.supports({&mirrored}) && !snapshots.supports({&unaligned}) && !snapshots.supports({&outside}) &&
+              !snapshots.supports({&byte_view}),
+            "mixed host mirrors, unaligned and out-of-bounds views keep the fallback path");
+        auto empty=snapshots.capture({nullptr});
+        check(empty && empty->bytes()==0 && empty->restore(),"empty native snapshot requires no allocation");
+        commands.end_graph(failed);snapshots.detach();
+    }
+    {
+        Tensor state=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,8,1);
+        std::unique_ptr<BackendStateSnapshot> saved;
+        {
+            MetalBackend backend;
+            check(backend.available(),"snapshot backend loads");if(!backend.available())return 1;
+            backend.alloc_persistent(state,state.nbytes());
+            std::memset(state.data,0x42,state.nbytes());
+            check(backend.supports_state_snapshot({&state}),"backend admits native persistent state");
+            saved=backend.capture_state_snapshot({&state});
+        }
+        if(!saved)return 1;
+        std::memset(state.data,0,state.nbytes());
+        check(saved->restore() && static_cast<uint8_t*>(state.data)[0]==0x42,
+            "snapshot owns its queue and state backing after backend teardown");
     }
     std::weak_ptr<int> teardown;
     {

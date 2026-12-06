@@ -3459,3 +3459,18 @@ kernel void moe_bucket_routes_by_expert(device const int* ids [[buffer(0)]],
   sorted_ids[at]=int(expert);slots[at]=int(i);slots[size+at]=int(rank);inverse[i]=int(at);++rank;
  }
 }
+
+// Record the true route while restricting speculative execution to declared,
+// pinned resources. Missing/invalid IDs select a valid fallback; the entire
+// token is discarded and replayed after CPU validation, before publication.
+kernel void moe_guard_ready_routes(device int* execution_ids [[buffer(0)]],
+    device int* actual_ids [[buffer(1)]], device const uint* ready [[buffer(2)]],
+    device atomic_uint* missed [[buffer(3)]], constant uint4& p [[buffer(7)]],
+    uint rank [[thread_position_in_grid]]) {
+    if(rank>=p.z)return;
+    int id=execution_ids[rank];actual_ids[rank]=id;
+    if(id<0 || uint(id)>=p.x || !ready[id]) {
+        execution_ids[rank]=int(p.y);
+        atomic_fetch_or_explicit(missed,1u,memory_order_relaxed);
+    }
+}

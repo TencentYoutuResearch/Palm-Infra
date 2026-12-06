@@ -107,6 +107,53 @@ extended ops and a matched64-token model;512MiB-cache smoke matches, and
 raw timing and instrumented comparison sources are under
 `bench-results/metal-cached-argument-encoder/`.
 
+## GPU routing over a warm demand-cache snapshot
+
+Qualified native NVFP4 decode can execute a whole token against sparse, temporary
+snapshots of already-ready experts. Admission requires consecutive hot passes,
+quiet I/O, one provider and a supported state/writer plan. Cache capacity stays
+bounded and snapshots are released after the token; this does not load or pin
+the complete model as resident. Cold/unsupported graphs retain ordinary demand
+execution. MTP remains outside this admission rule. No new runtime knob is added.
+
+A GPU guard records true route IDs and maps missing/invalid selections to a
+safe, declared cache resource for the trial. Readbacks copy routes only after
+their own command completes and before scratch recycling. The provider validates
+all routes before committing rank-sensitive retention, actual demand counters
+and consumption tokens in layer order. Failed trials commit no route usage or
+predictions. Native Metal blits back up recurrent/auxiliary state using reusable
+storage; a miss restores it, KV lengths and the sampler, then replays once through
+ordinary demand execution in the same forward epoch. Header-preserving KV views
+are tracked; unknown state consumers/aliases decline admission.
+
+On M5 Pro, the same Engine/cache/weights/pipelines used the33-token chat prompt,
+greedy128 outputs (127 timed decode steps),threads4,ctx2048,workers8 and12GiB.
+An artifact-only control changes admission between complete generations; each
+arm warms once, then runs12 randomly ordered pairs. Median throughput was
+**41.7922 → 56.4183 tok/s, +34.89% median paired**; all12 gains are positive
+(+31.37..+37.95%). All24 full token sequences match, with zero timed misses,
+transport bytes or replay. LM-head/sampling is included; detokenization is not.
+Process CPU time rises **0.5960 → 1.0851s per127 steps**, since ready-view and
+argument-table construction still occur every token. This is not resident parity.
+
+All109 CTests pass, including transaction admission, all-or-nothing ordered
+commit, deferred pin/consumption lifetimes, reference eviction, state-plan rejection
+and native state-backup tests. GPU Validation covers extended operations, native
+snapshots and the route guard, plus31 forced real-model replays. Normal forced
+replay matches128 greedy IDs across127 retries; seeded sampling with repetition
+penalty matches32 IDs across31 retries. These forced tests read no extra expert
+bytes. A direct active-path check compares31 full248320-element raw logit vectors
+bit-for-bit with admission disabled, and verifies31 snapshot trials and no retry.
+The105/467-target PPL CSVs and512MiB-cache32-token outputs also match the frozen
+baseline. PPL's decode_hidden still uses ordinary execution, so the direct-logit
+check supplies the numerical evidence specifically for the new active path.
+
+Production sources contain no experimental controls. Frozen binaries/metallibs,
+raw paired samples, isolated control sources and validation logs are under
+`bench-results/metal-ready-decode/` in the workspace. Absolute rates drift across
+experiments; do not combine these timings with older resident measurements as
+an exact gap or additive cost breakdown.
+
 ## Fold scalar output scaling into pointwise activation fusion
 
 The generic executor can extend its existing MUL → SiLU/sigmoid fusion through

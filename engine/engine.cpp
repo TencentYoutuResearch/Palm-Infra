@@ -3,6 +3,7 @@
 #include "runtime/cuda_host_memory_budget.h"
 #include "engine/input_prep.h"
 #include "engine/recurrent_checkpoint.h"
+#include "engine/decode_replay_plan.h"
 #include "engine/mtp_draft_policy.h"
 #include "engine/sampler.h"
 #include "core/fp16.h"
@@ -717,8 +718,8 @@ Tensor LLMEngine::run_graph(Graph& graph, ExecContext& exec_ctx,
                             bool defer_accelerator_end,
                             const Tensor* target_hidden,
                             int position,
-                            int stop_after_node_index) {
-    if (expert_cache_)
+                            int stop_after_node_index, bool begin_expert_forward) {
+    if (expert_cache_ && begin_expert_forward)
         expert_cache_->begin_forward_pass(exec_ctx.moe_cross_layer_prefetch);
     auto& tensors = graph.runtime.tensors;
     int32_t graph_position = static_cast<int32_t>(
@@ -1569,6 +1570,40 @@ int LLMEngine::prefill_chunk(const std::vector<int>& token_ids, int past) {
 int LLMEngine::decode(int token_id) {
     mollm_trace::ScopedEvent trace_decode("inference", "decode");
     auto expert_decode = scoped_expert_decode();
+    if(!expert_cache_ || !accelerator_backend_ || exec_ctx_decode_.backend!=accelerator_backend_.get() ||
+       cfg_.mtp_draft_tokens>0 || past_len_>=cfg_.n_ctx)return decode_step(token_id,true);
+    auto transaction=accelerator_backend_->prepare_expert_transaction(graph_decode_);
+    if(!transaction)return decode_step(token_id,true);
+    std::vector<Tensor*> states,append_only;
+    for(const auto& cache:caches_) {
+        for(Tensor* state:{cache.gdn_state,cache.gdn_conv,cache.rwkv_state,cache.rwkv_att_shift,cache.rwkv_ffn_shift})
+            if(state)states.push_back(state);
+        for(Tensor* state:{cache.k,cache.v,cache.latent})if(state)append_only.push_back(state);
+    }
+    for(const auto& state:auxiliary_states_)if(state.second) {
+        if(qsa_append_states_.count(state.first))append_only.push_back(state.second);
+        else states.push_back(state.second);
+    }
+    if(!mollm::detail::decode_replay_states_covered(graph_decode_,states,append_only) ||
+       !accelerator_backend_->supports_state_snapshot(states))return decode_step(token_id,true);
+    auto checkpoint=accelerator_backend_->capture_state_snapshot(states);
+    if(!checkpoint)return -1;
+    const int start=past_len_;const auto sampler=sampler_;
+    expert_cache_->begin_forward_pass(exec_ctx_decode_.moe_cross_layer_prefetch);
+    if(!transaction->start())return decode_step(token_id,false);
+    const int result=decode_step(token_id,false);
+    if(result>=0 && !accelerator_backend_->dispatch_failed() && transaction->commit())return result;
+    transaction->abort();
+    if(!checkpoint->restore())return -1;
+    past_len_=start;sampler_=sampler;
+    if(!set_cache_lengths(caches_,static_cast<uint64_t>(start)))return -1;
+    if(exec_ctx_decode_.execution_failed || accelerator_backend_->dispatch_failed())return -1;
+    // The failed trial committed no route records. Replay the original token
+    // without advancing the provider epoch or exposing its sampled token.
+    return decode_step(token_id,false);
+}
+
+int LLMEngine::decode_step(int token_id, bool begin_expert_forward) {
     if (past_len_ >= cfg_.n_ctx) {
         fprintf(stderr,
                 "decode: context full (past=%d >= n_ctx=%d). Use /reset.\n",
@@ -1598,7 +1633,7 @@ int LLMEngine::decode(int token_id) {
         1, 1, 1, 1, &graph_token_id);
     Tensor out = run_graph(
         graph_decode_, exec_ctx_decode_, h, mask, cos, sin,
-        &token_tensor, defer_accelerator_lmhead);
+        &token_tensor, defer_accelerator_lmhead, nullptr, -1, -1, begin_expert_forward);
     if (!out.data) {
         release_pool_tensor(graph_prefill_.runtime.pool, h);
         release_pool_tensor(graph_prefill_.runtime.pool, mask);

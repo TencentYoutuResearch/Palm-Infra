@@ -86,6 +86,9 @@ public:
     void  free_output(Tensor& t, BufferPool* pool) override;
     bool  is_device_resident() const override { return true; }
     void  synchronize_for_host_read() override;
+    std::unique_ptr<BackendExpertTransaction> prepare_expert_transaction(const Graph&) override;
+    bool supports_state_snapshot(const std::vector<Tensor*>& states) const override;
+    std::unique_ptr<BackendStateSnapshot> capture_state_snapshot(const std::vector<Tensor*>& states) override;
 
     void begin_graph() override;
     void end_graph() override;

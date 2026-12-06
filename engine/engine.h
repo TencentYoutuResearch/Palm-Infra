@@ -465,6 +465,7 @@ private:
                    bool finish_accelerator_graph = false);
 
     /// Feed inputs, run graph, extract output.
+    int decode_step(int token_id, bool begin_expert_forward);
     Tensor run_graph(Graph& graph, ExecContext& exec_ctx,
                      const Tensor& hidden, const Tensor& mask,
                      const Tensor& cos, const Tensor& sin,
@@ -472,7 +473,8 @@ private:
                      bool defer_accelerator_end = false,
                      const Tensor* target_hidden = nullptr,
                      int graph_position = -1,
-                     int stop_after_node_index = -1);
+                     int stop_after_node_index = -1,
+                     bool begin_expert_forward = true);
 
     Tensor run_mtp_tokens(const std::vector<int>& token_ids,
                           const Tensor& target_hidden, int position,

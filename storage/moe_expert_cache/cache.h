@@ -309,6 +309,8 @@ public:
                  int expert);
 
     size_t capacity_bytes() const { return capacity_bytes_; }
+    std::unique_ptr<ExpertReadyTransaction> begin_ready_transaction() override;
+    bool ready_transaction_allowed(const std::vector<std::pair<const ExpertSource*, const ExpertSource*>>&) const override;
     size_t layer_capacity_bytes(int layer) const;
     // Release completed expert payloads while keeping source metadata, worker
     // threads, and statistics alive. Used when decode switches to a separate
@@ -324,6 +326,13 @@ private:
     std::unique_ptr<DemandSlots> demand_slots_;
     struct Entry;
     struct ReadyQueue;
+    struct ReadyTransaction;
+    ReadyTransaction* ready_transaction_ = nullptr; // guarded by mutex_
+    bool retain_for_next_forward_locked(const MoeExpertTensorSource*,
+        const MoeExpertTensorSource*, const std::vector<int>&, bool);
+    void prepare_route_locked(const MoeExpertTensorSource*, const MoeExpertTensorSource*,
+        const std::vector<int>&, std::vector<int>& missing, std::vector<Entry*>& loading);
+    void record_acquire_locked(Entry*, bool ready_at_lookup, bool waited);
     void release_lease(void*) noexcept override;
     void release_consumed_lease(void*, uint64_t use) noexcept override;
     bool acquire_impl(const MoeExpertTensorSource*, const MoeExpertTensorSource*, int,
