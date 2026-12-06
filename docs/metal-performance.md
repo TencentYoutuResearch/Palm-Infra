@@ -1883,3 +1883,35 @@ Every model job was memory/swap/disk guarded and all observed swap growth was
 zero. Temporary archives/objects were removed after terminal jobs. Production
 remains at the accepted immutable-view implementation; its CI run 369 passed
 all eight jobs, including Linux sanitizers, CUDA compilation and macOS Metal.
+
+A subsequent phase probe on the c59db02 implementation preserves normal command
+boundaries and includes asynchronous graph chunks. Per127 fixed-input steps it
+records1905 graph command buffers (15/token), of which1651 are async prefixes,
+plus127 separate native backup command buffers. Each backup copies66158604
+logical bytes. Aggregate graph GPU intervals are2.088–2.369s and backup intervals
+.122–.220s; these can overlap and are not exclusive utilization or causal
+latency costs. Steady snapshot construction is about2ms, release8ms, proof10ms,
+capture encoding7ms and inclusive commit50ms. An earlier incomplete probe only
+counted254 sync-ended graph buffers; its aggregate graph timing/count is invalid
+and is not pooled. The initial resident process was stopped during loading by
+the512MiB system-swap-growth guard (545.31MiB sampled growth, disk still58.30GiB
+free), so no new resident ratio is available. Artifacts:
+`bench-results/metal-phase-profile-c59/`.
+
+A diagnostic-only token-interleaved reference omits backups on selected measured
+zero-miss tokens, exits on failed trial instead of unsafe replay, and asserts127
+active ready transactions per pass. All24 sequences match with no timed I/O or
+replay. Median paired throughput is+2.31% (10/12 positive), CPU reduction6.18%
+(12/12); this is a workload reference, not a safe replacement or mathematical
+bound. Production backup/rollback is unchanged. Artifacts:
+`bench-results/metal-backup-ceiling/`.
+
+A bounded standalone residency-set probe validates a possible next resource
+tracking approach:64 distinct indirect GPU reads match under API/GPU validation
+without per-pass useResources on those immutable buffers; all64 weak buffer
+references expire on removal/commit before the caller pool drains. The separate
+16-buffer lifetime check also retains zero buffers. No cache/backend integration
+or performance benefit is claimed yet. Cache members must still follow ordinary
+allocation/eviction and writable resources need their existing synchronization.
+Source and logs: `bench-results/metal-residency-set-probe/`. This follows Apple's
+[residency-set sample](https://github.com/apple/game-porting-toolkit/blob/main/samples/StartingAGamePortWithMetal/08%20-%20MetalRendering/README.md).
