@@ -127,15 +127,16 @@ bool configure_weight_metadata(Tensor& tensor,
         return false;
     }
 
-    // DeepSeek-V4 dense FP8 tensors use one E8M0 scale per 128x128 output/K
-    // tile. This is deliberately explicit: it is not the OCP MXFP8 layout.
+    // DeepSeek dense FP8 checkpoints store one E8M0 scale per square tile.
     if (tensor.prec == Precision::FP8_E4M3) {
         uint64_t logical_elements = 0;
-        const uint64_t n_blocks = (rows_u + 127) / 128;
-        const uint64_t k_blocks = (cols_u + 127) / 128;
+        const bool block32 = header.flags == MappedFile::FLAG_FP8_BLOCK32;
+        const uint64_t block = block32 ? 32 : 128;
+        const uint64_t n_blocks = (rows_u + block - 1) / block;
+        const uint64_t k_blocks = (cols_u + block - 1) / block;
         uint64_t expected_groups = 0;
-        if (header.flags != MappedFile::FLAG_FP8_BLOCK128 || !scales ||
-            header.group_size != 128 ||
+        if ((!block32 && header.flags != MappedFile::FLAG_FP8_BLOCK128) || !scales ||
+            header.group_size != block ||
             !checked_multiply(rows_u, cols_u, logical_elements) ||
             !checked_multiply(n_blocks, k_blocks, expected_groups) ||
             expected_groups > std::numeric_limits<uint32_t>::max() ||
@@ -145,17 +146,18 @@ bool configure_weight_metadata(Tensor& tensor,
             std::fprintf(
                 stderr,
                 "Engine: FP8 weight %s requires E4M3 data and E8M0 "
-                "128x128 block scales (N=%lld K=%lld)\n",
-                label, static_cast<long long>(rows),
+                "%llux%llu block scales (N=%lld K=%lld)\n",
+                label, static_cast<unsigned long long>(block),
+                static_cast<unsigned long long>(block), static_cast<long long>(rows),
                 static_cast<long long>(cols));
             return false;
         }
         tensor.e8m0_scales = static_cast<const uint8_t*>(scales);
-        tensor.group_size = 128;
+        tensor.group_size = block;
         tensor.groups_per_row =
             static_cast<uint32_t>(k_blocks);
         tensor.num_groups = header.num_groups;
-        tensor.is_fp8_block128 = true;
+        tensor.is_fp8_block128 = !block32;
         return true;
     }
 

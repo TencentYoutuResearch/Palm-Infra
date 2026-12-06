@@ -374,7 +374,53 @@ static int test_delayed_provider_wait() {
     return 0;
 }
 
+static bool routed_mxfp4_uses_group32_activation() {
+    constexpr int hidden_size = 64;
+    constexpr int intermediate_size = 32;
+    float hidden[hidden_size] = {1.0f};
+    hidden[32] = 0x1p18f;
+    float router[hidden_size] = {};
+    float output[hidden_size] = {};
+    uint8_t gate_up[2 * intermediate_size * hidden_size / 2] = {};
+    uint8_t down[hidden_size * intermediate_size / 2] = {};
+    uint8_t gate_scales[2 * intermediate_size * hidden_size / 32];
+    uint8_t down_scales[hidden_size * intermediate_size / 32];
+    std::fill_n(gate_scales, sizeof(gate_scales), 127);
+    std::fill_n(down_scales, sizeof(down_scales), 127);
+    // Both gate and up sample the first coordinate; the next block has a large outlier.
+    gate_up[0] = gate_up[intermediate_size * hidden_size / 2] = down[0] = 2;
+
+    uint8_t shared_weights[hidden_size * intermediate_size] = {};
+    uint8_t shared_scales[2] = {127, 127};
+    auto tensor = [](Precision precision, int width, int rows, void* values) {
+        return Tensor::create(precision, MemoryType::EXTERNAL, width, rows, 1, 1, values);
+    };
+    Tensor x = tensor(Precision::FP32, hidden_size, 1, hidden);
+    Tensor r = tensor(Precision::FP32, 1, hidden_size, router);
+    Tensor gu = tensor(Precision::MXFP4, 2 * intermediate_size, hidden_size, gate_up);
+    gu.group_size = 32;
+    gu.e8m0_scales = gate_scales;
+    Tensor d = tensor(Precision::MXFP4, hidden_size, intermediate_size, down);
+    d.group_size = 32;
+    d.e8m0_scales = down_scales;
+    Tensor shared_gu = tensor(Precision::FP8_E4M3, intermediate_size, hidden_size, shared_weights);
+    shared_gu.group_size = 32;
+    shared_gu.e8m0_scales = shared_scales;
+    Tensor shared_d = tensor(Precision::FP8_E4M3, hidden_size, intermediate_size, shared_weights);
+    shared_d.group_size = 32;
+    shared_d.e8m0_scales = shared_scales;
+    Tensor y = tensor(Precision::FP32, hidden_size, 1, output);
+    const std::vector<const Tensor*> inputs = {&x, &r, &gu, &d, &shared_gu, &shared_gu, &shared_d};
+    return kernel_qwen3_moe(inputs, y, nullptr, hidden_size, 1, 1,
+                            intermediate_size, intermediate_size, 0, true,
+                            true, 1, 1, 1.0f, false) &&
+           output[0] == 0.75f &&
+           std::all_of(output + 1, output + hidden_size, [](float value) { return value == 0; });
+}
+
 int main() {
+    CHECK(routed_mxfp4_uses_group32_activation(),
+          "MoE preserves V4.1's 32-wide FP8 activation scale on CPU");
     CHECK(test_delayed_provider_wait() == 0,
           "delayed/ready/failed expert borrow preserves output and worker recovery");
     CHECK(gguf_router_prefill_matches_single_token(),

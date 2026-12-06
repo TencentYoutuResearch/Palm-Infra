@@ -1,0 +1,156 @@
+#include "core/bf16.h"
+#include "kernels/cpu/matmul/matmul.h"
+#include "kernels/cuda/mxfp4.h"
+#include "runtime/threading.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <fstream>
+#include <vector>
+
+namespace {
+void check_cuda(cudaError_t err) {
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "%s\n", cudaGetErrorString(err));
+        std::exit(1);
+    }
+}
+
+template<class T> struct Managed {
+    T* data = nullptr;
+    explicit Managed(size_t size) {
+        check_cuda(cudaMallocManaged(reinterpret_cast<void**>(&data), size * sizeof(T)));
+    }
+    ~Managed() { cudaFree(data); }
+    Managed(const Managed&) = delete;
+    Managed& operator=(const Managed&) = delete;
+};
+
+Tensor row(float* data, int width) {
+    return Tensor::create(Precision::FP32, MemoryType::EXTERNAL, width, 1, 1, 1, data);
+}
+
+Tensor matrix(const mollm_cuda::Mxfp4Matrix& matrix, int rows, int inner) {
+    auto t = Tensor::create(Precision::MXFP4, MemoryType::EXTERNAL, rows, inner, 1, 1,
+                            const_cast<uint8_t*>(matrix.codes));
+    t.e8m0_scales = matrix.scales;
+    t.group_size = 32;
+    return t;
+}
+
+bool check(int hidden, int intermediate, int count, float limit, bool zeros, bool separate = false) {
+    using namespace mollm_cuda;
+    const size_t elements = size_t(3) * hidden * intermediate;
+    const size_t gate_elements = size_t(2) * hidden * intermediate;
+    Managed<uint8_t> codes(count * elements / 2), scales(count * elements / 32);
+    const int input_rows = separate ? count : 1;
+    Managed<float> input(size_t(input_rows) * hidden), output(size_t(count) * hidden + 1);
+    Managed<uint8_t> scratch(mxfp4_ffn_scratch_bytes(hidden, intermediate, count, separate));
+    std::mt19937 rng(9271);
+    for (size_t i = 0; i < count * elements / 2; ++i) codes.data[i] = uint8_t(rng());
+    for (size_t i = 0; i < count * elements / 32; ++i) scales.data[i] = 117 + rng() % 8;
+    for (int i = 0; i < hidden * input_rows; ++i) {
+        input.data[i] = zeros ? 0.0f : float(int(rng() % 4097) - 2048) / 128.f;
+        if (i < 32) input.data[i] = 0;
+    }
+    output.data[size_t(count) * hidden] = -9271;
+    ThreadPool pool(2);
+    Mxfp4Jobs jobs{};
+    std::vector<Tensor> xs(count, row(input.data, hidden)), gates, gate_rows, downs, mids, outs;
+    std::vector<float> gu(size_t(count) * 2 * intermediate), mid(size_t(count) * intermediate);
+    std::vector<float> expected(size_t(count) * hidden);
+    for (int e = 0; e < count; ++e) {
+        if (separate) xs[e] = row(input.data + size_t(e) * hidden, hidden);
+        uint8_t* w = codes.data + e * elements / 2;
+        uint8_t* s = scales.data + e * elements / 32;
+        jobs.experts[e] = {{w, s}, {w + gate_elements / 2, s + gate_elements / 32},
+                           e == 1 ? 0.f : .31f + e * .07f};
+        gates.push_back(matrix(jobs.experts[e].gate_up, 2 * intermediate, hidden));
+        downs.push_back(matrix(jobs.experts[e].down, hidden, intermediate));
+        gate_rows.push_back(row(gu.data() + size_t(e) * 2 * intermediate, 2 * intermediate));
+        mids.push_back(row(mid.data() + size_t(e) * intermediate, intermediate));
+        outs.push_back(row(expected.data() + size_t(e) * hidden, hidden));
+    }
+    if (!kernel_matmul_mxfp4_gemv_batch(xs, gates, gate_rows, &pool)) return false;
+    for (int e = 0; e < count; ++e) {
+        for (int i = 0; i < intermediate; ++i) {
+            float g = mollm_round_to_bf16(gate_rows[e].ptr<float>()[i]);
+            float u = mollm_round_to_bf16(gate_rows[e].ptr<float>()[i + intermediate]);
+            if (limit > 0) {
+                g = std::min(g, limit);
+                u = std::clamp(u, -limit, limit);
+            }
+            mids[e].ptr<float>()[i] = mollm_round_to_bf16(
+                (g * (1.f / (1.f + std::exp(-g)))) * u * jobs.experts[e].down_input_weight);
+        }
+    }
+    if (!kernel_matmul_mxfp4_gemv_batch(mids, downs, outs, &pool)) return false;
+    check_cuda(launch_mxfp4_ffn(jobs, count, input.data, hidden, intermediate,
+                                 limit, scratch.data, output.data, cudaStreamPerThread, separate));
+    check_cuda(cudaStreamSynchronize(cudaStreamPerThread));
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const float reference = mollm_round_to_bf16(expected[i]);
+        if (output.data[i] != reference) {
+            std::fprintf(stderr, "H=%d I=%d batch=%d output[%zu] %.9g, CPU %.9g\n",
+                         hidden, intermediate, count, i, output.data[i], reference);
+            return false;
+        }
+    }
+    return output.data[expected.size()] == -9271;
+}
+// Optional real-weight fixture produced by bench/deepseek_v41/reference.py.
+bool check_v41(const char* path) {
+    using namespace mollm_cuda;
+    constexpr int hidden = 5120, intermediate = 2304;
+    constexpr size_t elements = size_t(hidden) * intermediate;
+    Managed<uint8_t> gate_up(elements), gate_scales(2 * elements / 32);
+    Managed<uint8_t> down(elements / 2), down_scales(elements / 32);
+    Managed<float> input(hidden), output(hidden), expected(hidden);
+    Managed<uint8_t> scratch(mxfp4_ffn_scratch_bytes(hidden, intermediate, 1, false,
+                                                   Mxfp4ActivationScale::Group32));
+    std::ifstream file(path, std::ios::binary);
+    auto read = [&file](auto* dst, size_t count) {
+        return bool(file.read(reinterpret_cast<char*>(dst), count * sizeof(*dst)));
+    };
+    if (!read(gate_up.data, elements) || !read(gate_scales.data, 2 * elements / 32) ||
+        !read(down.data, elements / 2) || !read(down_scales.data, elements / 32) ||
+        !read(input.data, hidden) || !read(expected.data, hidden) || file.peek() != EOF) {
+        std::fprintf(stderr, "invalid V4.1 expert fixture: %s\n", path);
+        return false;
+    }
+    Mxfp4Jobs jobs{};
+    jobs.experts[0] = {{gate_up.data, gate_scales.data}, {down.data, down_scales.data}, .31f};
+    for (auto scale : {Mxfp4ActivationScale::Block128, Mxfp4ActivationScale::Group32}) {
+        check_cuda(launch_mxfp4_ffn(jobs, 1, input.data, hidden, intermediate, 10.f,
+                                    scratch.data, output.data, cudaStreamPerThread, false, scale));
+        check_cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        double squared_error = 0, squared_reference = 0, max_error = 0;
+        for (int i = 0; i < hidden; ++i) {
+            double error = double(output.data[i]) - expected.data[i];
+            squared_error += error * error;
+            squared_reference += double(expected.data[i]) * expected.data[i];
+            max_error = std::max(max_error, std::abs(error));
+        }
+        const double relative_l2 = std::sqrt(squared_error / squared_reference);
+        std::printf("V4.1 expert act block %d: rel_l2=%.6g max_abs=%.6g\n",
+                    scale == Mxfp4ActivationScale::Group32 ? 32 : 128, relative_l2, max_error);
+        if (scale == Mxfp4ActivationScale::Group32 && !(relative_l2 < 1e-4)) return false;
+    }
+    return true;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+    if (argc == 2) return check_v41(argv[1]) ? 0 : 1;
+    if (argc != 1) return 1;
+    using mollm_cuda::mxfp4_ffn_scratch_bytes;
+    if (mxfp4_ffn_scratch_bytes(33, 32, 1) || mxfp4_ffn_scratch_bytes(32, 32, 9))
+        return 1;
+    return check(96, 160, 5, 3.0f, false, true) && check(96, 160, 3, 0, false) && check(128, 32, 8, 10, true) &&
+           check(4224, 96, 1, 2.5f, false) && check(4096, 2048, 2, 10, false) ? 0 : 1;
+}

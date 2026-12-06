@@ -1,3 +1,5 @@
+#include "kernels/cpu/models/deepseek_v41.h"
+#include "kernels/cpu/models/deepseek_v4_attention.h"
 #include "backends/cpu/backend.h"
 #include "backends/cpu/attention_ops.h"
 #include "backends/cpu/deepseek_v4_ops.h"
@@ -97,7 +99,9 @@ void CPUBackend::dispatch(const GraphNode& node,
                 graph_params::get_i32(params, 1, 4),
                 graph_params::get_i32(params, 2, 20),
                 graph_params::get_f32(params, 0, 1e-6f),
-                graph_params::get_f32(params, 1, 1e-6f), thread_pool))
+                graph_params::get_f32(params, 1, 1e-6f), thread_pool,
+                graph_params::get_i32(params, 3, 0) != 0,
+                inputs.size() == 5 ? inputs[4] : nullptr))
                 reject();
         } else {
             reject();
@@ -108,14 +112,19 @@ void CPUBackend::dispatch(const GraphNode& node,
             if (!kernel_hc_post(
                 *inputs[0], *inputs[1], *inputs[2], *output,
                 graph_params::get_i32(params, 0, 0),
-                graph_params::get_i32(params, 1, 4), thread_pool))
+                graph_params::get_i32(params, 1, 4), thread_pool,
+                graph_params::get_i32(params, 2, 0) != 0))
                 reject();
         } else {
             reject();
         }
         break;
     case OpType::HC_HEAD:
-        if (has_inputs(4) && output) {
+        if (graph_params::get_i32(params, 2, 0) != 0) {
+            if (!has_inputs(2) || !output || !kernel_hc_collapse(
+                    *inputs[0], *inputs[1], *output, graph_params::get_i32(params, 0, 0),
+                    graph_params::get_i32(params, 1, 4), thread_pool)) reject();
+        } else if (has_inputs(4) && output) {
             if (!kernel_hc_head(
                 *inputs[0], *inputs[1], *inputs[2], *inputs[3], *output,
                 graph_params::get_i32(params, 0, 0),
@@ -190,6 +199,80 @@ void CPUBackend::dispatch(const GraphNode& node,
             reject();
         }
         break;
+    case OpType::DSV41_COMPRESS_KV:
+    case OpType::DSV41_INDEX: {
+        if (!has_inputs(7) || !output || inputs[5]->prec != Precision::INT32 ||
+            inputs[6]->prec != Precision::INT32 || !inputs[5]->data || !inputs[6]->data ||
+            inputs[5]->nelements() != 1 || inputs[6]->nelements() != 1) {
+            reject();
+            break;
+        }
+        const int position = inputs[5]->ptr<int32_t>()[0], count = inputs[6]->ptr<int32_t>()[0];
+        Dsv4RopeConfig rope;
+        rope.rope_dim = graph_params::get_i32(params, 1, 64);
+        rope.original_context = graph_params::get_i32(params, 2, 65536);
+        rope.theta = graph_params::get_f32(params, 0, 160000.f);
+        rope.factor = graph_params::get_f32(params, 1, 16.f);
+        rope.beta_fast = graph_params::get_f32(params, 2, 32.f);
+        rope.beta_slow = graph_params::get_f32(params, 3, 1.f);
+        const int ratio = graph_params::get_i32(params, 0, 0);
+        if (rope.rope_dim < 0 || rope.rope_dim % 2 || !(rope.theta > 0) || !(rope.factor > 0)) {
+            reject();
+            break;
+        }
+        if (node.op_type == OpType::DSV41_COMPRESS_KV) {
+            if (!mollm::v41_compress_kv(
+                    *inputs[0], *inputs[1], *inputs[2], *const_cast<Tensor*>(inputs[3]),
+                    *const_cast<Tensor*>(inputs[4]), *output, position, count, ratio,
+                    graph_params::get_f32(params, 4, 1e-20f), rope)) reject();
+        } else {
+            const bool owns_keys = graph_params::get_i32(params, 3, 0) != 0;
+            const int candidate_mode = graph_params::get_i32(params, 4, 0);
+            if (!mollm::v41_index(
+                    *inputs[0], *inputs[1], owns_keys ? inputs[2] : nullptr,
+                    *const_cast<Tensor*>(inputs[3]), candidate_mode ? const_cast<Tensor*>(inputs[4]) : nullptr,
+                    *output, position, count, ratio, graph_params::get_i32(params, 5, 0),
+                    graph_params::get_i32(params, 6, 0), candidate_mode,
+                    graph_params::get_i32(params, 7, 0), graph_params::get_i32(params, 8, 0), rope)) reject();
+        }
+        break;
+    }
+    case OpType::ENGRAM_LOOKUP:
+        if (!has_inputs(8) || !output || !mollm::kernel_engram_lookup(
+                *inputs[0], const_cast<Tensor&>(*inputs[1]), *inputs[2], *inputs[3],
+                *inputs[4], *inputs[5], *inputs[6], *inputs[7],
+                graph_params::get_i32(params, 0, 0), graph_params::get_i32(params, 1, 0),
+                graph_params::get_i32(params, 2, 0), graph_params::get_i32(params, 3, -1),
+                *output)) reject();
+        break;
+    case OpType::ENGRAM_RESIDUAL: {
+        const int hidden = graph_params::get_i32(params, 0, 0);
+        const int copies = graph_params::get_i32(params, 1, 0);
+        const float epsilon = graph_params::get_f32(params, 0, 0.f);
+        if (!has_inputs(4) || !output || hidden <= 0 || copies <= 0 || !(epsilon > 0)) {
+            reject();
+            break;
+        }
+        const int64_t width = int64_t(hidden) * copies;
+        const int64_t tokens = inputs[0]->shape[1];
+        auto valid = [](const Tensor& tensor, int64_t cols, int64_t rows) {
+            return tensor.prec == Precision::FP32 && tensor.data && tensor.shape[0] == cols &&
+                   tensor.shape[1] == rows && tensor.shape[2] == 1 && tensor.shape[3] == 1 &&
+                   tensor.stride[0] == sizeof(float);
+        };
+        if (!valid(*inputs[0], width, tokens) || !valid(*inputs[1], width + hidden, tokens) ||
+            !valid(*inputs[2], width, 1) || !valid(*inputs[3], width, 1) ||
+            !valid(*output, width, tokens)) {
+            reject();
+            break;
+        }
+        for (int64_t row = 0; row < tokens; ++row)
+            mollm::engram_residual(inputs[0]->ptr<float>() + row * (inputs[0]->stride[1] / sizeof(float)),
+                                   inputs[1]->ptr<float>() + row * (inputs[1]->stride[1] / sizeof(float)),
+                                   inputs[2]->ptr<float>(), inputs[3]->ptr<float>(), copies, hidden, epsilon,
+                                   output->ptr<float>() + row * (output->stride[1] / sizeof(float)));
+        break;
+    }
     case OpType::PLE_LOOKUP:
         if (has_inputs(6) && output) {
             const uint64_t seed =

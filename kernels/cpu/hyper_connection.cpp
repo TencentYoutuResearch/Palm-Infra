@@ -39,6 +39,13 @@ float mean_square(const float* values, int count) {
     return sum / static_cast<float>(count);
 }
 
+float precise_mean_square(const float* values, int count) {
+    double sum = 0.0;
+    for (int index = 0; index < count; ++index)
+        sum += double(values[index]) * values[index];
+    return static_cast<float>(sum / count);
+}
+
 void reduce_hidden(const float* wide, const float* coefficients,
                    float* output, int hidden_size, int hc_mult) {
     for (int dim = 0; dim < hidden_size; ++dim) {
@@ -52,7 +59,8 @@ void reduce_hidden(const float* wide, const float* coefficients,
 }
 
 void project_hc(const Tensor& x, const Tensor& fn, float* output,
-                int rows, ThreadPool* pool, bool vector_decode = false) {
+                int rows, ThreadPool* pool, bool vector_decode = false,
+                bool precise_reduction = false) {
     const int tokens = static_cast<int>(x.shape[1]);
     const int width = static_cast<int>(x.shape[0]);
     const int x_stride = static_cast<int>(x.stride[1] / sizeof(float));
@@ -66,6 +74,13 @@ void project_hc(const Tensor& x, const Tensor& fn, float* output,
         for (int row = row_begin; row < row_end; ++row) {
             const float* weight =
                 weight_data + static_cast<size_t>(row) * width;
+            if (precise_reduction) {
+                double sum = 0.0;
+                for (int index = 0; index < width; ++index)
+                    sum += double(token_x[index]) * weight[index];
+                token_output[row] = static_cast<float>(sum);
+                continue;
+            }
             float sum = 0.0f;
 #if defined(__aarch64__)
             if (vector_decode && tokens == 1) {
@@ -131,17 +146,21 @@ void parallel_tokens(int tokens, ThreadPool* pool,
 bool kernel_hc_pre(const Tensor& x, const Tensor& fn, const Tensor& scale,
                    const Tensor& base, Tensor& packed, int hidden_size,
                    int hc_mult, int sinkhorn_iters, float norm_eps,
-                   float sinkhorn_eps, ThreadPool* thread_pool) {
+                   float sinkhorn_eps, ThreadPool* thread_pool,
+                   bool carry_pre_mix, const Tensor* previous) {
     const int mix_size = (2 + hc_mult) * hc_mult;
     const int packed_size = hidden_size + hc_mult + hc_mult * hc_mult;
     if (!validate_common(
             x, fn, scale, base, hidden_size, hc_mult, mix_size) ||
         packed.prec != Precision::FP32 || !packed.data ||
-        packed.shape[0] != packed_size ||
+        packed.shape[0] != packed_size + (carry_pre_mix ? hc_mult : 0) ||
         packed.shape[1] != x.shape[1] || sinkhorn_iters <= 0) {
         std::fprintf(stderr, "HC_PRE: invalid tensor shape or precision\n");
         return false;
     }
+    if (previous && (!carry_pre_mix || previous->prec != Precision::FP32 ||
+                     !previous->data || previous->shape[0] != packed_size + hc_mult ||
+                     previous->shape[1] != x.shape[1])) return false;
     const int tokens = static_cast<int>(x.shape[1]);
     const int wide = hidden_size * hc_mult;
     const float* x_data = x.ptr<float>();
@@ -156,7 +175,9 @@ bool kernel_hc_pre(const Tensor& x, const Tensor& fn, const Tensor& scale,
     // those rows while retaining each row's original scalar reduction order.
     static thread_local std::vector<float> projected;
     projected.resize(static_cast<size_t>(mix_size) * tokens);
-    project_hc(x, fn, projected.data(), mix_size, thread_pool);
+    // V4.1 carries these coefficients into the next sublayer. Avoid a
+    // serial FP32 error across the full hc_mult * hidden_size reduction.
+    project_hc(x, fn, projected.data(), mix_size, thread_pool, false, carry_pre_mix);
     // Resolve TLS on the caller. Worker lambdas must not look up their own
     // empty thread-local vector.
     float* projected_data = projected.data();
@@ -170,8 +191,9 @@ bool kernel_hc_pre(const Tensor& x, const Tensor& fn, const Tensor& scale,
         for (int token = begin; token < end; ++token) {
             const float* token_x =
                 x_data + static_cast<size_t>(token) * x_stride;
-            const float rsqrt = 1.0f / std::sqrt(
-                mean_square(token_x, wide) + norm_eps);
+            const float variance = carry_pre_mix ? precise_mean_square(token_x, wide)
+                                                 : mean_square(token_x, wide);
+            const float rsqrt = 1.0f / std::sqrt(variance + norm_eps);
             float* mixes =
                 projected_data + static_cast<size_t>(token) * mix_size;
             for (int row = 0; row < mix_size; ++row)
@@ -238,8 +260,19 @@ bool kernel_hc_pre(const Tensor& x, const Tensor& fn, const Tensor& scale,
             }
             // Official DeepSeek-V4 returns HC-pre's reduced state in the
             // original BF16 activation dtype.
-            reduce_hidden(
-                token_x, pre.data(), token_out, hidden_size, hc_mult);
+            if (carry_pre_mix) {
+                std::copy(pre.begin(), pre.end(), token_out + packed_size);
+                if (previous) {
+                    const auto* coefficients = previous->ptr<float>() +
+                        size_t(token) * (previous->stride[1] / sizeof(float)) + packed_size;
+                    reduce_hidden(token_x, coefficients, token_out, hidden_size, hc_mult);
+                } else {
+                    std::copy_n(token_x, hidden_size, token_out);
+                    mollm_round_to_bf16(token_out, hidden_size);
+                }
+            } else {
+                reduce_hidden(token_x, pre.data(), token_out, hidden_size, hc_mult);
+            }
             std::copy(combination.begin(), combination.end(), comb_out);
         }
     });
@@ -248,7 +281,7 @@ bool kernel_hc_pre(const Tensor& x, const Tensor& fn, const Tensor& scale,
 
 bool kernel_hc_post(const Tensor& branch, const Tensor& residual,
                     const Tensor& packed, Tensor& output, int hidden_size,
-                    int hc_mult, ThreadPool* thread_pool) {
+                    int hc_mult, ThreadPool* thread_pool, bool carry_pre_mix) {
     const int packed_size = hidden_size + hc_mult + hc_mult * hc_mult;
     if (branch.prec != Precision::FP32 ||
         residual.prec != Precision::FP32 ||
@@ -257,7 +290,7 @@ bool kernel_hc_post(const Tensor& branch, const Tensor& residual,
         !packed.data || !output.data || hidden_size <= 0 || hc_mult <= 0 ||
         branch.shape[0] != hidden_size ||
         residual.shape[0] != static_cast<int64_t>(hidden_size) * hc_mult ||
-        packed.shape[0] != packed_size ||
+        packed.shape[0] != packed_size + (carry_pre_mix ? hc_mult : 0) ||
         output.shape[0] != residual.shape[0] ||
         branch.shape[1] != residual.shape[1] ||
         packed.shape[1] != residual.shape[1] ||
@@ -306,6 +339,27 @@ bool kernel_hc_post(const Tensor& branch, const Tensor& residual,
                         mollm_round_to_bf16(value);
                 }
             }
+        }
+    });
+    return true;
+}
+
+bool kernel_hc_collapse(const Tensor& x, const Tensor& packed, Tensor& output,
+                        int hidden_size, int hc_mult, ThreadPool* pool) {
+    if (hidden_size <= 0 || hc_mult <= 0 || x.prec != Precision::FP32 ||
+        packed.prec != Precision::FP32 || output.prec != Precision::FP32 ||
+        !x.data || !packed.data || !output.data ||
+        x.shape[0] != int64_t(hidden_size) * hc_mult || output.shape[0] != hidden_size ||
+        x.shape[1] != output.shape[1] || x.shape[1] != packed.shape[1]) return false;
+    const int64_t offset = int64_t(hidden_size) + hc_mult + int64_t(hc_mult) * hc_mult;
+    if (packed.shape[0] != offset + hc_mult) return false;
+    parallel_tokens(static_cast<int>(x.shape[1]), pool, [&](int begin, int end) {
+        for (int t = begin; t < end; ++t) {
+            const size_t row = static_cast<size_t>(t);
+            reduce_hidden(x.ptr<float>() + row * (x.stride[1] / sizeof(float)),
+                          packed.ptr<float>() + row * (packed.stride[1] / sizeof(float)) + offset,
+                          output.ptr<float>() + row * (output.stride[1] / sizeof(float)),
+                          hidden_size, hc_mult);
         }
     });
     return true;

@@ -2,7 +2,12 @@
 
 #include "core/tensor.h"
 
+#include <vector>
+
 class ThreadPool;
+
+void dsv4_select_scored_indices(const float* scores, int available, int top_k, std::vector<int>& order,
+                                int32_t* token_output);
 
 struct Dsv4RopeConfig {
     int rope_dim = 64;
@@ -41,6 +46,7 @@ struct Dsv4SparseAttentionConfig {
     float softmax_scale = 0.0f;
     float query_norm_eps = 1e-6f;
     bool normalize_query = true;
+    bool quantize_full_kv = false;
     Dsv4RopeConfig rope;
 };
 
@@ -119,11 +125,13 @@ bool kernel_dsv4_grouped_linear(
 
 // Model-specific numerical helpers exposed for deterministic unit/reference
 // validation.
+void dsv4_rope_angles(int position, const Dsv4RopeConfig& config,
+                      float* cosines, float* sines);
 void dsv4_apply_rope(float* values, int width, int position,
                      const Dsv4RopeConfig& config, bool inverse = false);
 void dsv4_hadamard_rotate(float* values, int width);
 void dsv4_fp4_simulate_inplace(float* values, int width,
-                               int group_size = 32);
+                               int group_size = 32, bool fp8_scale = false);
 void dsv4_fp8_simulate_inplace(float* values, int width,
                                int group_size = 64);
 

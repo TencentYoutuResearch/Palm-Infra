@@ -66,6 +66,35 @@ int main() {
               std::abs(post_data[3] - 23.0f) < 1e-4f,
           "HC post residual mixing");
 
+    {
+        constexpr int carry_width = hidden + 2 * hc + hc * hc;
+        float first_data[carry_width] = {}, next_data[carry_width] = {};
+        Tensor first = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                                      carry_width, 1, 1, 1, first_data);
+        Tensor next = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                                     carry_width, 1, 1, 1, next_data);
+        check(kernel_hc_pre(x, fn, scale, base, first, hidden, hc, 3,
+                            1e-6f, 1e-6f, &pool, true) &&
+              first_data[0] == 1.f && first_data[1] == 2.f,
+              "V4.1 first attention uses the identity mix");
+        first_data[carry_width - 2] = .25f;
+        first_data[carry_width - 1] = .75f;
+        check(kernel_hc_pre(x, fn, scale, base, next, hidden, hc, 3,
+                            1e-6f, 1e-6f, &pool, true, &first) &&
+              next_data[0] == 2.5f && next_data[1] == 3.5f &&
+              next_data[carry_width - 2] != first_data[carry_width - 2],
+              "V4.1 next sublayer consumes the previous mix and publishes its own");
+        check(kernel_hc_post(branch, x, next, post, hidden, hc, &pool, true) &&
+              post_data[0] == 12.f && post_data[1] == 23.f,
+              "V4.1 post consumes the current sublayer coefficients");
+        float head_data[hidden] = {};
+        Tensor head = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                                     hidden, 1, 1, 1, head_data);
+        check(kernel_hc_collapse(x, first, head, hidden, hc, &pool) &&
+              head_data[0] == 2.5f && head_data[1] == 3.5f,
+              "V4.1 final collapse consumes the final sublayer mix");
+    }
+
     // PyTorch evaluates sum(comb[j, k] * residual[j], dim=j), so each
     // output copy consumes a column of the Sinkhorn matrix. A symmetric
     // fixture cannot distinguish this from the transposed implementation.

@@ -1,0 +1,430 @@
+#include "kernels/cpu/models/deepseek_v41.h"
+
+#include "core/bf16.h"
+#include "kernels/cpu/models/deepseek_v4_attention.h"
+#include "core/tensor.h"
+#include "kernels/cpu/matmul/matmul.h"
+#include "storage/range_transport.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+
+namespace mollm {
+
+static bool hash_engram_window(const int32_t* window, const uint64_t* multipliers,
+                               const uint32_t* moduli, size_t ngram, size_t heads, uint32_t* rows) {
+    uint64_t hash = 0, offset = 0;
+    size_t bucket = 0;
+    for (size_t shift = 0; shift < ngram; ++shift) {
+        const int32_t token = window[ngram - shift - 1];
+        if (token < 0 || (token && multipliers[shift] > uint64_t(INT64_MAX) / uint32_t(token)))
+            return false;
+        hash ^= uint64_t(token) * multipliers[shift];
+        if (!shift) continue;
+        for (size_t head = 0; head < heads; ++head, ++bucket) {
+            const uint32_t modulus = moduli[bucket];
+            if (!modulus || offset + modulus > uint64_t(UINT32_MAX) + 1) return false;
+            rows[bucket] = static_cast<uint32_t>(offset + hash % modulus);
+            offset += modulus;
+        }
+    }
+    return true;
+}
+
+bool engram_hash(const EngramHashLayout& layout, const int32_t* history,
+                 size_t history_size, uint32_t* rows) {
+    const size_t ngram = layout.multipliers.size();
+    if (!history || !history_size || !rows || ngram < 2 || !layout.heads ||
+        layout.moduli.size() % layout.heads ||
+        layout.moduli.size() / layout.heads != ngram - 1 || layout.padding_id < 0) return false;
+    std::vector<int32_t> window(ngram, layout.padding_id);
+    const size_t used = std::min(history_size, ngram);
+    for (size_t i = 0; i < used; ++i) {
+        const int32_t token = history[history_size - used + i];
+        if (token < 0 || size_t(token) >= layout.token_map.size()) return false;
+        window[ngram - used + i] = layout.token_map[token];
+    }
+    return hash_engram_window(window.data(), layout.multipliers.data(), layout.moduli.data(),
+                              ngram, layout.heads, rows);
+}
+
+static bool decode_engram_row(const uint8_t* data, const uint8_t* scale,
+                              size_t groups, float* output) {
+    for (size_t group = 0; group < groups; ++group) {
+        if (scale[group] == 255) return false;
+        const float factor = std::ldexp(1.f, int(scale[group]) - 127);
+        for (size_t i = group * 32; i < (group + 1) * 32; ++i)
+            output[i] = mollm_round_to_bf16(decode_fp8_e4m3fn(data[i]) * factor);
+    }
+    return true;
+}
+bool read_engram_row(RangeTransport& codes, uint64_t codes_offset,
+                     RangeTransport& scales, uint64_t scales_offset,
+                     size_t rows, size_t width, size_t row, float* output) {
+    if (!width || width % 32 || row >= rows || !output) return false;
+    const size_t groups = width / 32;
+    if (row > (UINT64_MAX - codes_offset) / width ||
+        row > (UINT64_MAX - scales_offset) / groups) return false;
+    std::vector<uint8_t> data(width), scale(groups);
+    if (!codes.read(codes_offset + row * width, data.data(), width) ||
+        !scales.read(scales_offset + row * groups, scale.data(), groups)) return false;
+    return decode_engram_row(data.data(), scale.data(), groups, output);
+}
+
+bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
+                          const Tensor& position, const Tensor& count,
+                          const Tensor& codes, const Tensor& scales,
+                          const Tensor& token_map, const Tensor& layout,
+                          int width, int heads, int ngram, int padding_id, Tensor& output) {
+    auto flat = [](const Tensor& t, Precision precision) {
+        return t.data && t.prec == precision && t.is_contiguous();
+    };
+    if (width <= 0 || width % 32 || heads <= 0 || heads > 64 ||
+        ngram < 2 || ngram > 16 || padding_id < 0 ||
+        !flat(tokens, Precision::INT32) || !flat(history, Precision::INT32) ||
+        !flat(position, Precision::INT32) || !flat(count, Precision::INT32) ||
+        !flat(token_map, Precision::INT32) || !flat(layout, Precision::INT32) ||
+        !flat(codes, Precision::RAW_U8) || !flat(scales, Precision::RAW_U8) ||
+        !flat(output, Precision::FP32) || position.nelements() != 1 ||
+        count.nelements() != 1 || history.nelements() != ngram - 1)
+        return false;
+    const size_t buckets = size_t(heads) * (ngram - 1);
+    const size_t row_width = buckets * width;
+    const int start_pos = position.ptr<int32_t>()[0], length = count.ptr<int32_t>()[0];
+    if (start_pos < 0 || length < 0 || length > tokens.nelements() ||
+        output.shape[0] != int64_t(row_width) || output.shape[1] < length ||
+        layout.nelements() != int64_t(2 * ngram + buckets) ||
+        codes.nelements() % width || scales.nelements() != codes.nelements() / 32)
+        return false;
+
+    const auto* meta = layout.ptr<int32_t>();
+    const auto* map = token_map.ptr<int32_t>();
+    const auto* input = tokens.ptr<int32_t>();
+    auto* saved = history.ptr<int32_t>();
+    std::vector<int32_t> window(ngram);
+    std::fill(window.begin(), window.end(), padding_id);
+    if (start_pos)
+        std::copy_n(saved, ngram - 1, window.data());
+    std::vector<uint64_t> multipliers(ngram);
+    for (int i = 0; i < ngram; ++i)
+        multipliers[i] = uint32_t(meta[2 * i]) | (uint64_t(uint32_t(meta[2 * i + 1])) << 32);
+    std::vector<uint32_t> moduli(buckets), rows(buckets);
+    for (size_t j = 0; j < buckets; ++j) {
+        if (meta[2 * ngram + j] <= 0) return false;
+        moduli[j] = uint32_t(meta[2 * ngram + j]);
+    }
+    const auto table_rows = uint64_t(codes.nelements() / width);
+    for (int token = 0; token < length; ++token) {
+        const int32_t id = input[token];
+        if (id < 0 || id >= token_map.nelements() || map[id] < 0) return false;
+        window.back() = map[id];
+        if (!hash_engram_window(window.data(), multipliers.data(), moduli.data(),
+                                ngram, heads, rows.data())) return false;
+        auto* out = output.ptr<float>() + size_t(token) * row_width;
+        for (size_t j = 0; j < buckets; ++j) {
+            const uint64_t row = rows[j];
+            if (row >= table_rows ||
+                !decode_engram_row(codes.ptr<uint8_t>() + row * width,
+                                   scales.ptr<uint8_t>() + row * (width / 32),
+                                   width / 32, out + j * width))
+                return false;
+        }
+        std::move(window.begin() + 1, window.end(), window.begin());
+    }
+    std::copy_n(window.data(), ngram - 1, saved);
+    std::fill(output.ptr<float>() + size_t(length) * row_width,
+              output.ptr<float>() + output.nelements(), 0.f);
+    return true;
+}
+
+void engram_residual(const float* residual, const float* projection,
+                     const float* q_weight, const float* k_weight,
+                     size_t copies, size_t width, float epsilon, float* output) {
+    const float root_width = static_cast<float>(1.0 / std::sqrt(double(width)));
+    const auto* value = projection + copies * width;
+    for (size_t copy = 0; copy < copies; ++copy) {
+        const size_t start = copy * width;
+        double dot = 0.0, residual_sq = 0.0, key_sq = 0.0;
+        for (size_t j = start; j < start + width; ++j) {
+            const float h = residual[j], k = mollm_round_to_bf16(projection[j]);
+            dot += (h * (q_weight[j] * k_weight[j])) * k;
+            residual_sq += double(h) * h;
+            key_sq += double(k) * k;
+        }
+        // The reference forms a product of inverse RMS values in FP32,
+        // before multiplying by the dot product and the width scale.
+        const float h_rms = 1.f / std::sqrt(static_cast<float>(residual_sq / width) + epsilon);
+        const float k_rms = 1.f / std::sqrt(static_cast<float>(key_sq / width) + epsilon);
+        const float score = static_cast<float>(dot) * (h_rms * k_rms) * root_width;
+        const float signed_root = std::copysign(std::sqrt(std::max(std::abs(score), 1e-6f)), score);
+        const float gate = 1.f / (1.f + std::exp(-signed_root));
+        for (size_t j = 0; j < width; ++j) {
+            // Keep the FP32 multiply boundary of the reference epilogue.
+            const volatile float injection = gate * mollm_round_to_bf16(value[j]);
+            output[start + j] = mollm_round_to_bf16(residual[start + j] + injection);
+        }
+    }
+}
+
+bool V41CompressorState::configure(size_t width, size_t ratio) {
+    if (!width || (ratio != 1 && ratio != 2) || width > SIZE_MAX / ratio) return false;
+    kv_.resize(width * ratio);
+    scores_.resize(width * ratio);
+    width_ = width;
+    ratio_ = ratio;
+    next_position_ = 0;
+    return true;
+}
+
+bool V41CompressorState::append(size_t position, size_t count, const float* kv,
+                               const float* scores, const float* norm, float epsilon,
+                               std::vector<float>& latent) {
+    if (!width_ || !kv || !norm || (ratio_ > 1 && !scores) ||
+        !(epsilon > 0) || (position && position != next_position_) ||
+        count > SIZE_MAX - position || count > SIZE_MAX / width_) return false;
+    latent.clear();
+    latent.reserve(((position % ratio_ + count) / ratio_) * width_);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t slot = (position + i) % ratio_;
+        std::copy_n(kv + i * width_, width_, kv_.data() + slot * width_);
+        if (ratio_ == 2)
+            std::copy_n(scores + i * width_, width_, scores_.data() + slot * width_);
+        if (slot + 1 != ratio_) continue;
+
+        const size_t start = latent.size();
+        // The input has already been rounded to BF16. Accumulate its squares
+        // without serial FP32 drift before rounding the RMS statistic once.
+        // A latent one BF16 step away can change the next FP4 group's scale.
+        double square_sum = 0;
+        for (size_t j = 0; j < width_; ++j) {
+            float value = kv_[j];
+            if (ratio_ == 2) {
+                const float a = scores_[j], b = scores_[width_ + j];
+                const float maximum = std::max(a, b);
+                const float first = std::exp(a - maximum), second = std::exp(b - maximum);
+                value = (value * first + kv_[width_ + j] * second) / (first + second);
+            }
+            value = mollm_round_to_bf16(value);
+            latent.push_back(value);
+            square_sum += value * value;
+        }
+        const float mean_square = static_cast<float>(square_sum / double(width_));
+        const float rstd = 1.f / std::sqrt(mean_square + epsilon);
+        for (size_t j = 0; j < width_; ++j)
+            latent[start + j] = mollm_round_to_bf16(latent[start + j] * rstd * norm[j]);
+    }
+    next_position_ = position + count;
+    return true;
+}
+
+static bool attention_matrix(const Tensor& t, Precision precision, int64_t width, int64_t rows) {
+    return t.data && t.prec == precision && t.shape[0] == width && t.shape[1] >= rows &&
+           t.shape[2] == 1 && t.shape[3] == 1 && t.is_contiguous();
+}
+
+bool v41_compress_kv(const Tensor& projected, const Tensor& gates, const Tensor& norm,
+                     Tensor& partial, Tensor& cache, Tensor& latent,
+                     int position, int tokens, int ratio, float epsilon,
+                     const Dsv4RopeConfig& rope) {
+    constexpr Precision fp = Precision::FP32;
+    const int width = int(projected.shape[0]);
+    if (position < 0 || tokens <= 0 || tokens > INT32_MAX - position || width <= 0 ||
+        width % 16 || (ratio != 1 && ratio != 2) || !(epsilon > 0) ||
+        !attention_matrix(projected, fp, width, tokens) ||
+        !attention_matrix(latent, fp, width, tokens) || !attention_matrix(norm, fp, width, 1) ||
+        !attention_matrix(cache, fp, width, (position + tokens) / ratio) ||
+        (ratio == 2 && (!attention_matrix(gates, fp, width, tokens) ||
+                       !attention_matrix(partial, fp, width, 2)))) return false;
+    std::fill_n(latent.ptr<float>(), latent.nelements(), 0.f);
+    V41CompressorState comp;
+    if (!comp.configure(width, ratio)) return false;
+    std::vector<float> pooled;
+    if (ratio == 2 && position % 2 &&
+        !comp.append(0, 1, partial.ptr<float>(), partial.ptr<float>() + width,
+                     norm.ptr<float>(), epsilon, pooled)) return false;
+    const int initial = position % ratio;
+    if (!comp.append(initial, tokens, projected.ptr<float>(), ratio == 2 ? gates.ptr<float>() : nullptr,
+                     norm.ptr<float>(), epsilon, pooled)) return false;
+    size_t source = 0;
+    for (int t = 0; t < tokens; ++t) {
+        const int next = position + t + 1;
+        if (next % ratio) continue;
+        auto* k = cache.ptr<float>() + size_t(next / ratio - 1) * width;
+        std::copy_n(pooled.data() + source, width, latent.ptr<float>() + size_t(t) * width);
+        std::copy_n(pooled.data() + source, width, k);
+        source += width;
+        dsv4_apply_rope(k, width, next - ratio, rope);
+        mollm_round_to_bf16(k, width);
+        dsv4_fp4_simulate_inplace(k, width, 16, true);
+        mollm_round_to_bf16(k, width);
+    }
+    if (ratio == 2 && (position + tokens) % 2) {
+        std::copy_n(projected.ptr<float>() + size_t(tokens - 1) * width, width, partial.ptr<float>());
+        std::copy_n(gates.ptr<float>() + size_t(tokens - 1) * width, width, partial.ptr<float>() + width);
+    }
+    return true;
+}
+
+bool v41_index(const Tensor& query, const Tensor& weights, const Tensor* new_keys,
+               Tensor& key_cache, Tensor* candidates, Tensor& output,
+               int position, int tokens, int ratio, int heads, int width,
+               int candidate_mode, int block_size, int keep_blocks, const Dsv4RopeConfig& rope) {
+    constexpr Precision fp = Precision::FP32;
+    if (position < 0 || tokens <= 0 || tokens > INT32_MAX - position ||
+        (ratio != 1 && ratio != 2) || heads <= 0 || width <= 0 || width % 32 ||
+        output.shape[0] <= 0 || candidate_mode < -1 || candidate_mode > 1 ||
+        (candidate_mode == 1 && (block_size <= 0 || keep_blocks <= 0))) return false;
+    const int total = (position + tokens) / ratio;
+    if (!attention_matrix(query, fp, int64_t(heads) * width, tokens) ||
+        !attention_matrix(weights, fp, heads, tokens) ||
+        !attention_matrix(key_cache, fp, width, total) ||
+        !attention_matrix(output, Precision::INT32, output.shape[0], tokens) ||
+        (new_keys && !attention_matrix(*new_keys, fp, width, tokens)) ||
+        (candidate_mode && (!candidates || candidates->shape[0] < total ||
+             !attention_matrix(*candidates, Precision::RAW_U8, candidates->shape[0], tokens))))
+        return false;
+    std::fill_n(output.ptr<int32_t>(), output.nelements(), -1);
+    std::vector<float> rotated(size_t(heads) * width), scores(total);
+    for (int t = 0; t < tokens; ++t) {
+        const int current = position + t, available = (current + 1) / ratio;
+        if (new_keys && (current + 1) % ratio == 0) {
+            auto* dst = key_cache.ptr<float>() + size_t(available - 1) * width;
+            std::copy_n(new_keys->ptr<float>() + size_t(t) * width, width, dst);
+            dsv4_apply_rope(dst, width, current + 1 - ratio, rope);
+            mollm_round_to_bf16(dst, width);
+            dsv4_fp4_simulate_inplace(dst, width);
+            mollm_round_to_bf16(dst, width);
+        }
+        uint8_t* mask = candidate_mode ? candidates->ptr<uint8_t>() + size_t(t) * candidates->shape[0] : nullptr;
+        if (!available) {
+            if (candidate_mode == 1) std::fill_n(mask, candidates->shape[0], 0);
+            continue;
+        }
+        std::copy_n(query.ptr<float>() + size_t(t) * rotated.size(), rotated.size(), rotated.data());
+        for (int head = 0; head < heads; ++head) {
+            auto* q = rotated.data() + size_t(head) * width;
+            mollm_round_to_bf16(q, width);
+            dsv4_apply_rope(q, width, current, rope);
+            mollm_round_to_bf16(q, width);
+            dsv4_fp4_simulate_inplace(q, width);
+            mollm_round_to_bf16(q, width);
+        }
+        v41_index_scores(rotated.data(), key_cache.ptr<float>(), weights.ptr<float>() + size_t(t) * heads,
+                         heads, width, available, scores.data());
+        if (candidate_mode == 1) {
+            auto selected = v41_candidate_mask(scores.data(), total, available, block_size, keep_blocks);
+            std::copy(selected.begin(), selected.end(), mask);
+            std::fill(mask + total, mask + candidates->shape[0], 0);
+        }
+        auto indices = v41_select_index_positions(scores.data(), available, output.shape[0],
+                                                   candidate_mode == -1 ? mask : nullptr, 0);
+        std::copy(indices.begin(), indices.end(), output.ptr<int32_t>() + size_t(t) * output.shape[0]);
+    }
+    return true;
+}
+
+bool plan_v41_attention(const std::vector<int>& ratios,
+                        const std::vector<int>& kv_layers,
+                        const std::vector<int>& index_layers,
+                        int candidate_layer, std::vector<V41AttentionSources>& sources) {
+    std::vector<V41AttentionSources> plan(ratios.size());
+    auto valid_layers = [&ratios](const auto& layers) {
+        return std::is_sorted(layers.begin(), layers.end()) &&
+               std::adjacent_find(layers.begin(), layers.end()) == layers.end() &&
+               std::all_of(layers.begin(), layers.end(), [&ratios](int layer) {
+                   return layer >= 0 && size_t(layer) < ratios.size() && ratios[layer] > 0;
+               });
+    };
+    if (!valid_layers(kv_layers) || !valid_layers(index_layers) || candidate_layer < -1 ||
+        (candidate_layer >= 0 && !std::binary_search(index_layers.begin(), index_layers.end(), candidate_layer)))
+        return false;
+    int kv = -1, index = -1;
+    for (size_t i = 0; i < ratios.size(); ++i) {
+        const int layer = static_cast<int>(i);
+        if (ratios[i] < 0) return false;
+        if (!ratios[i]) continue;
+        if (std::binary_search(kv_layers.begin(), kv_layers.end(), layer)) {
+            kv = layer;
+            if (!std::binary_search(index_layers.begin(), index_layers.end(), layer)) return false;
+        }
+        if (std::binary_search(index_layers.begin(), index_layers.end(), layer)) index = layer;
+        if (kv < 0 || index < kv || ratios[kv] != ratios[i] || ratios[index] != ratios[i]) return false;
+        const int candidate = candidate_layer >= 0 && index >= candidate_layer ? candidate_layer : -1;
+        if (candidate >= 0 && ratios[candidate] != ratios[i]) return false;
+        plan[i] = {kv, index, candidate};
+    }
+    sources = std::move(plan);
+    return true;
+}
+
+std::vector<uint8_t> v41_candidate_mask(const float* scores, size_t width,
+                                        size_t visible, size_t block_size,
+                                        size_t keep_blocks) {
+    std::vector<uint8_t> mask(width);
+    visible = std::min(visible, width);
+    if (!scores || !visible || !block_size || !keep_blocks) return mask;
+    const size_t blocks = (visible - 1) / block_size + 1;
+    const float infinity = std::numeric_limits<float>::infinity();
+    std::vector<float> maxima(blocks, -infinity);
+    for (size_t i = 0; i < visible; ++i)
+        maxima[i / block_size] = std::max(maxima[i / block_size], scores[i]);
+    maxima.back() = infinity;
+    std::vector<size_t> order(blocks);
+    std::iota(order.begin(), order.end(), 0);
+    keep_blocks = std::min(keep_blocks, blocks);
+    std::partial_sort(order.begin(), order.begin() + keep_blocks, order.end(),
+                      [&maxima](size_t a, size_t b) {
+                          return maxima[a] == maxima[b] ? a < b : maxima[a] > maxima[b];
+                      });
+    for (size_t i = 0; i < keep_blocks; ++i) {
+        const auto block = order[i];
+        if (maxima[block] == -infinity) break;
+        const size_t begin = block * block_size;
+        std::fill_n(mask.begin() + begin, std::min(block_size, width - begin), 1);
+    }
+    return mask;
+}
+bool v41_index_scores(const float* query, const float* keys, const float* weights,
+                      size_t heads, size_t width, size_t visible, float* scores) {
+    if (!heads || !width || !query || !keys || !weights || !scores) return false;
+    const float scale = (1.f / std::sqrt(float(heads))) * (1.f / std::sqrt(float(width)));
+    std::vector<float> head_weights(heads);
+    for (size_t h = 0; h < heads; ++h)
+        head_weights[h] = mollm_round_to_bf16(mollm_round_to_bf16(weights[h]) * scale);
+    for (size_t position = 0; position < visible; ++position) {
+        const auto* key = keys + position * width;
+        float total = 0;
+        for (size_t h = 0; h < heads; ++h) {
+            const auto* q = query + h * width;
+            float dot = 0;
+            for (size_t k = 0; k < width; ++k) dot += q[k] * key[k];
+            const float activation = std::max(mollm_round_to_bf16(dot), 0.f);
+            total += mollm_round_to_bf16(activation * head_weights[h]);
+        }
+        scores[position] = mollm_round_to_bf16(total);
+    }
+    return true;
+}
+
+std::vector<int32_t> v41_select_index_positions(const float* scores, size_t visible,
+                                               size_t top_k, const uint8_t* candidates,
+                                               int32_t kv_offset) {
+    std::vector<int32_t> indices;
+    if (!scores || kv_offset < 0 || visible > size_t(INT32_MAX - kv_offset)) return indices;
+    for (size_t i = 0; i < visible; ++i)
+        if ((!candidates || candidates[i]) && std::isfinite(scores[i]))
+            indices.push_back(static_cast<int32_t>(i));
+    top_k = std::min(top_k, indices.size());
+    std::partial_sort(indices.begin(), indices.begin() + top_k, indices.end(),
+                      [scores](int32_t a, int32_t b) {
+                          return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+                      });
+    indices.resize(top_k);
+    std::sort(indices.begin(), indices.end());
+    for (auto& i : indices) i += kv_offset;
+    return indices;
+}
+
+}  // namespace mollm

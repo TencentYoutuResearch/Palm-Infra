@@ -20,6 +20,7 @@ from transpile import (
     StreamedWeight,
     WEIGHT_FLAG_INT4_BG32,
     WEIGHT_FLAG_FP8_BLOCK128,
+    WEIGHT_FLAG_FP8_BLOCK32,
     WEIGHT_FLAG_NVFP4_Q8_PAIR,
     WeightByteRange,
 )
@@ -249,7 +250,7 @@ def aggregate_fp16_experts(index: SafeTensorIndex,
 
 
 def dense_streamed_weight(index: SafeTensorIndex,
-                          name: str) -> StreamedWeight:
+                          name: str, *, fp8_block: int = 128) -> StreamedWeight:
     """Create a streamed dense weight, preserving native quantization."""
     tensor = index.tensor(name)
     if tensor.dtype in ("BF16", "F16", "F32"):
@@ -273,7 +274,10 @@ def dense_streamed_weight(index: SafeTensorIndex,
         if len(tensor.shape) != 2:
             raise ValueError(f"FP8 weight must be a matrix: {name}")
         n, k = tensor.shape
-        expected_scale = ((n + 127) // 128, (k + 127) // 128)
+        if fp8_block not in (32, 128):
+            raise ValueError(f"unsupported dense FP8 block size: {fp8_block}")
+        expected_scale = ((n + fp8_block - 1) // fp8_block,
+                          (k + fp8_block - 1) // fp8_block)
         if scale.shape != expected_scale:
             raise ValueError(
                 f"FP8 scale shape mismatch for {name}: "
@@ -283,9 +287,9 @@ def dense_streamed_weight(index: SafeTensorIndex,
             logical_shape=tensor.shape,
             data_ranges=[tensor.source],
             scale_ranges=[scale.source],
-            group_size=128,
+            group_size=fp8_block,
             num_groups=scale.nbytes,
-            flags=WEIGHT_FLAG_FP8_BLOCK128,
+            flags=WEIGHT_FLAG_FP8_BLOCK32 if fp8_block == 32 else WEIGHT_FLAG_FP8_BLOCK128,
         )
     if tensor.dtype == "I8":
         if len(tensor.shape) != 2:

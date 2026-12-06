@@ -1,3 +1,4 @@
+#include "kernels/cuda/bf16.cuh"
 #include "kernels/cuda/moe.h"
 #include "core/quant_layouts.h"
 
@@ -16,6 +17,7 @@
 #endif
 
 namespace {
+using mollm_cuda::detail::round_bf16;
 
 __device__ __forceinline__ size_t nvfp4_block_scale_offset(
     const mollm_cuda::Nvfp4Projection& job,int row,int groups,int group) {
@@ -52,11 +54,11 @@ __global__ void repack_nvfp4_gate_scales_cuda(const uint8_t* source,uint8_t* tar
     nvfp4_transpose_gate_scales(source,target);
 }
 
-__device__ float bf16(float value);
+
 template<bool Packed> __device__ __forceinline__ void nvfp4_store_output(
     float* output,int row,float value) {
     if constexpr(Packed)reinterpret_cast<uint16_t*>(output)[row]=
-        static_cast<uint16_t>(__float_as_uint(bf16(value))>>16);
+        static_cast<uint16_t>(__float_as_uint(round_bf16(value))>>16);
     else output[row]=value;
 }
 
@@ -677,8 +679,8 @@ __device__ __forceinline__ void nvfp4_stage_fused_gate_weights(
 
 // Diagnostic, fixed production gate geometry. Canonical payload remains intact.
 template<bool Compact> __device__ __forceinline__ auto nvfp4_logit_code(float value) {
-    if constexpr(Compact)return static_cast<uint16_t>(__float_as_uint(bf16(value))>>16);
-    else return bf16(value);
+    if constexpr(Compact)return static_cast<uint16_t>(__float_as_uint(round_bf16(value))>>16);
+    else return round_bf16(value);
 }
 // Caller guarantees each descriptor's input is a complete row of token_input.
 // Rebuild every invocation: no stale map across capture replays/changed routes.
@@ -795,7 +797,7 @@ __global__ void nvfp4_n32_fused_activation_cuda(const mollm_cuda::Nvfp4Projectio
             g=__uint_as_float(static_cast<uint32_t>(logits[0][dimension][token])<<16);
             u=__uint_as_float(static_cast<uint32_t>(logits[1][dimension][token])<<16);
         } else {g=logits[0][dimension][token];u=logits[1][dimension][token];}
-        const float value=bf16((g*(1.f/(1.f+expf(-g))))*u);
+        const float value=round_bf16((g*(1.f/(1.f+expf(-g))))*u);
         if constexpr(PublishActivated)activated[route*640+cta_row+dimension]=value;
         float maximum=fmaxf(0.f,fabsf(value));
         const unsigned mask=__activemask();
@@ -936,12 +938,6 @@ __global__ void repack_nvfp4_mma_cuda(mollm_cuda::Nvfp4Projection source,
     }
 }
 
-__device__ float bf16(float value) {
-    unsigned bits = __float_as_uint(value);
-    if ((bits & 0x7f800000u) != 0x7f800000u)
-        bits += 0x7fffu + ((bits >> 16) & 1u);
-    return __uint_as_float(bits & 0xffff0000u);
-}
 
 __global__ void moe_activation_cuda(
     const float* gate, const float* up, const float* weights, float* output,
@@ -950,10 +946,10 @@ __global__ void moe_activation_cuda(
     if (i >= count) return;
     const size_t row = i / width;
     const size_t src = row * stride + i % width;
-    const float g = bf16(gate[src]);
-    const float u = bf16(up[src]);
+    const float g = round_bf16(gate[src]);
+    const float u = round_bf16(up[src]);
     const float activated = (g * (1.0f / (1.0f + expf(-g)))) * u;
-    output[i] = bf16(activated * (weights ? weights[row] : 1.0f));
+    output[i] = round_bf16(activated * (weights ? weights[row] : 1.0f));
 }
 
 __global__ void nvfp4_activation_prepare_cuda(
@@ -970,9 +966,9 @@ __global__ void nvfp4_activation_prepare_cuda(
     float values[16], maximum = 0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-        const float g = bf16(gate_up[source + i]);
-        const float u = bf16(gate_up[source + inner + i]);
-        const float value = bf16((g * (1.0f / (1.0f + expf(-g)))) * u);
+        const float g = round_bf16(gate_up[source + i]);
+        const float u = round_bf16(gate_up[source + inner + i]);
+        const float value = round_bf16((g * (1.0f / (1.0f + expf(-g)))) * u);
         values[i] = value;
         activated[route * inner + group * 16 + i] = value;
         maximum = fmaxf(maximum, fabsf(value));
@@ -995,7 +991,7 @@ template<bool Packed> __device__ __forceinline__ float nvfp4_load_bf16(
     const float* source,size_t index) {
     if constexpr(Packed)return __uint_as_float(uint32_t(
         reinterpret_cast<const uint16_t*>(source)[index])<<16);
-    else return bf16(source[index]);
+    else return round_bf16(source[index]);
 }
 
 template<bool PublishActivated = true, bool GateBf16 = false>
@@ -1012,7 +1008,7 @@ __global__ void nvfp4_activation_prepare_subgroup_cuda(
     const size_t source = route * (2 * inner) + group * 16 + lane;
     const float g = nvfp4_load_bf16<GateBf16>(gate_up,source);
     const float u = nvfp4_load_bf16<GateBf16>(gate_up,source+inner);
-    const float value = bf16((g * (1.0f / (1.0f + expf(-g)))) * u);
+    const float value = round_bf16((g * (1.0f / (1.0f + expf(-g)))) * u);
     if constexpr (PublishActivated) activated[route * inner + group * 16 + lane] = value;
     // fmax(0,abs) matches the scalar baseline's NaN/zero handling. Only
     // maxima are reduced: activation evaluation and quantization stay intact.
@@ -1050,12 +1046,12 @@ __global__ void moe_combine_cuda(
         const size_t source=(row*top_k+route)*hidden+i%hidden;
         if constexpr(RoutedBf16)sum+=__uint_as_float(
             uint32_t(reinterpret_cast<const uint16_t*>(routed)[source])<<16);
-        else sum+=bf16(routed[source]);
+        else sum+=round_bf16(routed[source]);
     }
-    const float multiplier = 1.0f / (1.0f + expf(-bf16(shared_gate[row])));
+    const float multiplier = 1.0f / (1.0f + expf(-round_bf16(shared_gate[row])));
     // Preserve the separate FP32 multiplication/addition used by the CPU
     // reference after rounding the shared down-projection to BF16.
-    output[i] = __fadd_rn(sum, __fmul_rn(bf16(shared[i]), multiplier));
+    output[i] = __fadd_rn(sum, __fmul_rn(round_bf16(shared[i]), multiplier));
 }
 
 [[maybe_unused]] __device__ float e2m1_value(unsigned code) {

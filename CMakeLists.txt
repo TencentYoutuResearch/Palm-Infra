@@ -123,6 +123,7 @@ set(SOURCES
     kernels/cpu/gated_residual.cpp
     kernels/cpu/ple.cpp
     kernels/cpu/models/deepseek_v4_attention.cpp
+    kernels/cpu/models/deepseek_v41.cpp
     kernels/cpu/models/mla_absorbed_attention.cpp
     kernels/cpu/hyper_connection.cpp
     kernels/cpu/moe/moe.cpp
@@ -530,6 +531,12 @@ if(MOLLM_CUDA)
         backends/cuda/dispatch.cu
         backends/cuda/lm_head.cu
         backends/cuda/moe.cu
+        backends/cuda/mxfp4_ffn.cu
+        backends/cuda/dsv4_decode.cu
+        kernels/cuda/dsv4_mix.cu
+        kernels/cuda/dsv4_sparse.cu
+        kernels/cuda/fp8_decode.cu
+        kernels/cuda/mxfp4.cu
         kernels/cuda/attention.cu
         kernels/cuda/draft_compact_head.cu
         kernels/cuda/fp16_expert_palette.cu
@@ -786,6 +793,10 @@ if(MOLLM_BUILD_TESTS)
     add_mollm_test(test_gated_residual tests/test_gated_residual.cpp)
     add_mollm_test(test_ple            tests/test_ple.cpp)
     add_mollm_test(test_deepseek_v4_attention tests/test_deepseek_v4_attention.cpp)
+    add_executable(check_v41_engram EXCLUDE_FROM_ALL bench/deepseek_v41/check_engram.cpp)
+    target_link_libraries(check_v41_engram PRIVATE mollm_lib)
+    add_executable(dump_v41_logits EXCLUDE_FROM_ALL bench/deepseek_v41/dump_logits.cpp)
+    target_link_libraries(dump_v41_logits PRIVATE mollm_lib)
     add_mollm_test(test_mla_absorbed_attention tests/test_mla_absorbed_attention.cpp)
     add_mollm_test(test_host_matmul_backend tests/test_host_matmul_backend.cpp)
     add_executable(dump_hy4_logits tests/dump_hy4_logits.cpp)
@@ -1355,6 +1366,10 @@ if(MOLLM_BUILD_TESTS)
         set_tests_properties(test_cuda_hc_projection_small_batch PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda" RUN_SERIAL TRUE)
         add_test(NAME test_cuda_hc_compact_backend COMMAND test_cuda_hc_projection --compact)
         set_tests_properties(test_cuda_hc_compact_backend PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda" RUN_SERIAL TRUE)
+        add_mollm_test(test_cuda_dsv4_decode tests/test_cuda_dsv4_decode.cpp)
+        set_tests_properties(test_cuda_dsv4_decode PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda")
+        add_mollm_test(test_cuda_mxfp4_ffn tests/test_cuda_mxfp4_ffn.cpp)
+        set_tests_properties(test_cuda_mxfp4_ffn PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda")
         add_mollm_test(test_cuda_fp16_moe tests/test_cuda_fp16_moe.cpp)
         add_mollm_test(test_cuda_q4_small_batch tests/test_cuda_q4_small_batch.cpp)
         add_mollm_test(test_cuda_q4_g128_small_batch tests/test_cuda_q4_g128_small_batch.cpp)

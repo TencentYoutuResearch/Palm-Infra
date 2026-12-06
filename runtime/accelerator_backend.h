@@ -79,6 +79,13 @@ public:
     }
     virtual void wrap_weight_int4(Tensor& tensor,
                                   bool keep_native_experts = false) = 0;
+    // Take ownership of an immutable FP8 execution layout. A handled weight
+    // needs no engine-lifetime CPU sidecar. Reference dispatch prepares its
+    // own temporary host view when it actually consumes the weight.
+    virtual bool prepare_fp8_weight(const Tensor&, bool /*grouped*/, bool& handled) {
+        handled = false;
+        return true;
+    }
     virtual ExpertCacheMemory expert_cache_memory(Precision) const { return ExpertCacheMemory::Host; }
     // CPU-specific repacks are optional when a backend owns every prepared
     // linear weight. Raw package layouts remain available for the explicit

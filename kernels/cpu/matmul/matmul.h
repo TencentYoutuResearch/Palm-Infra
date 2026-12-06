@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/cpu/matmul/matmul_config.h"
 #include "kernels/cpu/activations.h" // for Activation enum
 #include "backends/cpu/platform.h"
 #include "core/prepared_weight.h"
@@ -11,17 +12,6 @@
 
 class ThreadPool;
 
-// Runtime-configurable matmul parameters (for benchmarking).
-struct MatmulConfig {
-    int k_block = 2048;              // 0 = disable K-blocking (sweep: 512→2048 = +4-8%)
-    int gemv_chunk_size = 64;        // chunk size for M==1 or N==1 shapes
-    bool use_interleave_pack = true; // B interleaved packing for FP16
-    bool use_fp16_accumulate =
-        true; // FP16 accumulate (2x throughput, may lose precision)
-};
-
-extern MatmulConfig g_matmul_config;
-extern bool g_mollm_force_fp32_acc; // debug: force FP32 accumulation
 
 // Low-precision floating-point helpers. MXFP4 uses the OCP-defined E2M1
 // element encoding and E8M0 block scale; FP8 dense weights use E4M3FN.
@@ -43,6 +33,11 @@ bool pack_fp8_e4m3_q8dot(const uint8_t* source,
 // fallback for MXFP4 GEMM. Production M=1 dispatch uses the Q8/SDOT path.
 void kernel_matmul_mxfp4_reference(const Tensor& A, const Tensor& B, Tensor& C,
                                    ThreadPool* thread_pool = nullptr);
+
+// Quantize activations in the checkpoint's E4M3 blocks before an MXFP4 dot.
+void kernel_matmul_mxfp4_fp8_activation(const Tensor& input, const Tensor& weight,
+                                        Tensor& output, ThreadPool* thread_pool,
+                                        int activation_block_size);
 
 // Multiply ordinary floating-point activations by a native block-scaled FP8
 // weight without quantizing the activation. DeepSeek-V4's grouped wo_a

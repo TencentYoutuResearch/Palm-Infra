@@ -131,6 +131,8 @@ bool dispatch_cpu_deepseek_v4(
             break;
         }
         Dsv4SparseAttentionConfig config;
+        config.quantize_full_kv = graph_params::get_i32(params, 9, 0) != 0;
+        config.normalize_query = !config.quantize_full_kv;
         config.num_heads = graph_params::get_i32(params, 0, 64);
         config.head_dim = graph_params::get_i32(params, 1, 512);
         config.window_size = graph_params::get_i32(params, 2, 128);
@@ -173,6 +175,12 @@ bool dispatch_cpu_deepseek_v4(
         attention_output.compute_strides();
         if (output->data)
             std::memset(output->data, 0, output->nbytes());
+        Tensor indices;
+        if (compressed_indices && config.quantize_full_kv) {
+            indices = *compressed_indices;
+            indices.shape[1] = sequence;
+            compressed_indices = &indices;
+        }
         if (!kernel_dsv4_sparse_attention(
             query, current_kv, *inputs[2],
             *const_cast<Tensor*>(inputs[3]), compressed_cache,

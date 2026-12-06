@@ -130,7 +130,7 @@ void quantize_a_fp8_q8_blocks(const float* A, int M, int K, int lda,
                               int K_padded, std::vector<int8_t>& qA,
                               std::vector<float>& a_scales);
 void quantize_a_fp8_dequant(const float* A, int M, int K, int lda,
-                            std::vector<float>& output);
+                            std::vector<float>& output, int block_size = 128);
 void quantize_a_q8_blocks_a4(const float* A, int M, int K, int lda,
                              std::vector<Q8A4Block>& qA4);
 void quantize_a_q8_blocks_i8mm_a8(const float* A, int M, int K, int lda,

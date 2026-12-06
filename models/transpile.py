@@ -37,6 +37,7 @@ WEIGHT_FLAG_INT4_Q4DOT_LEGACY = 1 << 0
 WEIGHT_FLAG_INT4_BG128 = 1 << 1
 WEIGHT_FLAG_INT4_BG32 = 1 << 2
 WEIGHT_FLAG_FP8_BLOCK128 = 1 << 3
+WEIGHT_FLAG_FP8_BLOCK32 = 1 << 6
 WEIGHT_FLAG_EXPERT_INTERLEAVED = 1 << 4
 WEIGHT_FLAG_NVFP4_Q8_PAIR = 1 << 5
 _CPP_QUANT_HELPER: str | None | bool = None
@@ -102,6 +103,11 @@ class OpType(IntEnum):
     DSV4_INDEXER = 161
     DSV4_SPARSE_ATTN = 162
     DSV4_GROUPED_LINEAR = 163
+    ENGRAM_RESIDUAL = 164
+    ENGRAM_LOOKUP = 165
+    DSV41_COMPRESS_KV = 166
+    DSV41_INDEX = 167
+    DSV41_CANDIDATE_BUFFER = 168
     SHORTCONV      = 140
     RWKV7          = 150
     RWKV_TOKEN_SHIFT = 151
@@ -322,14 +328,14 @@ def _propagate_op(node: _Node, nodes: list) -> tuple:
               OpType.HC_PRE, OpType.HC_POST, OpType.HC_HEAD,
               OpType.HC_PRE_ID, OpType.HC_POST_ID, OpType.HC_HEAD_ID,
               OpType.GR_REDUCE, OpType.GR_INJECT,
-              OpType.PLE_GATE, OpType.PLE_DILATED_CONV):
+              OpType.PLE_GATE, OpType.PLE_DILATED_CONV, OpType.ENGRAM_RESIDUAL):
         return inp(0).dim_expr if n_in >= 1 else _CONST4
 
-    if op == OpType.PLE_LOOKUP:
+    if op in (OpType.PLE_LOOKUP, OpType.ENGRAM_LOOKUP):
         token_ids = inp(0).dim_expr if n_in >= 1 else _CONST4
         return (_CONST, token_ids[0], _CONST, _CONST)
 
-    if op in (OpType.RMS_NORM_ROPE, OpType.QK_RMS_NORM_ROPE):
+    if op in (OpType.RMS_NORM_ROPE, OpType.QK_RMS_NORM_ROPE, OpType.DSV41_CANDIDATE_BUFFER):
         return node.dim_expr
 
     if op in (OpType.ADD, OpType.MUL, OpType.SIGMOID_MUL):
@@ -337,7 +343,8 @@ def _propagate_op(node: _Node, nodes: list) -> tuple:
 
     if op in (OpType.MATMUL, OpType.MATMUL_BATCH, OpType.GEMV_SPARSE_A,
               OpType.DSV4_INDEXER, OpType.DSV4_SPARSE_ATTN,
-              OpType.DSV4_GROUPED_LINEAR, OpType.HY4_INDEXER):
+              OpType.DSV4_GROUPED_LINEAR, OpType.HY4_INDEXER,
+              OpType.DSV41_COMPRESS_KV, OpType.DSV41_INDEX):
         a = inp(0).dim_expr if n_in >= 1 else _CONST4
         return (_CONST, a[1], _CONST, _CONST)
 
@@ -1186,24 +1193,60 @@ class GraphBuilder:
                               hash_table_input],
                          f32=moe_f32)
 
+    def engram_lookup(self, tokens: int, history: int, position: int, count: int,
+                      codes: int, scales: int, token_map: int, layout: int,
+                      width: int, heads: int, ngram: int, padding_id: int) -> int:
+        seq = self._nodes[tokens].out_shape[0]
+        result = self._add(
+            OpType.ENGRAM_LOOKUP,
+            [tokens, history, position, count, codes, scales, token_map, layout],
+            (width * heads * (ngram - 1), seq), prec=Precision.FP32,
+            i32=[width, heads, ngram, padding_id])
+        self._nodes[result].dim_expr = (
+            DimExpr.const(), self._nodes[tokens].dim_expr[0],
+            DimExpr.const(), DimExpr.const())
+        return result
+
+    def engram_residual(self, residual: int, projection: int, q_weight: int,
+                        k_weight: int, hidden_size: int, copies: int,
+                        eps: float) -> int:
+        shape = self._nodes[residual].out_shape
+        projected = self._nodes[projection].out_shape
+        if shape[0] != hidden_size * copies or projected[:2] != (
+                hidden_size * (copies + 1), shape[1]):
+            raise ValueError("invalid Engram residual or projection shape")
+        result = self._add(
+            OpType.ENGRAM_RESIDUAL, [residual, projection, q_weight, k_weight], shape,
+            prec=Precision.FP32, i32=[hidden_size, copies], f32=[eps])
+        self._nodes[result].dim_expr = self._nodes[residual].dim_expr
+        return result
+
     def hc_pre(self, x: int, fn: int, scale: int, base: int,
                hidden_size: int, hc_mult: int = 4,
                sinkhorn_iters: int = 20, norm_eps: float = 1e-6,
-               sinkhorn_eps: float = 1e-6) -> int:
+               sinkhorn_eps: float = 1e-6, *,
+               carry_pre_mix: bool = False, previous: int | None = None) -> int:
         sx = self._nodes[x].out_shape
         packed_size = hidden_size + hc_mult + hc_mult * hc_mult
+        inputs = [x, fn, scale, base]
+        if previous is not None:
+            if not carry_pre_mix:
+                raise ValueError("previous HC mix requires carry_pre_mix")
+            inputs.append(previous)
+        if carry_pre_mix:
+            packed_size += hc_mult
         return self._add(
-            OpType.HC_PRE, [x, fn, scale, base],
+            OpType.HC_PRE, inputs,
             (packed_size, sx[1]), prec=Precision.FP32,
-            i32=[hidden_size, hc_mult, sinkhorn_iters],
+            i32=[hidden_size, hc_mult, sinkhorn_iters] + ([1] if carry_pre_mix else []),
             f32=[norm_eps, sinkhorn_eps])
 
     def hc_post(self, branch: int, residual: int, packed: int,
-                hidden_size: int, hc_mult: int = 4) -> int:
+                hidden_size: int, hc_mult: int = 4, *, carry_pre_mix: bool = False) -> int:
         sr = self._nodes[residual].out_shape
         return self._add(
             OpType.HC_POST, [branch, residual, packed], sr,
-            prec=Precision.FP32, i32=[hidden_size, hc_mult])
+            prec=Precision.FP32, i32=[hidden_size, hc_mult] + ([1] if carry_pre_mix else []))
 
     def hc_head(self, x: int, fn: int, scale: int, base: int,
                 hidden_size: int, hc_mult: int = 4,
@@ -1213,6 +1256,12 @@ class GraphBuilder:
             OpType.HC_HEAD, [x, fn, scale, base],
             (hidden_size, sx[1]), prec=Precision.FP32,
             i32=[hidden_size, hc_mult], f32=[norm_eps, hc_eps])
+
+    def hc_collapse(self, x: int, previous: int, hidden_size: int,
+                    hc_mult: int = 4) -> int:
+        return self._add(
+            OpType.HC_HEAD, [x, previous], (hidden_size, self._nodes[x].out_shape[1]),
+            prec=Precision.FP32, i32=[hidden_size, hc_mult, 1])
 
     def hc_pre_id(self, x: int, fn: int, scale: int, base: int,
                   hidden_size: int, hc_mult: int = 4,
@@ -1405,6 +1454,37 @@ class GraphBuilder:
                  rope_dim, original_context],
             f32=[norm_eps, rope_theta, rope_factor, beta_fast, beta_slow])
 
+    def dsv41_compress_kv(self, projected: int, gates: int, norm: int, partial: int,
+                           cache: int, position: int, count: int, ratio: int,
+                           rope: tuple, eps: float) -> int:
+        dim, context, *scaling = rope
+        output = self._add(
+            OpType.DSV41_COMPRESS_KV, [projected, gates, norm, partial, cache, position, count],
+            self._nodes[projected].out_shape, prec=Precision.FP32,
+            i32=[ratio, dim, context], f32=[*scaling, eps])
+        self._nodes[output].dim_expr = self._nodes[projected].dim_expr
+        return output
+
+    def dsv41_candidate_buffer(self, capacity: int, seq_len: int) -> int:
+        output = self._add(OpType.DSV41_CANDIDATE_BUFFER, [], (capacity, seq_len),
+                           prec=Precision.RAW_U8)
+        self._nodes[output].dim_expr = (_CONST, DimExpr.seq(), _CONST, _CONST)
+        return output
+
+    def dsv41_index(self, query: int, weights: int, keys: int, key_cache: int,
+                    candidates: int, position: int, count: int, ratio: int,
+                    rope: tuple, owns_keys: bool, candidate_mode: int, heads: int,
+                    width: int, block: int, keep: int, top_k: int,
+                    dependencies: Sequence[int] = ()) -> int:
+        dim, context, *scaling = rope
+        output = self._add(
+            OpType.DSV41_INDEX, [query, weights, keys, key_cache, candidates, position, count, *dependencies],
+            (top_k, self._nodes[query].out_shape[1]), prec=Precision.INT32,
+            i32=[ratio, dim, context, int(owns_keys), candidate_mode, heads, width, block, keep],
+            f32=scaling)
+        self._nodes[output].dim_expr = self._nodes[query].dim_expr
+        return output
+
     def dsv4_sparse_attention(
             self, query: int, current_kv: int, sink: int, window_cache: int,
             position: int, n_tokens: int, num_heads: int, head_dim: int,
@@ -1415,7 +1495,8 @@ class GraphBuilder:
             beta_fast: float, beta_slow: float,
             compressed_cache: int | None = None,
             compressed_indices: int | None = None,
-            dependencies: Sequence[int] = ()) -> int:
+            dependencies: Sequence[int] = (), *,
+            v41: bool = False) -> int:
         inputs = [query, current_kv, sink, window_cache, position, n_tokens]
         compressed_cache_input = -1
         compressed_indices_input = -1
@@ -1431,7 +1512,7 @@ class GraphBuilder:
             self._nodes[query].out_shape, prec=Precision.FP32,
             i32=[num_heads, head_dim, window_size, compress_ratio,
                  compressed_top_k, rope_dim, original_context,
-                 compressed_cache_input, compressed_indices_input],
+                 compressed_cache_input, compressed_indices_input] + ([1] if v41 else []),
             f32=[softmax_scale, query_norm_eps, rope_theta, rope_factor,
                  beta_fast, beta_slow])
 
@@ -1558,6 +1639,8 @@ def _numpy_to_precision(dt: np.dtype) -> Precision:
         return Precision.FP32
     elif dt == np.float16:
         return Precision.FP16
+    elif dt == np.int32:
+        return Precision.INT32
     elif dt == np.int8:
         return Precision.INT8
     elif dt == np.uint16:

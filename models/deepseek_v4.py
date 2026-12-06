@@ -40,7 +40,7 @@ def _add_engine_boundary_weights(graphs: tuple[GraphBuilder, ...],
 
 def _add_layer_moe_weights(
         graph: GraphBuilder, cfg: dict, streamed: dict,
-        index: SafeTensorIndex, layer: int) -> tuple[int, ...]:
+        index: SafeTensorIndex, layer: int, *, fp8_block: int = 128) -> tuple[int, ...]:
     hidden = int(cfg["hidden_size"])
     experts = int(cfg["n_routed_experts"])
     intermediate = int(cfg["moe_intermediate_size"])
@@ -67,11 +67,11 @@ def _add_layer_moe_weights(
          for expert in range(experts)),
         interleave_expert_count=experts)
     streamed[shared_gate_ref] = dense_streamed_weight(
-        index, f"layers.{layer}.ffn.shared_experts.w1.weight")
+        index, f"layers.{layer}.ffn.shared_experts.w1.weight", fp8_block=fp8_block)
     streamed[shared_up_ref] = dense_streamed_weight(
-        index, f"layers.{layer}.ffn.shared_experts.w3.weight")
+        index, f"layers.{layer}.ffn.shared_experts.w3.weight", fp8_block=fp8_block)
     streamed[shared_down_ref] = dense_streamed_weight(
-        index, f"layers.{layer}.ffn.shared_experts.w2.weight")
+        index, f"layers.{layer}.ffn.shared_experts.w2.weight", fp8_block=fp8_block)
 
     router = graph.weight(
         router_ref, (experts, hidden), Precision.FP32)
@@ -285,10 +285,10 @@ def _fp32_graph_weight(
 
 def _add_moe_branch(
         graph: GraphBuilder, streamed: dict, index: SafeTensorIndex,
-        cfg: dict, layer: int, hidden: int, token_ids: int) -> int:
+        cfg: dict, layer: int, hidden: int, token_ids: int, *, fp8_block: int = 128) -> int:
     (router, gate_up, down, shared_gate, shared_up, shared_down,
      router_bias, hash_table) = _add_layer_moe_weights(
-        graph, cfg, streamed, index, layer)
+        graph, cfg, streamed, index, layer, fp8_block=fp8_block)
     return graph.moe(
         hidden, router, gate_up, down,
         shared_gate, shared_up, shared_down,
@@ -312,7 +312,8 @@ def _add_moe_branch(
 def _add_hc_branch(
         graph: GraphBuilder, streamed: dict, index: SafeTensorIndex,
         cfg: dict, layer: int, kind: str, residual: int,
-        branch_builder) -> int:
+        branch_builder, *, carry_pre_mix: bool = False,
+        previous: int | None = None) -> int | tuple[int, int]:
     hidden = int(cfg["hidden_size"])
     hc_mult = int(cfg["hc_mult"])
     wide = hidden * hc_mult
@@ -330,10 +331,12 @@ def _add_hc_branch(
     packed = graph.hc_pre(
         residual, fn, scale, base, hidden, hc_mult,
         int(cfg["hc_sinkhorn_iters"]), float(cfg["rms_norm_eps"]),
-        float(cfg["hc_eps"]))
+        float(cfg["hc_eps"]), carry_pre_mix=carry_pre_mix, previous=previous)
     reduced = graph.slice_range(packed, 0, hidden, dim=0)
     branch = branch_builder(reduced)
-    return graph.hc_post(branch, residual, packed, hidden, hc_mult)
+    output = graph.hc_post(branch, residual, packed, hidden, hc_mult,
+                           carry_pre_mix=carry_pre_mix)
+    return (output, packed) if carry_pre_mix else output
 
 
 def build_full_graph(

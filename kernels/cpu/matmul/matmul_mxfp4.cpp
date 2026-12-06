@@ -218,9 +218,15 @@ void matmul_mxfp4_reference_range(
 void matmul_fp8_reference_range(
     const float* a, const uint8_t* weights, const uint8_t* scales, float* c,
     int M, int N, int K, int lda, int ldc, int m_begin, int m_end,
-    int n_begin, int n_end) {
+    int n_begin, int n_end, int block_size = 128) {
     (void)M;
-    const int k_blocks = (K + 127) / 128;
+    static const auto values = [] {
+        std::array<float, 256> result{};
+        for (size_t i = 0; i < result.size(); ++i)
+            result[i] = decode_fp8_e4m3fn(static_cast<uint8_t>(i));
+        return result;
+    }();
+    const int k_blocks = (K + block_size - 1) / block_size;
     for (int m = m_begin; m < m_end; ++m) {
         const float* a_row = a + static_cast<size_t>(m) * lda;
         float* c_row = c + static_cast<size_t>(m) * ldc;
@@ -228,11 +234,23 @@ void matmul_fp8_reference_range(
             const uint8_t* w_row =
                 weights + static_cast<size_t>(n) * K;
             const uint8_t* s_row =
-                scales + static_cast<size_t>(n / 128) * k_blocks;
+                scales + static_cast<size_t>(n / block_size) * k_blocks;
             float sum = 0.0f;
-            for (int k = 0; k < K; ++k) {
-                sum += a_row[k] * decode_fp8_e4m3fn(w_row[k]) *
-                       decode_e8m0(s_row[k / 128]);
+            for (int block = 0; block < k_blocks; ++block) {
+                const int start = block * block_size;
+                const int end = std::min(start + block_size, K);
+                const float scale = decode_e8m0(s_row[block]);
+                if (block_size == 32) {
+                    // V4.1's native FP8 GEMM accumulates each 32-element
+                    // dot separately, then combines the scaled partials.
+                    float partial = 0.0f;
+                    for (int k = start; k < end; ++k)
+                        partial += a_row[k] * values[w_row[k]];
+                    sum += partial * scale;
+                } else {
+                    for (int k = start; k < end; ++k)
+                        sum += a_row[k] * values[w_row[k]] * scale;
+                }
             }
             c_row[n] = sum;
         }
@@ -1091,6 +1109,20 @@ void kernel_matmul_mxfp4_reference(const Tensor& A, const Tensor& B, Tensor& C,
     }
 }
 
+void kernel_matmul_mxfp4_fp8_activation(const Tensor& input, const Tensor& weight,
+                                        Tensor& output, ThreadPool* thread_pool,
+                                        int activation_block_size) {
+    const int rows = static_cast<int>(input.shape[1]);
+    const int width = static_cast<int>(input.shape[0]);
+    static thread_local std::vector<float> quantized;
+    quantize_a_fp8_dequant(input.ptr<float>(), rows, width,
+                          static_cast<int>(input.stride[1] / sizeof(float)),
+                          quantized, activation_block_size);
+    Tensor activation = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                                       width, rows, 1, 1, quantized.data());
+    kernel_matmul_mxfp4_reference(activation, weight, output, thread_pool);
+}
+
 bool kernel_matmul_fp8_weight_f32_activation(
     const Tensor& A, const Tensor& B, Tensor& C, ThreadPool* thread_pool) {
     const int M = static_cast<int>(A.shape[1]);
@@ -1282,15 +1314,7 @@ void matmul_dispatch_mxfp4(const Tensor& A, const Tensor& B, Tensor& C,
     if (g_mollm_force_fp32_acc) {
         timer.set_shape("mxfp4_fp8_exact", M, N, K, 32, K / 32,
                         false, false, threads);
-        std::vector<float> quantized;
-        quantize_a_fp8_dequant(
-            A.ptr<float>(), M, K,
-            static_cast<int>(A.stride[1] / sizeof(float)), quantized);
-        Tensor exact_input = Tensor::create(
-            Precision::FP32, MemoryType::EXTERNAL, K, M, 1, 1,
-            quantized.data());
-        kernel_matmul_mxfp4_reference(
-            exact_input, B, C, thread_pool);
+        kernel_matmul_mxfp4_fp8_activation(A, B, C, thread_pool, 128);
         if (act != Activation::NONE && act_n_len != 0) {
             matmul_apply_activation(
                 C.ptr<float>(), M, N,
@@ -1419,25 +1443,26 @@ void matmul_dispatch_fp8_e4m3(const Tensor& A, const Tensor& B, Tensor& C,
     const int threads = thread_pool ? thread_pool->num_threads() : 1;
     if (A.prec != Precision::FP32 || C.prec != Precision::FP32 ||
         B.shape[1] != K || !B.data || !B.e8m0_scales ||
-        !B.is_fp8_block128) {
+        (!B.is_fp8_block128 && B.group_size != 32)) {
         timer.set_shape("fp8_e4m3_invalid", M, N, K, 128,
                         (K + 127) / 128, false, false, threads);
         return;
     }
-    if (g_mollm_force_fp32_acc) {
-        timer.set_shape("fp8_fp8_exact", M, N, K, 128,
-                        (K + 127) / 128, false, false, threads);
+    if (!B.is_fp8_block128 || g_mollm_force_fp32_acc) {
+        const int block_size = B.is_fp8_block128 ? 128 : 32;
+        timer.set_shape("fp8_fp8_exact", M, N, K, block_size,
+                        (K + block_size - 1) / block_size, false, false, threads);
         std::vector<float> quantized;
         quantize_a_fp8_dequant(
             A.ptr<float>(), M, K,
-            static_cast<int>(A.stride[1] / sizeof(float)), quantized);
+            static_cast<int>(A.stride[1] / sizeof(float)), quantized, block_size);
         auto run = [&](int begin, int end) {
             matmul_fp8_reference_range(
                 quantized.data(),
                 static_cast<const uint8_t*>(B.data), B.e8m0_scales,
                 C.ptr<float>(), M, N, K, K,
                 static_cast<int>(C.stride[1] / sizeof(float)),
-                0, M, begin, end);
+                0, M, begin, end, block_size);
         };
         if (thread_pool && threads > 1 && N > 64) {
             thread_pool->parallel_for(

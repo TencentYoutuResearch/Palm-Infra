@@ -238,6 +238,15 @@ float dot_product(const float* left, const float* right, int count) {
 
 }  // namespace
 
+void dsv4_rope_angles(int position, const Dsv4RopeConfig& config,
+                      float* cosines, float* sines) {
+    for (int pair = 0; pair < config.rope_dim / 2; ++pair) {
+        float angle = static_cast<float>(position) * yarn_frequency(pair, config);
+        cosines[pair] = std::cos(angle);
+        sines[pair] = std::sin(angle);
+    }
+}
+
 void dsv4_apply_rope(float* values, int width, int position,
                      const Dsv4RopeConfig& config, bool inverse) {
     if (!values || width < config.rope_dim || config.rope_dim <= 0 ||
@@ -278,7 +287,7 @@ void dsv4_hadamard_rotate(float* values, int width) {
         values[i] *= scale;
 }
 
-void dsv4_fp4_simulate_inplace(float* values, int width, int group_size) {
+void dsv4_fp4_simulate_inplace(float* values, int width, int group_size, bool fp8_scale) {
     if (!values || width <= 0 || group_size <= 0 ||
         width % group_size != 0) {
         return;
@@ -288,9 +297,10 @@ void dsv4_fp4_simulate_inplace(float* values, int width, int group_size) {
         for (int i = 0; i < group_size; ++i)
             maximum = std::max(maximum, std::fabs(values[begin + i]));
         maximum = std::max(
-            maximum, 6.0f * std::ldexp(1.0f, -126));
+            maximum, 6.0f * std::ldexp(1.0f, fp8_scale ? -9 : -126));
         const float raw_scale = maximum / 6.0f;
-        const float scale = std::exp2(std::ceil(std::log2(raw_scale)));
+        const float scale = fp8_scale ? nearest_e4m3(std::min(raw_scale, 448.f))
+                                       : std::exp2(std::ceil(std::log2(raw_scale)));
         for (int i = 0; i < group_size; ++i) {
             const float normalized = std::clamp(
                 values[begin + i] / scale, -6.0f, 6.0f);
@@ -519,6 +529,31 @@ int kernel_dsv4_compressor(
     return emitted;
 }
 
+void dsv4_select_scored_indices(const float* scores, int available, int top_k, std::vector<int>& order,
+                                int32_t* token_output) {
+    const int selected = std::min(top_k, available);
+    order.resize(static_cast<size_t>(available));
+    std::iota(order.begin(), order.end(), 0);
+    if (selected < available) {
+        std::nth_element(
+            order.begin(), order.begin() + selected, order.end(),
+            [&](int left, int right) {
+                return scores[left] > scores[right];
+            });
+        order.resize(static_cast<size_t>(selected));
+    }
+    std::sort(
+        order.begin(), order.end(),
+        [&](int left, int right) {
+            if (scores[left] == scores[right])
+                return left < right;
+            return scores[left] > scores[right];
+        });
+    for (int rank = 0; rank < selected; ++rank) {
+        token_output[rank] = static_cast<int32_t>(order[rank]);
+    }
+}
+
 bool kernel_dsv4_indexer(
     const Tensor& hidden,
     const Tensor& q_lora,
@@ -650,29 +685,8 @@ bool kernel_dsv4_indexer(
             scores[cache_index] = mollm_round_to_bf16(score);
         }
 
-        const int selected = std::min(config.top_k, available);
-        order.resize(static_cast<size_t>(available));
-        std::iota(order.begin(), order.end(), 0);
-        if (selected < available) {
-            std::nth_element(
-                order.begin(), order.begin() + selected, order.end(),
-                [&](int left, int right) {
-                    return scores[left] > scores[right];
-                });
-            order.resize(static_cast<size_t>(selected));
-        }
-        std::sort(
-            order.begin(), order.end(),
-            [&](int left, int right) {
-                if (scores[left] == scores[right])
-                    return left < right;
-                return scores[left] > scores[right];
-            });
-        int32_t* token_output =
-            output + static_cast<size_t>(token) * config.top_k;
-        for (int rank = 0; rank < selected; ++rank) {
-            token_output[rank] = static_cast<int32_t>(order[rank]);
-        }
+        dsv4_select_scored_indices(scores.data(), available, config.top_k, order,
+                                   output + size_t(token) * config.top_k);
     }
     return true;
 }
@@ -755,8 +769,12 @@ bool kernel_dsv4_sparse_attention(
             token_kv, static_cast<size_t>(config.head_dim));
         const int non_rotary =
             config.head_dim - config.rope.rope_dim;
-        if (non_rotary > 0)
+        if (config.quantize_full_kv) {
+            dsv4_fp8_simulate_inplace(token_kv, config.head_dim, 32);
+            mollm_round_to_bf16(token_kv, config.head_dim);
+        } else if (non_rotary > 0) {
             dsv4_fp8_simulate_inplace(token_kv, non_rotary, 64);
+        }
         float* token_query =
             rotated_query.data() +
             static_cast<size_t>(token) * query_width;
@@ -825,6 +843,10 @@ bool kernel_dsv4_sparse_attention(
             keys.reserve(
                 static_cast<size_t>(config.window_size) +
                 std::max(selected_width, 0));
+            if (config.quantize_full_kv && start_pos != 0) {
+                const int unfilled = std::max(0, config.window_size - (position + 1));
+                keys.resize(unfilled, nullptr);
+            }
             for (int key_position = first_position;
                  key_position <= position; ++key_position) {
                 if (key_position >= start_pos) {
@@ -841,6 +863,8 @@ bool kernel_dsv4_sparse_attention(
                             config.head_dim);
                 }
             }
+            if (config.quantize_full_kv && start_pos == 0)
+                keys.resize(std::min(config.window_size, sequence), nullptr);
 
             if (config.compress_ratio > 0) {
                 if (selected) {
@@ -886,52 +910,72 @@ bool kernel_dsv4_sparse_attention(
             float maximum = -std::numeric_limits<float>::infinity();
             for (size_t key = 0; key < keys.size(); ++key) {
                 scores[key] =
-                    dot_product(
-                        head_query, keys[key], config.head_dim) *
-                    scale;
+                    keys[key] ? dot_product(head_query, keys[key], config.head_dim) * scale
+                              : -std::numeric_limits<float>::infinity();
                 maximum = std::max(maximum, scores[key]);
             }
-            float denominator = std::exp(sink[head] - maximum);
             float* head_output =
                 output_data +
                 static_cast<size_t>(token) * query_width +
                 static_cast<size_t>(head) * config.head_dim;
             std::fill(
                 head_output, head_output + config.head_dim, 0.0f);
-            for (size_t key = 0; key < keys.size(); ++key) {
-                const float probability =
-                    std::exp(scores[key] - maximum);
-                denominator += probability;
-                // The reference sparse-attention kernel casts the softmax
-                // probabilities to BF16 before the probability/value GEMM,
-                // while keeping the denominator in FP32.
-                const float value_probability =
-                    mollm_round_to_bf16(probability);
-                const float* value = keys[key];
-#if HAS_NEON
-                const float32x4_t probability4 =
-                    vdupq_n_f32(value_probability);
-                int dim = 0;
-                for (; dim + 7 < config.head_dim; dim += 8) {
-                    vst1q_f32(
-                        head_output + dim,
-                        vfmaq_f32(
-                            vld1q_f32(head_output + dim),
-                            vld1q_f32(value + dim), probability4));
-                    vst1q_f32(
-                        head_output + dim + 4,
-                        vfmaq_f32(
-                            vld1q_f32(head_output + dim + 4),
-                            vld1q_f32(value + dim + 4),
-                            probability4));
+            float denominator = config.quantize_full_kv ? 0.0f : std::exp(sink[head] - maximum);
+            // V4.1 keeps masked window positions in the 64-column tiles.
+            // The running maximum changes the BF16 rounding of each tile's
+            // unnormalized probabilities before the value GEMM.
+            const size_t tile = config.quantize_full_kv ? 64 : keys.size();
+            float running_max = config.quantize_full_kv ? -1e30f : maximum;
+            for (size_t begin_key = 0; begin_key < keys.size(); begin_key += tile) {
+                const size_t end_key = std::min(begin_key + tile, keys.size());
+                if (config.quantize_full_kv) {
+                    const float tile_max = *std::max_element(scores.data() + begin_key,
+                                                              scores.data() + end_key);
+                    const float next_max = std::max(running_max, tile_max);
+                    const float correction = std::exp(running_max - next_max);
+                    denominator *= correction;
+                    for (int dim = 0; dim < config.head_dim; ++dim)
+                        head_output[dim] *= correction;
+                    running_max = next_max;
                 }
-                for (; dim < config.head_dim; ++dim)
-                    head_output[dim] += value_probability * value[dim];
+                for (size_t key = begin_key; key < end_key; ++key) {
+                    const float* value = keys[key];
+                    if (!value) continue;
+                    const float probability =
+                        std::exp(scores[key] - running_max);
+                    denominator += probability;
+                    // The reference sparse-attention kernel casts the softmax
+                    // probabilities to BF16 before the probability/value GEMM,
+                    // while keeping the denominator in FP32.
+                    const float value_probability =
+                        mollm_round_to_bf16(probability);
+#if HAS_NEON
+                    const float32x4_t probability4 =
+                        vdupq_n_f32(value_probability);
+                    int dim = 0;
+                    for (; dim + 7 < config.head_dim; dim += 8) {
+                        vst1q_f32(
+                            head_output + dim,
+                            vfmaq_f32(
+                                vld1q_f32(head_output + dim),
+                                vld1q_f32(value + dim), probability4));
+                        vst1q_f32(
+                            head_output + dim + 4,
+                            vfmaq_f32(
+                                vld1q_f32(head_output + dim + 4),
+                                vld1q_f32(value + dim + 4),
+                                probability4));
+                    }
+                    for (; dim < config.head_dim; ++dim)
+                        head_output[dim] += value_probability * value[dim];
 #else
-                for (int dim = 0; dim < config.head_dim; ++dim)
-                    head_output[dim] += value_probability * value[dim];
+                    for (int dim = 0; dim < config.head_dim; ++dim)
+                        head_output[dim] += value_probability * value[dim];
 #endif
+                }
             }
+            if (config.quantize_full_kv)
+                denominator += std::exp(sink[head] - running_max);
             if (denominator > 0.0f) {
                 const float inverse = 1.0f / denominator;
                 for (int dim = 0; dim < config.head_dim; ++dim)
@@ -1049,14 +1093,18 @@ bool kernel_dsv4_grouped_linear(
         }
         if (weight.e8m0_scales &&
             weight.prec == Precision::FP8_E4M3) {
-            const int k_blocks =
-                (group_width + 127) / 128;
+            const int block = weight.is_fp8_block128 ? 128 : 32;
+            if (block == 32 && rank % block) return false;
+            const int k_blocks = (group_width + block - 1) / block;
             group_weight.e8m0_scales =
                 weight.e8m0_scales +
-                static_cast<size_t>(row_begin / 128) * k_blocks;
+                static_cast<size_t>(row_begin / block) * k_blocks;
         }
         if (weight.prec == Precision::FP8_E4M3) {
-            if (weight.fp8_bf16_fp16_data && (row_begin % 8) == 0) {
+            if (!weight.is_fp8_block128) {
+                if (weight.group_size != 32) return false;
+                kernel_matmul_fp32(group_input, group_weight, group_output, thread_pool);
+            } else if (weight.fp8_bf16_fp16_data && (row_begin % 8) == 0) {
                 group_weight.prec = Precision::FP16;
                 group_weight.data = const_cast<uint8_t*>(
                     static_cast<const uint8_t*>(

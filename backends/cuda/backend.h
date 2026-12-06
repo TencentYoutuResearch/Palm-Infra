@@ -131,6 +131,7 @@ public:
     bool register_weight_region(void* base, size_t size) override;
     void wrap_weight(Tensor& tensor) override;
     ExpertCacheMemory expert_cache_memory(Precision) const override;
+    bool prepare_fp8_weight(const Tensor&, bool grouped, bool& handled) override;
     void wrap_routed_expert_weight(Tensor& tensor, int rows_per_expert) override;
     size_t fp16_expert_palette_bytes() const;
     void wrap_weight_int4(Tensor& tensor,
@@ -174,6 +175,13 @@ private:
         const void* fusion_cache = nullptr);
     void finish_decode_segment();
     void abandon_decode_segment();
+    bool try_indexer_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool read_decode_scalars(const Tensor& position, const Tensor& length, int& pos, int& valid);
+    bool try_fp8_decode_projection(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_engram_inject(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_hc_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_compressor_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_dsv4_sparse_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_nvfp4_moe(const GraphNode& node,
                        const std::vector<const Tensor*>& inputs, Tensor* output);
     bool try_dense_moe(const GraphNode& node,

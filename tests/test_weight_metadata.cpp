@@ -178,6 +178,24 @@ int main() {
     }
 
     {
+        Tensor weight = make_weight(Precision::FP8_E4M3, 33, 65);
+        constexpr uint32_t groups = 2 * 3;
+        auto header = make_header(33 * 65, groups, 32, groups, MappedFile::FLAG_FP8_BLOCK32);
+        CHECK(mollm::detail::configure_weight_metadata(weight, header, e8m0_scales, "fp8-block32"),
+              "accept V4.1 FP8 scale grids with partial row and column blocks");
+        CHECK(weight.e8m0_scales == e8m0_scales && weight.group_size == 32 &&
+                  weight.groups_per_row == 3 && weight.num_groups == groups && !weight.is_fp8_block128,
+              "attach V4.1 FP8 layout without selecting the V4 128x128 kernels");
+        --header.scales_size;
+        CHECK(!mollm::detail::configure_weight_metadata(weight, header, e8m0_scales, "fp8-block32-short"),
+              "reject a truncated V4.1 scale grid");
+        ++header.scales_size;
+        header.flags |= MappedFile::FLAG_FP8_BLOCK128;
+        CHECK(!mollm::detail::configure_weight_metadata(weight, header, e8m0_scales, "fp8-ambiguous"),
+              "reject ambiguous FP8 scale layout");
+    }
+
+    {
         unsigned char packed[160] = {};
         Tensor weight = make_weight(Precision::INT4, 8, 32);
         weight.data = packed;

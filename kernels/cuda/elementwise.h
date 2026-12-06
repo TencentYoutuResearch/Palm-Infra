@@ -34,7 +34,7 @@ void launch_unary_strided(
 void launch_swiglu(const float* input, float* output, size_t output_count,
                    size_t half);
 void launch_rms_norm(const float* input, const float* weight, float* output,
-                     int width, int rows, float epsilon);
+                     int width, int rows, float epsilon, size_t input_stride = 0);
 void launch_group_rms_norm(const float* input, const float* weight,
                            float* output, int group_size, int groups,
                            int rows, float epsilon);

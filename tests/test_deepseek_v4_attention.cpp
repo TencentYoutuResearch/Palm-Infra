@@ -1,6 +1,8 @@
 #include "kernels/cpu/models/deepseek_v4_attention.h"
+#include "kernels/cpu/models/deepseek_v41.h"
 #include "core/bf16.h"
 #include "backends/cpu/backend.h"
+#include "graph/execute.h"
 #include "graph/graph.h"
 #include "kernels/cpu/matmul/matmul.h"
 
@@ -59,6 +61,48 @@ struct CompressorBuffers {
 }  // namespace
 
 int main() {
+    {
+        const float scores[] = {1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f};
+        const auto mask = mollm::v41_candidate_mask(scores, 6, 5, 2, 2);
+        CHECK(mask == std::vector<uint8_t>({1, 1, 0, 0, 1, 1}),
+              "V4.1 candidate cutoff keeps the earlier tied block and pins the newest");
+        CHECK(mollm::v41_select_index_positions(scores, 5, 2, mask.data(), 128) ==
+                  std::vector<int32_t>({128, 129}),
+              "V4.1 refined top-k stays in the retained causal candidate blocks");
+    }
+
+    {
+        Graph graph;
+        auto& workspace = graph.nodes.emplace_back();
+        workspace.op_type = OpType::DSV41_CANDIDATE_BUFFER;
+        workspace.out_prec = Precision::RAW_U8;
+        workspace.out_shape[0] = 128;
+        workspace.out_shape[1] = 32;
+        workspace.dim_expr[1] = {DIM_SEQ, 0};
+        graph.graph_outputs = {0};
+        graph.runtime.tensors.resize(1);
+        CPUBackend backend;
+        ExecContext ctx;
+        ctx.graph = &graph;
+        ctx.backend = &backend;
+        ctx.pool = &graph.runtime.pool;
+        prepare_execution(ctx);
+        for (int rows : {32, 45, 45, 1}) {
+            ctx.runtime_seq_len = rows;
+            inject_runtime_shapes(ctx);
+            execute_graph(ctx);
+            auto& output = graph.runtime.tensors[0];
+            CHECK(!ctx.execution_failed && output.data && output.shape[1] == rows &&
+                      output.nbytes() == 128 * size_t(rows),
+                  "V4.1 candidate workspace follows the current sequence length");
+            if (!output.data || ctx.execution_failed) break;
+            auto* first = output.ptr<uint8_t>();
+            CHECK(std::all_of(first, first + output.nbytes(), [](uint8_t x) { return x == 0; }),
+                  "V4.1 candidate workspace is cleared between calls");
+            std::fill_n(first, output.nbytes(), 1);
+        }
+    }
+
     {
         float values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
         dsv4_hadamard_rotate(values, 4);
@@ -303,6 +347,70 @@ int main() {
             same = same &&
                    close(whole_output_data[i], split_output_data[i], 2e-5f);
         CHECK(same, "sparse sliding attention is chunk invariant");
+    }
+
+    {
+        constexpr int width = 64;
+        std::vector<float> input(width, 1.0f);
+        std::vector<uint8_t> codes(width);
+        codes[0] = encode_fp8_e4m3fn(1.0f);
+        std::fill(codes.begin() + 32, codes.end(), codes[0]);
+        uint8_t scales[] = {151, 127};
+        auto weight = Tensor::create(Precision::FP8_E4M3, MemoryType::EXTERNAL,
+                                     1, width, 1, 1, codes.data());
+        weight.e8m0_scales = scales;
+        weight.group_size = 32;
+        float value = 0.0f;
+        auto output = tensor(&value, 1);
+        kernel_matmul_fp32(tensor(input.data(), width), weight, output, nullptr);
+        CHECK(value == 0x1p24f + 32.0f,
+              "V4.1 dense FP8 preserves each scaled 32-element dot product");
+    }
+
+    {
+        constexpr size_t width = 512;
+        std::vector<float> kv(width * 2, 1.0f / 4096.0f);
+        std::vector<float> gates(width * 2, 0.0f);
+        std::vector<float> norm(width, 1.0f);
+        std::vector<float> latent;
+        kv[0] = kv[width] = 1.0f;
+        norm[0] = 1.00391f / std::sqrt(float(width));
+        mollm::V41CompressorState state;
+        const bool ran = state.configure(width, 2) &&
+            state.append(0, 2, kv.data(), gates.data(), norm.data(), 1e-20f, latent);
+        // Losing the small coordinates from the RMS sum puts the first
+        // output above the midpoint between 1 and the next BF16 value.
+        CHECK(ran && latent.size() == width && latent[0] == 1.0f,
+              "V4.1 compressor retains small BF16 coordinates in its RMS sum");
+    }
+
+    {
+        constexpr int head_dim = 32, window_size = 128, position = 64;
+        Dsv4SparseAttentionConfig config;
+        config.num_heads = 1;
+        config.head_dim = head_dim;
+        config.window_size = window_size;
+        config.rope.rope_dim = 0;
+        config.softmax_scale = 1.0f;
+        config.normalize_query = false;
+        config.quantize_full_kv = true;
+        float query_data[head_dim] = {1.0f}, kv_data[head_dim] = {1.0f};
+        float output_data[head_dim] = {}, sink_data[1] = {-6.0f};
+        std::vector<float> window_data(head_dim * window_size);
+        window_data[1] = 16.0f;
+        for (int i = 1; i < position; ++i)
+            window_data[i * head_dim] = -15.0f;
+        Tensor window = tensor(window_data.data(), head_dim, window_size);
+        Tensor output = tensor(output_data, head_dim);
+        const bool ran = kernel_dsv4_sparse_attention(
+            tensor(query_data, head_dim), tensor(kv_data, head_dim),
+            tensor(sink_data, 1), window, nullptr, nullptr, position, output, config);
+        // Slot zero is the last valid entry in the first tile. Its weight
+        // is 1 when rounded to BF16, then rescaled after the next tile.
+        const float mass = std::exp(-1.0f);
+        const float denominator = 1.0f + mass + 63 * std::exp(-16.0f) + std::exp(-7.0f);
+        CHECK(ran && output_data[1] == mollm_round_to_bf16(16.0f * mass / denominator),
+              "V4.1 decode retains masked slots when rounding each attention tile");
     }
 
     {

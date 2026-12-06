@@ -6,6 +6,12 @@
 
 class ThreadPool;
 
+// V4.1 uses the same 32-wide FP8 activation blocks for shared and routed experts.
+inline bool uses_group32_expert_activations(const Tensor* shared_gate) {
+    return shared_gate && shared_gate->prec == Precision::FP8_E4M3 &&
+           shared_gate->group_size == 32 && !shared_gate->is_fp8_block128;
+}
+
 // Optional synchronous FFN for a batch of already-borrowed SSD experts.
 // Declined permits CPU execution. Failed aborts the forward after device work drains.
 enum class HostFfnResult { Declined, Complete, Failed };

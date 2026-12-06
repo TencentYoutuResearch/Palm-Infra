@@ -142,6 +142,11 @@ enum class OpType : uint32_t {
     DSV4_INDEXER         = 161,
     DSV4_SPARSE_ATTN     = 162,
     DSV4_GROUPED_LINEAR  = 163,
+    ENGRAM_RESIDUAL      = 164,
+    ENGRAM_LOOKUP        = 165,
+    DSV41_COMPRESS_KV    = 166,
+    DSV41_INDEX          = 167,
+    DSV41_CANDIDATE_BUFFER = 168,
     SHORTCONV      = 140,
     RWKV7           = 150,
     RWKV_TOKEN_SHIFT = 151,
@@ -209,6 +214,11 @@ inline const char* op_type_name(OpType op) {
     case OpType::DSV4_INDEXER: return "DSV4_INDEXER";
     case OpType::DSV4_SPARSE_ATTN: return "DSV4_SPARSE_ATTN";
     case OpType::DSV4_GROUPED_LINEAR: return "DSV4_GROUPED_LINEAR";
+    case OpType::ENGRAM_RESIDUAL: return "ENGRAM_RESIDUAL";
+    case OpType::ENGRAM_LOOKUP: return "ENGRAM_LOOKUP";
+    case OpType::DSV41_COMPRESS_KV: return "DSV41_COMPRESS_KV";
+    case OpType::DSV41_INDEX: return "DSV41_INDEX";
+    case OpType::DSV41_CANDIDATE_BUFFER: return "DSV41_CANDIDATE_BUFFER";
     case OpType::SHORTCONV: return "SHORTCONV";
     case OpType::RWKV7: return "RWKV7";
     case OpType::RWKV_TOKEN_SHIFT: return "RWKV_TOKEN_SHIFT";

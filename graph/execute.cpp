@@ -356,8 +356,11 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
             node.op_type == OpType::ADD_RMS_NORM ||
             node.op_type == OpType::DSV4_COMPRESSOR ||
             node.op_type == OpType::DSV4_INDEXER ||
+            node.op_type == OpType::DSV41_COMPRESS_KV ||
+            node.op_type == OpType::DSV41_INDEX ||
             node.op_type == OpType::DSV4_SPARSE_ATTN ||
             node.op_type == OpType::PLE_LOOKUP ||
+            node.op_type == OpType::ENGRAM_LOOKUP ||
             node.op_type == OpType::PLE_DILATED_CONV) {
             if (!ctx.conservative_stateful_liveness) return;
             protected_stateful_nodes.push_back(node.id);
@@ -1028,7 +1031,13 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // (matmul, attention, MoE, norm, ...) without recording allocator and
         // liveness bookkeeping as fake compute work.
         const uint64_t trace_start = mollm_trace::now_ns();
-        if (static_cast<int>(i) != materialized_moe &&
+        if (node.op_type == OpType::DSV41_CANDIDATE_BUFFER) {
+            if (out.prec != Precision::RAW_U8 || !out.data ||
+                !ctx.backend->zero_tensor(out, out.nbytes())) {
+                ctx.execution_failed = true;
+                return;
+            }
+        } else if (static_cast<int>(i) != materialized_moe &&
             !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_mul && !defer_mul_activation && !defer_inject && !defer_moe) {
             bool delegated = false;
             const int32_t partner=matmul_pair_enabled?ctx.matmul_pair_consumers[i]:-1;
@@ -1212,7 +1221,12 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // Raw dumps additionally cover INT32 nodes, because the DSA indexer's
         // output is exactly what a selection mismatch would show up in.
         static const char* raw_dump_dir = getenv("MOLLM_DUMP_TENSORS");
-        if (raw_dump_dir && *raw_dump_dir && out.data &&
+        static const char* raw_dump_op = getenv("MOLLM_DUMP_TENSOR_OP");
+        static const bool raw_dump_device_fp32 =
+            getenv("MOLLM_DUMP_TENSOR_DEVICE_F32") != nullptr;
+        const bool matches_dump_op = !raw_dump_op ||
+            std::strcmp(raw_dump_op, op_type_name(node.op_type)) == 0;
+        if (raw_dump_dir && *raw_dump_dir && matches_dump_op && out.data &&
             (out.prec == Precision::FP32 || out.prec == Precision::INT32)) {
             char rpath[1024];
             snprintf(rpath, sizeof(rpath), "%s/raw_%03u_op_%d.%s",
@@ -1221,8 +1235,14 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             if (FILE* rfp = fopen(rpath, "wb")) {
                 const void* src = out.data;
                 std::vector<int32_t> host_i32;
+                std::vector<float> host_fp32;
                 if (device_resident) {
-                    if (out.prec == Precision::INT32) {
+                    if (out.prec == Precision::FP32 &&
+                        (raw_dump_op || raw_dump_device_fp32) && out.is_contiguous()) {
+                        host_fp32.resize(static_cast<size_t>(out.nelements()));
+                        src = ctx.backend->copy_to_host(out, host_fp32.data(),
+                            host_fp32.size() * sizeof(float)) ? host_fp32.data() : nullptr;
+                    } else if (out.prec == Precision::INT32) {
                         host_i32.resize(
                             static_cast<size_t>(out.nelements()));
                         ctx.backend->copy_to_host(

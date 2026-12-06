@@ -58,6 +58,8 @@ public:
     // contiguous for the CPU Q8-dot GEMV kernel.
     static constexpr uint32_t FLAG_NVFP4_Q8_PAIR = 1u << 5;
 
+    static constexpr uint32_t FLAG_FP8_BLOCK32 = 1u << 6;
+
     struct Header {
         uint32_t magic;
         uint32_t flags;

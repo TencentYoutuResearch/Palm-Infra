@@ -544,6 +544,29 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
         return false;
     }
 
+    // Older V4.1 packages declared the candidate mask as persistent
+    // input storage sized for the build-time prefill. All its readers
+    // are in the same forward pass as the producer.
+    for (const auto& node : g.nodes) {
+        if (node.op_type != OpType::DSV41_INDEX ||
+            graph_params::get_i32(node.params, 4, 0) != 1)
+            continue;
+        if (node.inputs.size() < 7 || node.inputs[4] >= g.nodes.size())
+            return false;
+        auto& workspace = g.nodes[node.inputs[4]];
+        if (workspace.op_type == OpType::DSV41_CANDIDATE_BUFFER)
+            continue;
+        if (workspace.op_type != OpType::INPUT || workspace.out_prec != Precision::RAW_U8 ||
+            workspace.params.str.empty() ||
+            parse_persistent_input(workspace.params.str[0]).kind != PersistentInputKind::AUX_STATE)
+            return false;
+        workspace.op_type = OpType::DSV41_CANDIDATE_BUFFER;
+        workspace.params = {};
+        workspace.dim_expr[1] = {DIM_SEQ, 0};
+        g.graph_inputs.erase(std::remove(g.graph_inputs.begin(), g.graph_inputs.end(), workspace.id),
+                             g.graph_inputs.end());
+    }
+
     // Repair legacy Hy4 graph conventions in memory, without rewriting the
     // weight package: GGUF rotary pairing and the shared-expert clamp.
     const auto architecture = package_metadata_.find("architecture");
@@ -735,6 +758,21 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 accelerator_backend_->wrap_weight_int4(
                     t, is_aggregate_expert);
             }
+        };
+
+        bool accelerator_fp8 = false;
+        auto prepare_layouts = [&](const std::string& key, const void* data, bool lookup) {
+            const bool grouped = native_fp8_weight_nodes.count(node.id) != 0;
+            if (t.prec == Precision::FP8_E4M3 && accelerator_backend_ &&
+                exec_ctx.backend == accelerator_backend_.get() &&
+                !accelerator_backend_->prepare_fp8_weight(t, grouped, accelerator_fp8))
+                return false;
+            if (build_cpu_weight_sidecars && !accelerator_fp8) {
+                host_prepare_matmul_weight(t, key, data, packed_weights_, prepared_weights_,
+                                           !lookup, !grouped);
+                if (grouped) host_prepare_fp8_bf16_fp16_weight(t, key, data, packed_weights_);
+            }
+            return true;
         };
 
         if (wref == "__qsa_frequency__") {
@@ -946,15 +984,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 // Resident accelerators consume package-native weights or
                 // their own prepared layouts. Avoid duplicating CPU sidecars
                 // unless the selected backend still needs reference fallback.
-                if (build_cpu_weight_sidecars) {
-                    host_prepare_matmul_weight(
-                        t, wref, data, packed_weights_, prepared_weights_,
-                        !lookup_table,
-                        native_fp8_weight_nodes.count(node.id) == 0);
-                    if (native_fp8_weight_nodes.count(node.id) != 0)
-                        host_prepare_fp8_bf16_fp16_weight(
-                            t, wref, data, packed_weights_);
-                }
+                if (!prepare_layouts(wref, data, lookup_table)) return false;
                 // Sidecar-backed weights no longer need their original pages.
                 // Native GGUF expert blocks stay pageable. The optional dense
                 // pinning mode keeps only the always-used GGUF blocks resident.
@@ -977,7 +1007,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 const bool pageable_lookup =
                     expert_cache_ && lookup_table &&
                     !cfg_.pin_gguf_dense_weights;
-                if (complete_cpu_sidecar || gguf_source_to_skip ||
+                if (accelerator_fp8 || complete_cpu_sidecar || gguf_source_to_skip ||
                     pageable_lookup) {
                     mmap_weight_exclusion_ranges_.push_back(
                         {pit->second.first, pit->second.second});
@@ -985,9 +1015,8 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 // PLE is a 47+ GiB random-access embedding table. Keep its
                 // package mapping available for lookup, but do not fault and
                 // mlock every page during dense-weight warmup.
-                if (wref.find(
-                        "ple_embedding_ngram_embedding_weight") !=
-                    std::string::npos) {
+                if (wref.find("ple_embedding_ngram_embedding_weight") != std::string::npos ||
+                    wref.compare(0, sizeof("./engram_table_") - 1, "./engram_table_") == 0) {
                     mmap_weight_exclusion_ranges_.push_back(
                         {pit->second.first, pit->second.second});
                 }
@@ -1039,15 +1068,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
             node.params.str[0].find("embed_tokens") != std::string::npos ||
             node.params.str[0].find("vision_pos_embed.weights") !=
                 std::string::npos;
-        if (build_cpu_weight_sidecars) {
-            host_prepare_matmul_weight(
-                t, wpath, t.data, packed_weights_, prepared_weights_,
-                !lookup_table,
-                native_fp8_weight_nodes.count(node.id) == 0);
-            if (native_fp8_weight_nodes.count(node.id) != 0)
-                host_prepare_fp8_bf16_fp16_weight(
-                    t, wpath, t.data, packed_weights_);
-        }
+        if (!prepare_layouts(wpath, t.data, lookup_table)) return false;
         finalize_accelerator_weight();
     }
 

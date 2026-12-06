@@ -354,13 +354,13 @@ void quantize_a_fp8_q8_blocks(const float* A, int M, int K, int lda,
 }
 
 void quantize_a_fp8_dequant(const float* A, int M, int K, int lda,
-                            std::vector<float>& output) {
+                            std::vector<float>& output, int block_size) {
     output.resize(static_cast<size_t>(M) * K);
     for (int m = 0; m < M; ++m) {
         const float* input = A + static_cast<size_t>(m) * lda;
         float* destination = output.data() + static_cast<size_t>(m) * K;
-        for (int begin = 0; begin < K; begin += kFp8ActivationBlock) {
-            const int end = std::min(begin + kFp8ActivationBlock, K);
+        for (int begin = 0; begin < K; begin += block_size) {
+            const int end = std::min(begin + block_size, K);
             const float scale =
                 fp8_ue8m0_scale(input + begin, end - begin);
             for (int k = begin; k < end; ++k) {

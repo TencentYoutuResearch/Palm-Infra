@@ -685,6 +685,16 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
     const Tensor* shared_expert_gate =
         has_shared_expert && shared_expert_has_gate ? inputs[7] : nullptr;
 
+    const bool group32_mxfp4 = experts_gate_up.prec == Precision::MXFP4 &&
+        uses_group32_expert_activations(shared_gate);
+    const auto project_expert = [&](const Tensor& input, const Tensor& weight,
+                                    Tensor& result) {
+        if (group32_mxfp4)
+            kernel_matmul_mxfp4_fp8_activation(input, weight, result, thread_pool, 32);
+        else
+            kernel_matmul_fp32(input, weight, result, thread_pool);
+    };
+
     assert(hidden.prec == Precision::FP32);
     const int seq_len = (int)hidden.shape[1];
     const int ldx = (int)(hidden.stride[1] / sizeof(float));
@@ -936,19 +946,18 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         {
             mollm_trace::ScopedEvent trace_batch(
                 "compute", "moe.routed_gate_up_batch", batch_trace_args);
-            if (!kernel_matmul_int4_gemv_batch(
-                    gate_inputs, gate_up_weights, gate_outputs, thread_pool) &&
-                !kernel_matmul_mxfp4_gemv_batch(
-                    gate_inputs, gate_up_weights, gate_outputs, thread_pool) &&
-                !kernel_matmul_nvfp4_gemv_batch(
-                    gate_inputs, gate_up_weights, gate_outputs, thread_pool) &&
-                !kernel_matmul_gguf_k_gemv_batch(
-                    gate_inputs, gate_up_weights, gate_outputs, thread_pool)) {
-                for (size_t i = 0; i < batch; ++i) {
-                    kernel_matmul_fp32(
-                        gate_inputs[i], gate_up_weights[i], gate_outputs[i],
-                        thread_pool);
-                }
+            const bool batched = !group32_mxfp4 &&
+                (kernel_matmul_int4_gemv_batch(
+                     gate_inputs, gate_up_weights, gate_outputs, thread_pool) ||
+                 kernel_matmul_mxfp4_gemv_batch(
+                     gate_inputs, gate_up_weights, gate_outputs, thread_pool) ||
+                 kernel_matmul_nvfp4_gemv_batch(
+                     gate_inputs, gate_up_weights, gate_outputs, thread_pool) ||
+                 kernel_matmul_gguf_k_gemv_batch(
+                     gate_inputs, gate_up_weights, gate_outputs, thread_pool));
+            if (!batched) {
+                for (size_t i = 0; i < batch; ++i)
+                    project_expert(gate_inputs[i], gate_up_weights[i], gate_outputs[i]);
             }
             for (size_t i = 0; i < batch; ++i) {
                 float* gate_up = batch_gate_up_out.data() +
@@ -1000,19 +1009,18 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         {
             mollm_trace::ScopedEvent trace_batch(
                 "compute", "moe.routed_down_batch", batch_trace_args);
-            if (!kernel_matmul_int4_gemv_batch(
-                    down_inputs, down_weights, down_outputs, thread_pool) &&
-                !kernel_matmul_mxfp4_gemv_batch(
-                    down_inputs, down_weights, down_outputs, thread_pool) &&
-                !kernel_matmul_nvfp4_gemv_batch(
-                    down_inputs, down_weights, down_outputs, thread_pool) &&
-                !kernel_matmul_gguf_k_gemv_batch(
-                    down_inputs, down_weights, down_outputs, thread_pool)) {
-                for (size_t i = 0; i < batch; ++i) {
-                    kernel_matmul_fp32(
-                        down_inputs[i], down_weights[i], down_outputs[i],
-                        thread_pool);
-                }
+            const bool batched = !group32_mxfp4 &&
+                (kernel_matmul_int4_gemv_batch(
+                     down_inputs, down_weights, down_outputs, thread_pool) ||
+                 kernel_matmul_mxfp4_gemv_batch(
+                     down_inputs, down_weights, down_outputs, thread_pool) ||
+                 kernel_matmul_nvfp4_gemv_batch(
+                     down_inputs, down_weights, down_outputs, thread_pool) ||
+                 kernel_matmul_gguf_k_gemv_batch(
+                     down_inputs, down_weights, down_outputs, thread_pool));
+            if (!batched) {
+                for (size_t i = 0; i < batch; ++i)
+                    project_expert(down_inputs[i], down_weights[i], down_outputs[i]);
             }
         }
         if (profile)
@@ -1188,7 +1196,7 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                 Tensor expert_x_t = make_fp32_tensor(expert_x.data(), hidden_size, count);
                 Tensor gate_up_t = make_fp32_tensor(gate_up_out.data(), 2 * intermediate_size, count);
                 if (profile) stage_start = moe_profile_now();
-                kernel_matmul_fp32(expert_x_t, gate_up_b, gate_up_t, thread_pool);
+                project_expert(expert_x_t, gate_up_b, gate_up_t);
                 if (use_bf16_activations) {
                     mollm_round_to_bf16(
                         gate_up_out.data(),
@@ -1220,7 +1228,7 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                 Tensor inter_t = make_fp32_tensor(routed_inter.data(), intermediate_size, count);
                 Tensor down_t = make_fp32_tensor(down_out.data(), hidden_size, count);
                 if (profile) stage_start = moe_profile_now();
-                kernel_matmul_fp32(inter_t, down_b, down_t, thread_pool);
+                project_expert(inter_t, down_b, down_t);
                 if (use_bf16_activations) {
                     mollm_round_to_bf16(
                         down_out.data(),

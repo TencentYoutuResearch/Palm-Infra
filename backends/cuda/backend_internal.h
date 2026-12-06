@@ -20,7 +20,7 @@
 #include "kernels/cuda/elementwise.h"
 #include "kernels/cuda/matmul.h"
 #include "kernels/cuda/moe.h"
-#include "runtime/expert_provider.h"
+#include "runtime/host_moe_ffn.h"
 
 #include <algorithm>
 #include <array>
@@ -32,7 +32,32 @@
 #include <unordered_set>
 #include <vector>
 
-struct CudaBackend::Impl {
+struct CudaBackend::Impl : HostMoeFfn {
+    bool prefers_native_experts() const override { return true; }
+    HostFfnResult run_shared_bf16(const Tensor&, const Tensor&, const Tensor&,
+                                  const Tensor&, float, Tensor&) override;
+    HostFfnResult run_expert_rows(const ExpertLease&, const float*, int, int, int,
+                                  float, const float*, float*) override;
+    HostFfnResult run_ready_batch(ExpertProvider&, const std::vector<ExpertLease>& leases,
+                                  const float* input, int hidden, int intermediate,
+                                  float limit, const float* down_input_weights,
+                                  float* output, ThreadPool*) override;
+    uint64_t mxfp4_ffn_batches = 0, mxfp4_ffn_experts = 0;
+    bool mxfp4_group32_activations = false;
+    struct Fp8Weight {
+        const uint8_t* source_scales;
+        int rows, inner;
+        bool grouped, host_half;
+        uint8_t* data;
+        size_t code_bytes, scale_bytes;
+        uint8_t* scales() const { return data + code_bytes; }
+    };
+    std::unordered_multimap<const void*, Fp8Weight> fp8_weights;
+    const Fp8Weight* find_fp8(const Tensor&, bool grouped) const;
+    bool stage_fp8(const Fp8Weight&, Tensor&, std::vector<uint64_t>&);
+    bool can_run_shared_fp8(const Tensor&, const Tensor&, const Tensor&, const Tensor&) const;
+    std::vector<std::vector<uint64_t>> fp8_host_staging;
+    size_t fp8_q8_bytes = 0, fp8_grouped_bytes = 0, fp8_host_stage_peak = 0;
     // Declared first: member initializers below read it.
     const mollm_cuda::RuntimeOptions options = mollm_cuda::read_runtime_options();
     enum class WeightLayout : uint8_t {
@@ -858,6 +883,13 @@ struct CudaBackend::Impl {
             std::fprintf(stderr, "\nCudaBackend MoE graphs: builds=%llu hits=%llu\n",
                 static_cast<unsigned long long>(moe_graph_builds),
                 static_cast<unsigned long long>(moe_graph_hits));
+            if (!fp8_weights.empty())
+                std::fprintf(stderr, "CudaBackend FP8 placement: weights=%zu q8_bytes=%zu grouped_bytes=%zu peak_host_stage_bytes=%zu\n",
+                             fp8_weights.size(), fp8_q8_bytes, fp8_grouped_bytes, fp8_host_stage_peak);
+            if (mxfp4_ffn_batches)
+                std::fprintf(stderr, "CudaBackend routed MXFP4 FFN: batches=%llu experts=%llu\n",
+                             static_cast<unsigned long long>(mxfp4_ffn_batches),
+                             static_cast<unsigned long long>(mxfp4_ffn_experts));
             std::fprintf(stderr, "\nCudaBackend operator coverage:\n");
             for (const auto& entry : native_ops)
                 std::fprintf(stderr, "  native   %-24s %llu\n",

@@ -1,3 +1,4 @@
+#include "kernels/cuda/bf16.cuh"
 #include "kernels/cuda/elementwise.h"
 #include "kernels/cuda/reduction.cuh"
 
@@ -12,13 +13,8 @@
 #include <cstring>
 
 namespace {
+using mollm_cuda::detail::round_bf16;
 
-__device__ float round_bf16(float value) {
-    uint32_t bits = __float_as_uint(value);
-    if ((bits & 0x7f800000u) != 0x7f800000u)
-        bits += 0x7fffu + ((bits >> 16) & 1u);
-    return __uint_as_float(bits & 0xffff0000u);
-}
 
 __global__ void round_to_bf16_cuda(float* values, size_t count) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x +
@@ -481,12 +477,12 @@ __global__ void argmax_stage2_cuda(
 
 __global__ void rms_norm_cuda(const float* input, const float* weight,
                               float* output, int width, int rows,
-                              float epsilon) {
+                              float epsilon, size_t input_stride) {
     const int row = blockIdx.x;
     if (row >= rows)
         return;
     float sum = 0.0f;
-    const float* source = input + static_cast<size_t>(row) * width;
+    const float* source = input + static_cast<size_t>(row) * input_stride;
     for (int column = threadIdx.x; column < width; column += blockDim.x) {
         const float value = source[column];
         sum += value * value;
@@ -721,10 +717,10 @@ void launch_swiglu(const float* input, float* output, size_t output_count,
 }
 
 void launch_rms_norm(const float* input, const float* weight, float* output,
-                     int width, int rows, float epsilon) {
+                     int width, int rows, float epsilon, size_t input_stride) {
     constexpr int threads = 256;
     rms_norm_cuda<<<rows, threads>>>(
-        input, weight, output, width, rows, epsilon);
+        input, weight, output, width, rows, epsilon, input_stride ? input_stride : size_t(width));
 }
 
 void launch_group_rms_norm(const float* input, const float* weight,

@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 
 #include "backends/cuda/backend_internal.h"
+#include "backends/cpu/moe_ops.h"
 #include "backends/cuda/prefill_batch_policy.h"
 #include "core/cache_layout.h"
 #include "graph/graph.h"
@@ -1343,6 +1344,17 @@ void CudaBackend::dispatch(const GraphNode& node,
         }
     }
 
+    if (((node.op_type == OpType::MATMUL || node.op_type == OpType::DSV4_GROUPED_LINEAR) &&
+         try_fp8_decode_projection(node, inputs, output)) ||
+        ((node.op_type == OpType::HC_PRE || node.op_type == OpType::HC_POST || node.op_type == OpType::HC_HEAD) && try_hc_decode(node, inputs, output)) ||
+        (node.op_type == OpType::ENGRAM_RESIDUAL && try_engram_inject(node, inputs, output)) ||
+        (node.op_type == OpType::DSV4_INDEXER && try_indexer_decode(node, inputs, output)) ||
+        (node.op_type == OpType::DSV4_COMPRESSOR && try_compressor_decode(node, inputs, output)) ||
+        (node.op_type == OpType::DSV4_SPARSE_ATTN && try_dsv4_sparse_decode(node, inputs, output))) {
+        if (!impl_->failed) record_native();
+        return;
+    }
+
     const auto* matmul_weight =
         inputs.size() >= 2 && inputs[1] ? impl_->find_weight(*inputs[1])
                                         : nullptr;
@@ -1943,7 +1955,12 @@ void CudaBackend::dispatch(const GraphNode& node,
     }
 
     if (node.op_type == OpType::RMS_NORM && inputs.size() >= 2 &&
-        inputs[0] && inputs[1] && output && fp32_contiguous(*inputs[0]) &&
+        inputs[0] && inputs[1] && output && inputs[0]->prec == Precision::FP32 &&
+        (fp32_contiguous(*inputs[0]) ||
+         (inputs[0]->shape[2] == 1 && inputs[0]->shape[3] == 1 &&
+          inputs[0]->stride[0] == sizeof(float) && inputs[0]->stride[1] % sizeof(float) == 0 &&
+          inputs[0]->stride[1] / sizeof(float) >= size_t(inputs[0]->shape[0]))) &&
+        same_shape(*inputs[0], *output) && inputs[1]->nelements() == inputs[0]->shape[0] &&
         fp32_contiguous(*inputs[1]) && fp32_contiguous(*output)) {
         const float* source = device_pointer_const<float>(*inputs[0]);
         const float* weight = device_pointer_const<float>(*inputs[1]);
@@ -1951,10 +1968,18 @@ void CudaBackend::dispatch(const GraphNode& node,
         const int width = static_cast<int>(inputs[0]->shape[0]);
         const int rows = width > 0
             ? static_cast<int>(inputs[0]->nelements() / width) : 0;
-        if (source && weight && destination && rows > 0) {
+        // A packed output may share an arena with a strided view. Only
+        // disjoint ranges can be compacted by independently running row blocks.
+        const auto src = reinterpret_cast<uintptr_t>(source);
+        const auto dst = reinterpret_cast<uintptr_t>(destination);
+        const bool independent = fp32_contiguous(*inputs[0]) ||
+            (src <= dst ? dst - src >= inputs[0]->view_span_bytes()
+                        : src - dst >= output->view_span_bytes());
+        if (source && weight && destination && rows > 0 && independent) {
             mollm_cuda::launch_rms_norm(
                 source, weight, destination, width, rows,
-                graph_params::get_f32(node.params, 0, 1e-6f));
+                graph_params::get_f32(node.params, 0, 1e-6f),
+                inputs[0]->shape[1] > 1 ? inputs[0]->stride[1] / sizeof(float) : width);
             if (!mollm_cuda::report_cuda(cudaGetLastError(), "rms_norm_cuda")) {
                 impl_->failed = true;
                 return;
@@ -2171,6 +2196,18 @@ void CudaBackend::dispatch(const GraphNode& node,
     synchronize_for_host_read();
     if (impl_->failed)
         return;
+    const bool mxfp4_offload = node.op_type == OpType::MOE &&
+        !impl_->options.disable_mxfp4_ffn && impl_->coherent_host_weights &&
+        inputs.size() >= 4 &&
+        inputs[0] && inputs[0]->shape[1] > 0 &&
+        inputs[2] && inputs[2]->prec == Precision::MXFP4 &&
+        inputs[2]->expert_source && inputs[3] &&
+        inputs[3]->prec == Precision::MXFP4 && inputs[3]->expert_source;
+    const bool shared_on_device = mxfp4_offload && inputs.size() >= 7 &&
+        graph_params::get_i32(node.params, 7, 1) && !graph_params::get_i32(node.params, 10, 1) &&
+        inputs[4] && inputs[5] && inputs[6] &&
+        impl_->can_run_shared_fp8(*inputs[0], *inputs[4], *inputs[5], *inputs[6]);
+    size_t fp8_staged = 0;
     std::vector<Tensor> host_tensors;
     std::vector<const Tensor*> host_inputs;
     std::vector<std::vector<uint64_t>> host_storage;
@@ -2209,9 +2246,24 @@ void CudaBackend::dispatch(const GraphNode& node,
             impl_->failed = true;
             return;
         }
+        if (host.prec == Precision::FP8_E4M3 && !(shared_on_device && input_index >= 4 && input_index <= 6)) {
+            const bool grouped = node.op_type == OpType::DSV4_GROUPED_LINEAR && input_index == 1;
+            if (const auto* w = impl_->find_fp8(*input, grouped)) {
+                if (fp8_staged == impl_->fp8_host_staging.size()) impl_->fp8_host_staging.emplace_back();
+                if (!impl_->stage_fp8(*w, host, impl_->fp8_host_staging[fp8_staged++])) {
+                    impl_->failed = true;
+                    return;
+                }
+            }
+        }
         host.device.buffer = nullptr;
         host.device.offset = 0;
         host_inputs.push_back(&host);
+    }
+    if (fp8_staged) {
+        size_t bytes = 0;
+        for (const auto& buffer : impl_->fp8_host_staging) bytes += buffer.capacity() * sizeof(uint64_t);
+        impl_->fp8_host_stage_peak = std::max(bytes, impl_->fp8_host_stage_peak);
     }
     if (!output || !output->device.buffer) {
         impl_->failed = true;
@@ -2262,7 +2314,18 @@ void CudaBackend::dispatch(const GraphNode& node,
     // operators within one device graph. Their contents have a new lifetime.
     impl_->cpu.begin_execution();
     impl_->cpu.clear_dispatch_error();
-    impl_->cpu.dispatch(node, host_inputs, &host_output, thread_pool);
+    if (mxfp4_offload) {
+        impl_->mxfp4_group32_activations = inputs.size() >= 7 &&
+            uses_group32_expert_activations(inputs[4]);
+        const bool computed = dispatch_cpu_moe(node, host_inputs, &host_output, thread_pool, impl_.get());
+        impl_->mxfp4_group32_activations = false;
+        if (!computed) {
+            impl_->failed = true;
+            return;
+        }
+    } else {
+        impl_->cpu.dispatch(node, host_inputs, &host_output, thread_pool);
+    }
     if (impl_->cpu.dispatch_failed()) {
         impl_->failed = true;
         return;
@@ -2272,7 +2335,8 @@ void CudaBackend::dispatch(const GraphNode& node,
     // operators cannot silently lose in-place updates.
     for (size_t input_index = 0; input_index < inputs.size(); ++input_index) {
         const int storage_index = staged_storage[input_index];
-        if (storage_index < 0)
+        // The paged MXFP4 executor only writes host_output and provider metadata.
+        if (mxfp4_offload || storage_index < 0)
             continue;
         Tensor& input = *const_cast<Tensor*>(inputs[input_index]);
         const size_t bytes = input.view_span_bytes();

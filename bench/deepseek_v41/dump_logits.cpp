@@ -1,0 +1,59 @@
+#include "engine/engine.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <string_view>
+#include <vector>
+
+int main(int argc, char** argv) {
+    if (argc != 6) {
+        std::cerr << "usage: dump_v41_logits PACKAGE cpu|cuda TOKENS.txt PREFILL_COUNT OUTPUT.f32\n";
+        return 1;
+    }
+    std::ifstream input(argv[3]);
+    std::vector<int> tokens;
+    for (int id; input >> id;) tokens.push_back(id);
+    const int prefill = std::stoi(argv[4]);
+    const std::string_view device = argv[2];
+    if (!input.eof() || prefill <= 0 || size_t(prefill) > tokens.size() ||
+        (device != "cpu" && device != "cuda") ||
+        std::any_of(tokens.begin(), tokens.end(), [](int id) { return id < 0 || id >= 129280; }))
+        return 1;
+
+    EngineConfig cfg;
+    cfg.package_path = argv[1];
+    cfg.device = device == "cuda" ? Device::CUDA : Device::CPU;
+    cfg.expert_cache_bytes = size_t(32) << 30;
+    cfg.n_ctx = 1024;
+    cfg.num_threads = 16;
+    cfg.weight_loading = WeightLoadingMode::MMAP;
+    cfg.expert_cache_cross_layer_prefetch = false;
+    cfg.lock_dense_weights = false;
+    cfg.mtp_draft_tokens = 0;
+    LLMEngine engine;
+    if (!engine.load(cfg)) return 1;
+    std::ofstream output(argv[5], std::ios::binary);
+    auto forward = [&](const Tensor& hidden, size_t position, auto start) {
+        if (!hidden.data) return false;
+        auto logits = engine.run_lmhead_raw(hidden, static_cast<int>(hidden.shape[1]));
+        if (logits.size() != 129280 ||
+            std::any_of(logits.begin(), logits.end(), [](float value) { return !std::isfinite(value); }))
+            return false;
+        output.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+        std::cout << "position=" << position << " top1="
+                  << (std::max_element(logits.begin(), logits.end()) - logits.begin())
+                  << " ms=" << ms.count() << '\n' << std::flush;
+        return bool(output);
+    };
+    const auto start = std::chrono::steady_clock::now();
+    auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill));
+    if (!forward(hidden, prefill - 1, start)) return 1;
+    for (size_t position = prefill; position < tokens.size(); ++position) {
+        const auto begin = std::chrono::steady_clock::now();
+        if (!forward(engine.decode_hidden(tokens[position]), position, begin)) return 1;
+    }
+}
