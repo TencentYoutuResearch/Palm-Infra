@@ -1885,33 +1885,65 @@ remains at the accepted immutable-view implementation; its CI run 369 passed
 all eight jobs, including Linux sanitizers, CUDA compilation and macOS Metal.
 
 A subsequent phase probe on the c59db02 implementation preserves normal command
-boundaries and includes asynchronous graph chunks. Per127 fixed-input steps it
-records1905 graph command buffers (15/token), of which1651 are async prefixes,
-plus127 separate native backup command buffers. Each backup copies66158604
-logical bytes. Aggregate graph GPU intervals are2.088–2.369s and backup intervals
+boundaries and includes asynchronous graph chunks. Per 127 fixed-input steps it
+records 1905 graph command buffers (15/token), of which 1651 are async prefixes,
+plus 127 separate native backup command buffers. Each backup copies 66158604
+logical bytes. Aggregate graph GPU intervals are 2.088–2.369s and backup intervals
 .122–.220s; these can overlap and are not exclusive utilization or causal
-latency costs. Steady snapshot construction is about2ms, release8ms, proof10ms,
-capture encoding7ms and inclusive commit50ms. An earlier incomplete probe only
-counted254 sync-ended graph buffers; its aggregate graph timing/count is invalid
+latency costs. Steady snapshot construction is about 2 ms, release 8 ms, proof 10 ms,
+capture encoding 7 ms and inclusive commit 50 ms. An earlier incomplete probe only
+counted 254 sync-ended graph buffers; its aggregate graph timing/count is invalid
 and is not pooled. The initial resident process was stopped during loading by
-the512MiB system-swap-growth guard (545.31MiB sampled growth, disk still58.30GiB
+the 512 MiB system-swap-growth guard (545.31 MiB sampled growth, disk still 58.30 GiB
 free), so no new resident ratio is available. Artifacts:
 `bench-results/metal-phase-profile-c59/`.
 
 A diagnostic-only token-interleaved reference omits backups on selected measured
-zero-miss tokens, exits on failed trial instead of unsafe replay, and asserts127
-active ready transactions per pass. All24 sequences match with no timed I/O or
-replay. Median paired throughput is+2.31% (10/12 positive), CPU reduction6.18%
+zero-miss tokens, exits on failed trial instead of unsafe replay, and asserts 127
+active ready transactions per pass. All 24 sequences match with no timed I/O or
+replay. Median paired throughput is +2.31% (10/12 positive), CPU reduction 6.18%
 (12/12); this is a workload reference, not a safe replacement or mathematical
 bound. Production backup/rollback is unchanged. Artifacts:
 `bench-results/metal-backup-ceiling/`.
 
 A bounded standalone residency-set probe validates a possible next resource
-tracking approach:64 distinct indirect GPU reads match under API/GPU validation
-without per-pass useResources on those immutable buffers; all64 weak buffer
+tracking approach: 64 distinct indirect GPU reads match under API/GPU validation
+without per-pass useResources on those immutable buffers; all 64 weak buffer
 references expire on removal/commit before the caller pool drains. The separate
 16-buffer lifetime check also retains zero buffers. No cache/backend integration
 or performance benefit is claimed yet. Cache members must still follow ordinary
 allocation/eviction and writable resources need their existing synchronization.
 Source and logs: `bench-results/metal-residency-set-probe/`. This follows Apple's
 [residency-set sample](https://github.com/apple/game-porting-toolkit/blob/main/samples/StartingAGamePortWithMetal/08%20-%20MetalRendering/README.md).
+
+Two integrated residency-set variants were subsequently rejected. Both retain
+ordinary cache allocation/pin/eviction semantics, register native independent
+buffers and remove/commit on final owner release. Cached coverage only permits
+immutable ready bindings to omit per-pass useResources; older/unsupported and
+writable bindings keep explicit usage. Scoped command autorelease pools resolve
+GPU-validation-only retention of allocation versions. Both variants pass all
+109 tests and API/GPU validation of 50 cache cycles, flat allocation, and storage
+owners/allocators outliving the backend. No model raw-logit/forced-replay checks
+were run after performance rejection.
+
+Queue-wide attachment plus persistent residency request cuts CPU by 19.86% in
+12 token-interleaved complementary-position pairs, but throughput is +0.89%
+(8/12 positive). Eight independent processes with the entire set disabled/enabled
+at construction show CPU -19.93%, throughput ratio 97.05%, block ratios 99.61%
+and 96.64%. The command-buffer-only variant cuts CPU by 19.14% in the same mixed
+protocol, but throughput is -0.04% (6/12 positive); independent-process CPU drops
+21.78%, throughput ratio 97.52%, blocks 102.63% and 98.08%, with substantial clock
+variation. All measured outputs match, no timed misses/transfers/replays, and
+runtime counters prove 127 ready transactions and expected resource declarations
+per measured run. Neither variant establishes a reliable throughput improvement.
+The mixed queue comparison keeps registration active in both arms; the separate
+process controls disable the entire set to check the complete feature.
+
+Both new residency classes/paths, tests, CMake edits and command-pool changes
+were removed, and the production build restored to c59db02. Model monitoring
+shows zero swap growth and peak sampled footprint below 14320 MiB. Source
+snapshots, original failures, both protocols/controls, summaries, monitoring and
+hashes remain in `bench-results/metal-cache-residency/` (queue variant under
+`queue/`); temporary archives and objects were removed after terminal jobs.
+Next investigation targets the extra ready-guard GPU dispatch/barrier rather
+than adding more host resource-management machinery.
