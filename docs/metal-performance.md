@@ -1974,3 +1974,16 @@ returns to its baseline. This supports testing small aligned offsets within
 existing allocation slack without increasing driver-accounted size on this
 device, but establishes no cache-indexing or performance benefit. Probe source
 and watcher log: `bench-results/metal-allocation-layout/`.
+
+The follow-up allocator offset experiment was artifact-only and rejected.
+Independent storage cycles256-byte offsets within page slack, asserts unchanged
+allocatedSize, and moves CPU/device pointers together. Twelve randomized
+same-Engine generation pairs clear/warm the cache for each arm: throughput
+median -0.292% (5/12 positive), CPU time +3.664%. Large slow samples remain in
+the report; no causal regression claim is made from those outliers. All24
+128-token outputs match, no timed miss/transfer/replay, and every post-warm clear
+returns GPU allocation to3411230720 bytes. Watcher peak14298.46MiB, zero swap
+growth. No production changes or flags; archives/objects removed after terminal
+jobs. Sources, logs, branch checks and summary remain in
+`bench-results/metal-allocation-layout/`. Next hypothesis compares raw cached
+scale reduction with the validated resident scale path; no gain is assumed.
