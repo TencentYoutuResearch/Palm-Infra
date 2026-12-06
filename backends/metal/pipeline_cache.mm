@@ -13,6 +13,7 @@ struct MetalPipelineCache::Impl {
 
     id<MTLDevice> device = nil;
     id<MTLLibrary> library = nil;
+    std::unordered_map<std::string, std::unordered_map<NSUInteger,id<MTLArgumentEncoder>>> arguments;
     std::unordered_map<std::string, id<MTLComputePipelineState>> ordinary;
     std::unordered_map<std::string, id<MTLComputePipelineState>> specialized;
 };
@@ -23,9 +24,14 @@ MetalPipelineCache::MetalPipelineCache(void* device, void* library)
 MetalPipelineCache::~MetalPipelineCache() = default;
 
 id<MTLArgumentEncoder> MetalPipelineCache::argument_encoder(const char* name,NSUInteger index) {
+    auto& encoders=impl_->arguments[name];
+    auto found=encoders.find(index);
+    if(found!=encoders.end())return found->second;
     auto constants=[MTLFunctionConstantValues new];
     id<MTLFunction> function=[impl_->library newFunctionWithName:@(name) constantValues:constants error:nil];
-    return function?[function newArgumentEncoderWithBufferIndex:index]:nil;
+    id<MTLArgumentEncoder> encoder=function?[function newArgumentEncoderWithBufferIndex:index]:nil;
+    if(encoder)encoders.emplace(index,encoder);
+    return encoder;
 }
 
 id<MTLComputePipelineState> MetalPipelineCache::pipeline(const char* name) {

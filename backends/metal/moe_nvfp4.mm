@@ -13,6 +13,13 @@
 #include <cstdlib>
 #include <unordered_set>
 
+namespace {
+struct ArgumentBindingReset {
+    id<MTLArgumentEncoder> encoder;
+    ~ArgumentBindingReset(){[encoder setArgumentBuffer:nil offset:0];}
+};
+}
+
 struct MetalMoeOps::Nvfp4ExpertBatch {
     bool finish_leases=false;
     ~Nvfp4ExpertBatch(){if(finish_leases)for(auto& lease:leases)lease.finish_use();}
@@ -49,6 +56,7 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_ba
     layer->leases=std::move(leases);
     auto arguments=pipelines_->argument_encoder("matmul_selected_nvfp4_f32",0);
     if(!arguments)return {};
+    ArgumentBindingReset reset{arguments};
     std::unordered_set<void*> resource_handles;
     for(int projection=0;projection<2;++projection) {
         const size_t property_bytes=size_t(experts)*sizeof(uint32_t);
@@ -115,6 +123,7 @@ bool MetalMoeOps::prepare_nvfp4_reduce_scales(Nvfp4ExpertBatch& layer) {
     MetalCommandContext::ScheduleScope timing(commands_,"moe.prepare_reduce_scales");
     auto arguments=pipelines_->argument_encoder("nvfp4_selected_reduce_f16_scales_bf16",0);
     if(!arguments || layer.leases.empty())return false;
+    ArgumentBindingReset reset{arguments};
     const auto& first=layer.leases.front().down;
     const size_t count=size_t(first.shape[0])*(first.shape[1]/16);
     if(count>SIZE_MAX/sizeof(uint16_t)/layer.leases.size())return false;

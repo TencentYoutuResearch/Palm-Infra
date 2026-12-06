@@ -81,6 +81,32 @@ provider/lifetime tests and matched real-model64-token output;105/467-target
 decode loss CSVs remain byte-identical. Source,complete frozen pairs, hashes,
 all timing samples and protocol are in `bench-results/metal-demand-raw-reduce/`.
 
+## Reuse argument encoders instead of rebuilding reflection each layer
+
+MetalPipelineCache retains argument encoders by function name/buffer index.
+They are mutable, non-reentrant command-thread objects. A scope guard at both
+call sites clears the argument-buffer binding on success or early return, so
+cached encoders retain neither expert buffers nor descriptor tables. Kernels,
+expert leases, eviction policy and weights are unchanged.
+
+Fresh function+encoder creation measured56.8us per call; even with a cached
+function, creating an encoder cost47.6us. Reusing the encoder avoids that setup
+at each routed layer. A same-Engine12GiB-cache test uses an artifact-only
+creation/reuse control, with identical GPU pipelines and weight addresses:
+twelve random greedy128-token pairs measured **42.6327 → 47.7085 tok/s,
++11.90% median paired**, every pair positive (+9.62..+13.61%). Process CPU time
+fell **0.8814 → 0.5641s per127 decode steps**. All24 full sequences match and
+timed misses/reads are zero. No experimental control is shipped in production.
+Frozen CLI ABBA independently measured+11.59% paired amid rate drift.
+
+All108 tests pass. New tests verify reuse keys, independent function state,
+unchanged descriptor bytes across unbinding/rebinding, changed buffer offsets
+and weak-reference release. GPU Validation passes those lifecycle checks,
+extended ops and a matched64-token model;512MiB-cache smoke matches, and
+105/467-target decode loss CSVs are byte-identical. Full snapshots, hashes,
+raw timing and instrumented comparison sources are under
+`bench-results/metal-cached-argument-encoder/`.
+
 ## Fold scalar output scaling into pointwise activation fusion
 
 The generic executor can extend its existing MUL → SiLU/sigmoid fusion through

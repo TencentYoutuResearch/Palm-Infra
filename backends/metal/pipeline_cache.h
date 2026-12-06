@@ -16,6 +16,8 @@ public:
 
     id<MTLComputePipelineState> pipeline(const char* name);
     id<MTLComputePipelineState> gdn_conv_decode(bool cache_k128);
+    // Reused mutable encoder, for non-reentrant command-thread use. Callers
+    // must unbind its argument buffer on every exit path.
     id<MTLArgumentEncoder> argument_encoder(const char* name,NSUInteger buffer_index);
     id<MTLComputePipelineState> fa2(int dk, int dv, int nsg, int query_tile);
     id<MTLComputePipelineState> gemv2(int rows_per_group);
