@@ -24,8 +24,8 @@ struct Options {
     int n_ctx = 4096;
     int threads = default_worker_threads();
     WeightLoadingMode weight_loading = WeightLoadingMode::RESIDENT;
-    int ssd_cache_mb = 0;
-    int ssd_io_workers = 8;
+    int expert_cache_mb = 0;
+    int expert_io_workers = 8;
     std::string trace_path;
     std::string token_loss_path;
     std::string qsa_companion_dir;
@@ -74,8 +74,8 @@ void print_usage(const char* argv0) {
     std::printf("  --offload-ple         Resident experts/dense weights with pageable PLE tables\n");
     std::printf("  --cuda-prefill-reclaim  CUDA resident+PLE temporary reclamation; ctx<=4096, chunk<=1024, requires MOLLM_CUDA_HOST_HEADROOM_MB>=24576\n");
     std::printf("  --cuda-prefill-logical-batch  Experimental Qwen3.8 batching; requires reclaim, context independent of chunk<=2048\n");
-    std::printf("  --ssd-cache-mb <int>  CPU MoE SSD cache capacity\n");
-    std::printf("  --ssd-io-workers <int>  SSD I/O concurrency: AIO depth or pread workers (default: 8)\n");
+    std::printf("  --expert-cache-mb <int>  MoE expert cache capacity\n");
+    std::printf("  --expert-io-workers <int>  Expert read concurrency: queue depth or workers (default: 8)\n");
     std::printf("  --metal-ssd-full      Experimental full-Metal SSD decode\n");
     std::printf("  --trace <path.json>     Write Chrome Trace / Perfetto timing data\n");
     std::printf("  --dump-token-loss <path.csv>  Write position,target,CE rows\n");
@@ -161,16 +161,16 @@ bool parse_args(int argc, char** argv, Options& opts, std::string& error) {
             opts.cuda_prefill_reclaim = true;
         } else if (arg == "--cuda-prefill-logical-batch") {
             opts.cuda_prefill_logical_batch = true;
-        } else if (arg == "--ssd-cache-mb") {
-            if (!require_value("--ssd-cache-mb", value)) return false;
-            if (!parse_int(value, opts.ssd_cache_mb) || opts.ssd_cache_mb < 1) {
-                error = "invalid value for --ssd-cache-mb";
+        } else if (arg == "--expert-cache-mb") {
+            if (!require_value("--expert-cache-mb", value)) return false;
+            if (!parse_int(value, opts.expert_cache_mb) || opts.expert_cache_mb < 1) {
+                error = "invalid value for --expert-cache-mb";
                 return false;
             }
-        } else if (arg == "--ssd-io-workers") {
-            if (!require_value("--ssd-io-workers", value)) return false;
-            if (!parse_int(value, opts.ssd_io_workers) || opts.ssd_io_workers < 1) {
-                error = "invalid value for --ssd-io-workers";
+        } else if (arg == "--expert-io-workers") {
+            if (!require_value("--expert-io-workers", value)) return false;
+            if (!parse_int(value, opts.expert_io_workers) || opts.expert_io_workers < 1) {
+                error = "invalid value for --expert-io-workers";
                 return false;
             }
         } else if (arg == "--metal-ssd-full") {
@@ -236,7 +236,7 @@ bool parse_args(int argc, char** argv, Options& opts, std::string& error) {
     }
     if(opts.cuda_prefill_logical_batch&&
         (opts.device!=Device::CUDA||!opts.offload_ple||!opts.cuda_prefill_reclaim||
-         opts.weight_loading!=WeightLoadingMode::RESIDENT||opts.ssd_cache_mb||
+         opts.weight_loading!=WeightLoadingMode::RESIDENT||opts.expert_cache_mb||
          opts.n_ctx<1||opts.chunk_size>2048||opts.decode_after_prefill>2048)) {
         error="--cuda-prefill-logical-batch requires bounded CUDA resident+offload-PLE+reclaim, positive context, chunk/prefix<=2048";
         return false;
@@ -339,8 +339,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ppl: --cuda-prefill-reclaim requires chunk<=1024\n");
         return 1;
     }
-    cfg.moe_ssd_cache_bytes = static_cast<size_t>(opts.ssd_cache_mb) * 1024 * 1024;
-    cfg.moe_ssd_io_workers = opts.ssd_io_workers;
+    cfg.expert_cache_bytes = static_cast<size_t>(opts.expert_cache_mb) * 1024 * 1024;
+    cfg.expert_cache_io_workers = opts.expert_io_workers;
     cfg.metal_ssd_full = opts.metal_ssd_full;
     cfg.trace_path = opts.trace_path;
     cfg.device = opts.device;

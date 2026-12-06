@@ -48,8 +48,8 @@ bool project_residual(const MoeGatedResidualProjection& plan, const Tensor& inpu
 void schedule_moe_cross_layer_prefetch(
     const Tensor& activation, const MoePredictionTarget& target, Backend& backend) {
     if (!target.gate_up || !target.down) return;
-    const ExpertSource* gate = target.gate_up->moe_ssd_source;
-    const ExpertSource* down = target.down->moe_ssd_source;
+    const ExpertSource* gate = target.gate_up->expert_source;
+    const ExpertSource* down = target.down->expert_source;
     ExpertProvider* provider = common_provider(gate, down);
     const int64_t input_width = target.gated_residual ? target.gated_residual->gamma.shape[0]
                                                       : target.hidden_size;

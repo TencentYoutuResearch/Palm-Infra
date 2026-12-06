@@ -27,7 +27,7 @@ for ((preset_i=0;preset_i<${#preset_args[@]};++preset_i)); do
   preset_forward_args+=("$preset_arg")
   case "$preset_arg" in
     --help|-h) preset_help=1 ;;
-    --package|--qsa-companion|--n-ctx|--prompt|--prompt-file|--image|--image-max-pixels|--prompt-tokens|--max-new-tokens|--rope-dim|--rope-theta|--threads|--prefill-chunk-size|--device|--ssd-cache-mb|--ssd-io-workers|--ssd-shallow-cache-layers|--mtp-draft-tokens|--mtp-companion|--warmup|--repeat|--temperature|--top-k|--top-p|--min-p|--repeat-penalty|--repeat-last-n|--presence-penalty|--frequency-penalty|--seed|--output|--trace)
+    --package|--qsa-companion|--n-ctx|--prompt|--prompt-file|--image|--image-max-pixels|--prompt-tokens|--max-new-tokens|--rope-dim|--rope-theta|--threads|--prefill-chunk-size|--device|--expert-cache-mb|--expert-io-workers|--expert-shallow-cache-layers|--mtp-draft-tokens|--mtp-companion|--warmup|--repeat|--temperature|--top-k|--top-p|--min-p|--repeat-penalty|--repeat-last-n|--presence-penalty|--frequency-penalty|--seed|--output|--trace)
       # Consume option values, never reinterpret prompt/path text as flags.
       if (( preset_i+1<${#preset_args[@]} )); then
         ((preset_i+=1))

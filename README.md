@@ -252,7 +252,7 @@ python3 models/deepseek_v4.py \
 
 ./build_i8mm/mollm_chat \
     --package deepseek_v4_flash_native.mollm \
-    --ssd-cache-mb 10240 --ssd-io-workers 8 --threads 6
+    --expert-cache-mb 10240 --expert-io-workers 8 --threads 6
 ```
 
 Qwen3.8-Flash-Next conversion preserves the checkpoint's NVFP4 routed experts,
@@ -265,7 +265,7 @@ python3 models/converter.py \
 
 ./build_i8mm/mollm_chat \
     --package qwen38_flash_next_nvfp4.mollm \
-    --ssd-cache-mb 16384 --ssd-io-workers 8 --threads 4
+    --expert-cache-mb 16384 --expert-io-workers 8 --threads 4
 ```
 
 New packages use the `expert_pair_v2` layout. Each expert's gate/up, down, and

@@ -51,10 +51,10 @@ bool MetalMoeOps::dispatch_host(
     const float swiglu_limit = graph_params::get_f32(params, 1, 0.0f);
     const float shared_swiglu_limit = graph_params::get_f32(params, 2, swiglu_limit);
 
-    const auto* gate_source = dynamic_cast<const MoeSsdTensorSource*>(
-        inputs[2]->moe_ssd_source);
-    const auto* down_source = dynamic_cast<const MoeSsdTensorSource*>(
-        inputs[3]->moe_ssd_source);
+    const auto* gate_source = dynamic_cast<const MoeExpertTensorSource*>(
+        inputs[2]->expert_source);
+    const auto* down_source = dynamic_cast<const MoeExpertTensorSource*>(
+        inputs[3]->expert_source);
     const bool supported =
         ssd_cache_ && ssd_cache_->available() &&
         gate_source && down_source &&
@@ -84,7 +84,7 @@ bool MetalMoeOps::dispatch_host(
     // The host-MoE path bypasses MetalBackend::dispatch(), so learn its layer
     // metadata here. From the second decode token onward this makes the next
     // layer's router available before its exact gate executes.
-    ssd_moe_layers_[gate_source->spec.layer] = {
+    expert_cache_layers_[gate_source->spec.layer] = {
         &router,
         bias,
         gate_source,
@@ -154,11 +154,11 @@ bool MetalMoeOps::dispatch_host(
         "{\"layer\":" + std::to_string(gate_source->spec.layer) + "}",
         "good");
 
-    if (ssd_cross_layer_prefetch_) {
-        const auto next = ssd_moe_layers_.find(
+    if (expert_cross_layer_prefetch_) {
+        const auto next = expert_cache_layers_.find(
             gate_source->spec.layer + 1);
-        if (next != ssd_moe_layers_.end()) {
-            const SsdMoeLayerInfo& info = next->second;
+        if (next != expert_cache_layers_.end()) {
+            const ExpertCacheLayerInfo& info = next->second;
             if (info.router && info.gate_up && info.down &&
                 info.hidden == hidden_size && info.experts > 0 &&
                 info.top_k > 0 && info.top_k <= info.experts) {

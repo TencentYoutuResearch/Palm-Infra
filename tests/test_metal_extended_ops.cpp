@@ -411,12 +411,12 @@ int main(int argc,char** argv) {
         // unfused GPU path below, without changing CPU routing semantics here.
         const float route_scale=1.0f;
         auto transport=std::make_shared<MemoryWeights>();
-        MoeSsdTensorSpec gs;gs.weight_ref="gate";gs.layer=0;gs.num_experts=e;
+        MoeExpertTensorSpec gs;gs.weight_ref="gate";gs.layer=0;gs.num_experts=e;
         gs.rows=2*i;gs.cols=h;gs.precision=Precision::NVFP4;gs.group_size=16;gs.groups_per_row=h/16;
         gs.flags=packed?MappedFile::FLAG_NVFP4_Q8_PAIR:0;
         gs.data_bytes=gs.rows*h/2;gs.scales_bytes=gs.rows*(h/16)+gs.rows*4;
         gs.scales_offset=e*gs.data_bytes;
-        MoeSsdTensorSpec ds=gs;ds.weight_ref="down";ds.rows=h;ds.cols=i;
+        MoeExpertTensorSpec ds=gs;ds.weight_ref="down";ds.rows=h;ds.cols=i;
         ds.groups_per_row=i/16;
         ds.data_bytes=h*i/2;ds.scales_bytes=h*(i/16)+h*4;
         ds.data_offset=gs.scales_offset+e*gs.scales_bytes;
@@ -462,7 +462,7 @@ int main(int argc,char** argv) {
         for(int j=0;j<e*h;++j)router.ptr<__fp16>()[j]=__fp16(float(j%7)/32);
         Tensor gate=Tensor::create(Precision::NVFP4,MemoryType::EXTERNAL,e*2*i,h);
         Tensor down=Tensor::create(Precision::NVFP4,MemoryType::EXTERNAL,e*h,i);
-        gate.moe_ssd_source=gate_source;down.moe_ssd_source=down_source;
+        gate.expert_source=gate_source;down.expert_source=down_source;
         std::vector<float> reference(h*m);Tensor ref=host(reference,h,m);
         std::vector<const Tensor*> inputs{&x,&router,&gate,&down};
         Tensor sg=dev(b,Precision::FP16,i,h),su=dev(b,Precision::FP16,i,h);
@@ -811,7 +811,7 @@ int main(int argc,char** argv) {
         }
         check(kernel_qwen3_moe(ins,r,nullptr,h,e,top,i,i,0,true,shared),"CPU NVFP4 MoE reference");
         TestProvider provider(gate,down,h,i,e);
-        if(provider_backed){gate.moe_ssd_source=&provider.gate_source;down.moe_ssd_source=&provider.down_source;}
+        if(provider_backed){gate.expert_source=&provider.gate_source;down.expert_source=&provider.down_source;}
         b.set_operator_fallback_policy(OperatorFallbackPolicy::REQUIRE_NATIVE);
         run(b,OpType::MOE,ins,o,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{1,0,-1});
         check(close(o,ref,2e-3f),"NVFP4 MoE resident/provider, decode/prefill parity");

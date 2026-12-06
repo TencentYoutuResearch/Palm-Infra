@@ -342,8 +342,8 @@ static int test_delayed_provider_wait() {
     DelayedProvider provider(tensor(2 * I, H, 1, gate.data()),
                              tensor(H, I, 1, down.data()));
     gate_tensor.data = down_tensor.data = nullptr;
-    gate_tensor.moe_ssd_source = &provider.gate;
-    down_tensor.moe_ssd_source = &provider.down;
+    gate_tensor.expert_source = &provider.gate;
+    down_tensor.expert_source = &provider.down;
     // Missing, already ready, and failed I/O; every call must leave the pool usable.
     for (int mode = 0; mode < 3; ++mode) {
         provider.ready = mode == 1;
@@ -489,7 +489,7 @@ int main() {
     // The SSD route must be numerically identical to the ordinary aggregate
     // expert path. Write the same FP16 expert slices to a temporary package
     // stand-in, then leave the aggregate Tensor pointers intentionally null.
-    const char* ssd_path = "/tmp/mollm_test_moe_ssd_e2e.bin";
+    const char* ssd_path = "/tmp/mollm_test_expert_cache_e2e.bin";
     {
         std::ofstream file(ssd_path, std::ios::binary);
         file.write(reinterpret_cast<const char*>(experts_gate_up_h.data()),
@@ -497,7 +497,7 @@ int main() {
         file.write(reinterpret_cast<const char*>(experts_down_h.data()),
                    (std::streamsize)(experts_down_h.size() * sizeof(__fp16)));
     }
-    MoeSsdTensorSpec ssd_gu;
+    MoeExpertTensorSpec ssd_gu;
     ssd_gu.weight_ref = "./gate";
     ssd_gu.layer = 0;
     ssd_gu.num_experts = E;
@@ -506,7 +506,7 @@ int main() {
     ssd_gu.precision = Precision::FP16;
     ssd_gu.data_offset = 0;
     ssd_gu.data_bytes = (uint64_t)(2 * I * H * sizeof(__fp16));
-    MoeSsdTensorSpec ssd_down;
+    MoeExpertTensorSpec ssd_down;
     ssd_down.weight_ref = "./down";
     ssd_down.layer = 0;
     ssd_down.num_experts = E;
@@ -524,8 +524,8 @@ int main() {
     Tensor down_ssd = down_ht;
     gu_ssd.data = nullptr;
     down_ssd.data = nullptr;
-    gu_ssd.moe_ssd_source = ssd_cache.find_source("./gate");
-    down_ssd.moe_ssd_source = ssd_cache.find_source("./down");
+    gu_ssd.expert_source = ssd_cache.find_source("./gate");
+    down_ssd.expert_source = ssd_cache.find_source("./down");
     std::vector<float> out_ssd(H * M, 0.0f);
     Tensor out_ssd_t = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                                       H, M, 1, 1, out_ssd.data());

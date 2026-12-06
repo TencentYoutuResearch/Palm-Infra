@@ -52,7 +52,7 @@ struct MetalSsdExpertCache::Impl {
     }
 
     bool acquire(
-            const MoeSsdTensorSpec& gate, const MoeSsdTensorSpec& down,
+            const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down,
             const std::vector<int>& experts,
             std::vector<MetalSsdExpertCache::ExpertView>& views,
             bool speculative = false) {
@@ -375,7 +375,7 @@ bool MetalSsdExpertCache::available() const {
 }
 
 bool MetalSsdExpertCache::acquire(
-        const MoeSsdTensorSpec& gate, const MoeSsdTensorSpec& down,
+        const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down,
         const std::vector<int>& experts, std::vector<ExpertView>& views,
         bool speculative) {
     if (!impl_) {

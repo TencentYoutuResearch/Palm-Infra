@@ -53,9 +53,9 @@ enum class DeviceFallbackPolicy {
 };
 
 #if defined(__APPLE__)
-inline constexpr bool kDefaultLockMoeSsdCache = true;
+inline constexpr bool kDefaultLockExpertCache = true;
 #else
-inline constexpr bool kDefaultLockMoeSsdCache = false;
+inline constexpr bool kDefaultLockExpertCache = false;
 #endif
 
 struct EngineConfig {
@@ -85,29 +85,29 @@ struct EngineConfig {
     // Experimental CUDA/Qwen3.8 batching: configurable chunks<=2048,
     // independent context capacity. Long KV uses shape-eligible attention paths.
     bool cuda_prefill_logical_batch = false;
-    // Host-side MoE expert cache. A non-zero value enables SSD offload for
+    // MoE expert cache budget. A non-zero value enables demand loading for
     // packages carrying `moe_expert_storage` metadata.
-    size_t moe_ssd_cache_bytes = 0;
-    int moe_ssd_io_workers = 8;
+    size_t expert_cache_bytes = 0;
+    int expert_cache_io_workers = 8;
     // Optional expert source using the same absolute offsets as the local package.
     std::shared_ptr<mollm::RangeTransport> moe_expert_transport;
-    // Decode-only next-layer gate prefetch. Enabled with the shared SSD pool.
-    bool moe_ssd_cross_layer_prefetch = true;
-    // Number of early MoE layers to prioritize in the SSD expert cache.
+    // Decode-only next-layer gate prefetch. Enabled with the shared expert pool.
+    bool expert_cache_cross_layer_prefetch = true;
+    // Number of early MoE layers to prioritize in the expert cache.
     // Zero retains equal per-layer partitions.
-    int moe_ssd_shallow_cache_layers = 0;
+    int expert_cache_shallow_cache_layers = 0;
     // Shared capacity across all MoE layers. Disable to reproduce the legacy
     // equal-per-layer cache.
-    bool moe_ssd_global_cache = true;
-    // Wire dense mmap pages so expert traffic cannot evict them. Used by SSD
+    bool expert_cache_global_pool = true;
+    // Wire dense mmap pages so expert traffic cannot evict them. Used by expert
     // offload and by the explicit native-GGUF dense pinning option below.
     bool lock_dense_weights = true;
-    // Opt in to pinning native GGUF dense weights even without SSD expert
+    // Opt in to pinning native GGUF dense weights even without expert
     // offload. Routed expert tensors remain pageable.
     bool pin_gguf_dense_weights = false;
     // Expert buffers are anonymous memory. On macOS, wiring them prevents the
     // VM compressor from turning old cache hits into expensive decompressions.
-    bool lock_moe_ssd_cache = kDefaultLockMoeSsdCache;
+    bool lock_expert_cache = kDefaultLockExpertCache;
     // Experimental full-Metal decode for SSD-offloaded MoE packages. Expert
     // weights are loaded directly into Shared Metal buffers.
     bool metal_ssd_full = false;
@@ -151,7 +151,7 @@ struct EngineConfig {
     // transports that prefer active waiting (currently dual-QP RoCE).
     bool moe_expert_decode_poll = true;
     // Opt in to worker-only polling for the Linux direct-AIO queue during CUDA decode.
-    bool moe_ssd_io_decode_poll = false;
+    bool ssd_io_decode_poll = false;
 };
 
 struct VisionEmbedding {
@@ -298,7 +298,7 @@ public:
     /// Finish the scope before destroying the engine or loading another model.
     [[nodiscard]] ExpertDecodeScope scoped_expert_decode() {
         return ExpertDecodeScope(cfg_.device == Device::CUDA && cfg_.moe_expert_decode_poll
-                                ? moe_ssd_cache_.get() : nullptr);
+                                ? expert_cache_.get() : nullptr);
     }
 
     /// Park worker threads (drop idle CPU). Auto-resumes on next prefill/decode.
@@ -310,7 +310,7 @@ public:
     bool package_weights_mmap_backed() const {
         return package_weights_base_ != nullptr && !package_weights_resident_;
     }
-    bool moe_ssd_offload_enabled() const { return moe_ssd_cache_ != nullptr; }
+    bool expert_offload_enabled() const { return expert_cache_ != nullptr; }
     uint64_t host_matmul_dispatches() const {
         return host_matmul_backend_ ? host_matmul_backend_->completed_dispatches() : 0;
     }
@@ -318,11 +318,11 @@ public:
         return metal_host_moe_backend_
             ? metal_host_moe_backend_->completed_host_moe_batches() : 0;
     }
-    MoeExpertCache::Stats moe_ssd_stats() const {
-        return moe_ssd_cache_ ? moe_ssd_cache_->stats() : MoeExpertCache::Stats{};
+    MoeExpertCache::Stats expert_cache_stats() const {
+        return expert_cache_ ? expert_cache_->stats() : MoeExpertCache::Stats{};
     }
-    void reset_moe_ssd_stats() {
-        if (moe_ssd_cache_) moe_ssd_cache_->reset_stats();
+    void reset_expert_cache_stats() {
+        if (expert_cache_) expert_cache_->reset_stats();
     }
     /// Return raw logits. If all_positions=true, returns vocab_size*seq_len
     /// floats (seq_len blocks of vocab_size). Otherwise just the last position.
@@ -377,7 +377,7 @@ private:
         mmap_weight_exclusion_ranges_;
     std::vector<std::pair<void*, size_t>> locked_dense_ranges_;
     // Optional demand-paged storage for routed MoE experts.
-    std::unique_ptr<MoeExpertCache> moe_ssd_cache_;
+    std::unique_ptr<MoeExpertCache> expert_cache_;
     bool native_expert_provider_ = false;
     // Full package-level metadata JSON fields (model_name, architecture,
     // quantization, num_layers, hidden_size, num_heads, n_ctx, vocab_size,

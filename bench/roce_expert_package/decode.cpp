@@ -255,10 +255,10 @@ int main(int argc, char** argv) try {
     opts.device = std::string(argv[1]) == "cpu" ? Device::CPU : Device::CUDA;
     opts.num_threads = 8;
     opts.n_ctx = 32768;
-    opts.ssd_cache_mb = cache_mib;
+    opts.expert_cache_mb = cache_mib;
     opts.expert_decode_poll = std::getenv("MOLLM_ROCE_DISABLE_DECODE_POLL") == nullptr;
-    opts.ssd_io_workers = workers;
-    opts.ssd_cross_layer_prefetch = false;
+    opts.expert_io_workers = workers;
+    opts.expert_cross_layer_prefetch = false;
     opts.weight_loading = WeightLoadingMode::MMAP;
     auto cfg = make_engine_config(opts);
     cfg.moe_expert_transport = src;
@@ -287,7 +287,7 @@ int main(int argc, char** argv) try {
     {
         LLMEngine engine;
         require(engine.load(cfg), "load full engine");
-        const size_t pool_bytes = engine.moe_ssd_stats().slot_pool_bytes;
+        const size_t pool_bytes = engine.expert_cache_stats().slot_pool_bytes;
         require(src->pools == 1 && src->pool_bytes == pool_bytes, "range pool registration");
         require(pool_bytes > (size_t(cache_mib) << 20) - (2780160 + (mixed ? 8192 : 0)) &&
                 pool_bytes <= (size_t(cache_mib) << 20), "fixed pool capacity");
@@ -306,7 +306,7 @@ int main(int argc, char** argv) try {
             auto prompt = tokenizer.apply_chat({{"user", argc > 9 ? argv[9+input] : "Give me a short story"}}, opts.enable_thinking);
             for (int run = 0; run < repeat; ++run) {
                 const auto start = accounting->stats();
-                engine.reset_moe_ssd_stats();
+                engine.reset_expert_cache_stats();
                 mollm::TransportStats before_decode;
                 std::array<uint64_t, 2> before_paths{};
                 mollm::TransportStats before_disk, before_wire;
@@ -324,7 +324,7 @@ int main(int argc, char** argv) try {
                             queued_before = src->queued_reads.load();
                             overlap_before = src->submitted_with_pending.load();
                             if (dual) before_paths = {striped->path_bytes(0), striped->path_bytes(1)};
-                            engine.reset_moe_ssd_stats();
+                            engine.reset_expert_cache_stats();
                         })) {
                     const auto failed = accounting->stats();
                     std::cerr << "generation failed: " << error << " completed=" << failed.completed
@@ -333,7 +333,7 @@ int main(int argc, char** argv) try {
                               << " local_bytes=" << (disk ? disk->stats().transferred_bytes : 0) << '\n';
                     throw std::runtime_error("generate");
                 }
-                const auto stats = engine.moe_ssd_stats();
+                const auto stats = engine.expert_cache_stats();
                 const auto io = accounting->stats().since(before_decode);
                 if (full && io.completed && std::getenv("MOLLM_ROCE_STREAM_PROBE"))
                     probe_bytes = io.transferred_bytes / io.completed;

@@ -33,14 +33,30 @@ int main() {
         if(mollm_bench::apply_prompt_prefix(ids,-1,error)||ids.size()!=3)return 1;
         if(!mollm_bench::apply_prompt_prefix(ids,prefix,error)||ids!=std::vector<int>({41,17}))return 1;
     }
+    for (std::string prefix : {"expert", "ssd"}) {
+        std::vector<std::string> args{"bench", "--package", "fixture.mollm",
+            "--" + prefix + "-cache-mb", "16", "--" + prefix + "-io-workers", "3",
+            "--" + prefix + "-shallow-cache-layers", "2", "--no-" + prefix + "-global-cache",
+            "--" + prefix + "-global-cache", "--" + prefix + "-cross-layer-prefetch",
+            "--no-" + prefix + "-cross-layer-prefetch"};
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        CliCommonOptions options;
+        std::string error;
+        if (!parse_common_args(argv.size(), argv.data(), options, error)) return 1;
+        const auto cfg = make_engine_config(options);
+        if (cfg.expert_cache_bytes != 16 * 1024 * 1024 || cfg.expert_cache_io_workers != 3 ||
+            cfg.expert_cache_shallow_cache_layers != 2 || !cfg.expert_cache_global_pool ||
+            cfg.expert_cache_cross_layer_prefetch) return 1;
+    }
     CliCommonOptions defaults;
 #ifdef MOLLM_METAL
     if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple"},1,true))return 1;
     if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple","--mmap"},1,false))return 1;
-    if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple","--ssd-cache-mb","512"},1,false))return 1;
+    if(!parse({"bench","--package","fixture.mollm","--device","metal","--offload-ple","--expert-cache-mb","512"},1,false))return 1;
 #endif
     if (!make_engine_config(defaults).moe_expert_decode_poll) return 1;
-    if (make_engine_config(defaults).moe_ssd_io_decode_poll) return 1;
+    if (make_engine_config(defaults).ssd_io_decode_poll) return 1;
     if(defaults.cuda_prefill_logical_batch||make_engine_config(defaults).cuda_prefill_logical_batch)return 1;
     if (defaults.cuda_prefill_reclaim || make_engine_config(defaults).cuda_prefill_reclaim) return 1;
     defaults.cuda_prefill_reclaim = true;
@@ -125,6 +141,6 @@ int main() {
     for (auto& arg : poll_args) argv.push_back(arg.data());
     CliCommonOptions poll_options;
     if (!parse_common_args(argv.size(), argv.data(), poll_options, error)) return 1;
-    if (!make_engine_config(poll_options).moe_ssd_io_decode_poll) return 1;
+    if (!make_engine_config(poll_options).ssd_io_decode_poll) return 1;
     return 0;
 }

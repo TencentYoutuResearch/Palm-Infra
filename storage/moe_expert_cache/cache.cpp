@@ -37,7 +37,7 @@ bool component_range_fits(uint64_t offset, uint64_t bytes_per_expert,
            bytes_per_expert <= file_size - offset - last;
 }
 
-bool source_bytes(const MoeSsdTensorSpec& spec, size_t& bytes) {
+bool source_bytes(const MoeExpertTensorSpec& spec, size_t& bytes) {
     if (spec.data_bytes > std::numeric_limits<size_t>::max() ||
         spec.scales_bytes > std::numeric_limits<size_t>::max()) {
         return false;
@@ -50,7 +50,7 @@ bool source_bytes(const MoeSsdTensorSpec& spec, size_t& bytes) {
     return true;
 }
 
-bool components_fit_expert_stride(const MoeSsdTensorSpec& spec) {
+bool components_fit_expert_stride(const MoeExpertTensorSpec& spec) {
     if (spec.expert_stride == 0)
         return true;
     if (spec.data_bytes > spec.expert_stride ||
@@ -68,7 +68,7 @@ bool components_fit_expert_stride(const MoeSsdTensorSpec& spec) {
            relative <= spec.expert_stride - spec.data_bytes;
 }
 
-bool source_capacity_bytes(const MoeSsdTensorSpec& spec, size_t alignment,
+bool source_capacity_bytes(const MoeExpertTensorSpec& spec, size_t alignment,
                            size_t& bytes) {
     if (!source_bytes(spec, bytes)) return false;
     if (alignment == 0) return true;
@@ -81,8 +81,8 @@ bool source_capacity_bytes(const MoeSsdTensorSpec& spec, size_t alignment,
     return true;
 }
 
-bool expert_pair_bytes(const MoeSsdTensorSource* gate_up,
-                       const MoeSsdTensorSource* down, size_t& bytes, size_t alignment) {
+bool expert_pair_bytes(const MoeExpertTensorSource* gate_up,
+                       const MoeExpertTensorSource* down, size_t& bytes, size_t alignment) {
     size_t gate_up_bytes = 0;
     size_t down_bytes = 0;
     if (!source_capacity_bytes(gate_up->spec, alignment, gate_up_bytes) ||
@@ -187,7 +187,7 @@ bool MoeExpertCache::open(const std::string& package_path, size_t capacity_bytes
                        int io_workers, bool enable_cross_layer_worker,
                        bool lock_expert_pages, bool paired_demand) {
     if (capacity_bytes == 0 || io_workers < 1) {
-        std::fprintf(stderr, "MoE SSD: cache capacity and I/O worker count must be non-zero\n");
+        std::fprintf(stderr, "Expert cache: cache capacity and I/O worker count must be non-zero\n");
         return false;
     }
     // MOLLM_SSD_DIRECT_IO=1 reads demand-cached experts from the device and
@@ -212,7 +212,7 @@ bool MoeExpertCache::open(std::shared_ptr<mollm::RangeTransport> transport, size
             if (entry->pins != 0) return false;
     }
     if (capacity_bytes == 0 || io_workers < 1) {
-        std::fprintf(stderr, "MoE SSD: cache capacity and I/O worker count must be non-zero\n");
+        std::fprintf(stderr, "Expert cache: cache capacity and I/O worker count must be non-zero\n");
         return false;
     }
     if (!transport) return false;
@@ -269,10 +269,10 @@ bool MoeExpertCache::open(std::shared_ptr<mollm::RangeTransport> transport, size
         read_queue_ = transport_->open_read_queue(static_cast<size_t>(io_workers));
     const int worker_threads = read_queue_ ? 1 : io_workers;
     if (read_queue_)
-        std::fprintf(stderr, "MoE SSD: %s read queue, one submitter, depth=%zu\n",
+        std::fprintf(stderr, "Expert cache: %s read queue, one submitter, depth=%zu\n",
                      transport_->direct_alignment() ? "direct" : "range", std::min(size_t(io_workers), read_queue_->max_depth()));
     if (read_queue_ && read_queue_->supports_worker_decode_poll())
-        std::fprintf(stderr, "MoE SSD: decode polling: %s\n", poll_file_worker_ ? "I/O worker only" : "disabled");
+        std::fprintf(stderr, "Expert cache: decode polling: %s\n", poll_file_worker_ ? "I/O worker only" : "disabled");
     io_workers_.reserve(static_cast<size_t>(worker_threads));
     for (int i = 0; i < worker_threads; i++) {
         io_workers_.emplace_back(&MoeExpertCache::io_worker_main, this, i);
@@ -283,7 +283,7 @@ bool MoeExpertCache::open(std::shared_ptr<mollm::RangeTransport> transport, size
     return true;
 }
 
-bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
+bool MoeExpertCache::add_source(const MoeExpertTensorSpec& spec) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (demand_slots_ || buffer_pool_ || read_alignment_) return false;  // Layout is frozen.
     if ((!spec.input_scales.empty() || spec.input_scales_per_expert != 0) &&
@@ -292,12 +292,12 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
          spec.input_scales.size() != static_cast<size_t>(spec.num_experts) * spec.input_scales_per_expert ||
          std::any_of(spec.input_scales.begin(), spec.input_scales.end(),
             [](float value) { return !std::isfinite(value) || value <= 0; }))) {
-        std::fprintf(stderr, "MoE SSD: invalid NVFP4 activation calibration\n"); return false;
+        std::fprintf(stderr, "Expert cache: invalid NVFP4 activation calibration\n"); return false;
     }
     if (!transport_ || spec.weight_ref.empty() || spec.layer < 0 ||
         spec.num_experts <= 0 || spec.rows <= 0 || spec.cols <= 0 ||
         spec.data_bytes == 0) {
-        std::fprintf(stderr, "MoE SSD: invalid expert storage metadata for %s\n",
+        std::fprintf(stderr, "Expert cache: invalid expert storage metadata for %s\n",
                      spec.weight_ref.c_str());
         return false;
     }
@@ -310,7 +310,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
                               spec.expert_stride, spec.num_experts,
                               transport_size())) {
         std::fprintf(stderr,
-                     "MoE SSD: expert storage range is invalid for %s\n",
+                     "Expert cache: expert storage range is invalid for %s\n",
                      spec.weight_ref.c_str());
         return false;
     }
@@ -320,7 +320,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
         spec.precision != Precision::MXFP4 &&
         spec.precision != Precision::NVFP4 &&
         !gguf_k_block_bytes(spec.precision)) {
-        std::fprintf(stderr, "MoE SSD: unsupported precision for %s\n",
+        std::fprintf(stderr, "Expert cache: unsupported precision for %s\n",
                      spec.weight_ref.c_str());
         return false;
     }
@@ -340,7 +340,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
                 std::numeric_limits<uint64_t>::max() / gguf_bytes ||
             (expected_bytes *= gguf_bytes) != spec.data_bytes) {
             std::fprintf(stderr,
-                         "MoE SSD: GGUF expert %s has invalid block metadata\n",
+                         "Expert cache: GGUF expert %s has invalid block metadata\n",
                          spec.weight_ref.c_str());
             return false;
         }
@@ -363,7 +363,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
             spec.data_bytes != expected_data ||
             spec.scales_bytes != expected_scales) {
             std::fprintf(stderr,
-                         "MoE SSD: NVFP4 expert %s has invalid packed "
+                         "Expert cache: NVFP4 expert %s has invalid packed "
                          "data or scale metadata\n",
                          spec.weight_ref.c_str());
             return false;
@@ -398,7 +398,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
             spec.scales_bytes != 0) {
             std::fprintf(
                 stderr,
-                "MoE SSD: INT4 expert %s is not canonical BG32/BG128; "
+                "Expert cache: INT4 expert %s is not canonical BG32/BG128; "
                 "reconvert the model\n",
                 spec.weight_ref.c_str());
             return false;
@@ -411,21 +411,21 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
          spec.precision == Precision::NVFP4) &&
         (spec.group_size == 0 || spec.groups_per_row == 0 ||
          (spec.scales_bytes == 0 && !has_embedded_scales))) {
-        std::fprintf(stderr, "MoE SSD: quantized expert %s lacks scale metadata\n",
+        std::fprintf(stderr, "Expert cache: quantized expert %s lacks scale metadata\n",
                      spec.weight_ref.c_str());
         return false;
     }
     LayerLayout& layout = layer_layouts_[spec.layer];
     if (layout.num_experts != 0 && layout.num_experts != spec.num_experts) {
-        std::fprintf(stderr, "MoE SSD: inconsistent expert count in layer %d\n", spec.layer);
+        std::fprintf(stderr, "Expert cache: inconsistent expert count in layer %d\n", spec.layer);
         return false;
     }
     if (bytes > std::numeric_limits<size_t>::max() - layout.pair_bytes) {
-        std::fprintf(stderr, "MoE SSD: expert pair size overflows for layer %d\n",
+        std::fprintf(stderr, "Expert cache: expert pair size overflows for layer %d\n",
                      spec.layer);
         return false;
     }
-    MoeSsdTensorSource source;
+    MoeExpertTensorSource source;
     source.spec = spec;
     source.cache = this;
     source.provider = this;
@@ -434,7 +434,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
     source.nvfp4_input_scales_per_expert = spec.input_scales_per_expert;
     auto inserted = sources_.emplace(spec.weight_ref, std::move(source));
     if (!inserted.second) {
-        std::fprintf(stderr, "MoE SSD: duplicate expert storage metadata for %s\n",
+        std::fprintf(stderr, "Expert cache: duplicate expert storage metadata for %s\n",
                      spec.weight_ref.c_str());
         return false;
     }
@@ -447,7 +447,7 @@ bool MoeExpertCache::add_source(const MoeSsdTensorSpec& spec) {
 bool MoeExpertCache::configure_shallow_favoring(int shallow_layers) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (demand_slots_ || !entries_.empty()) {
-        std::fprintf(stderr, "MoE SSD: cache layout must be configured before expert I/O\n");
+        std::fprintf(stderr, "Expert cache: cache layout must be configured before expert I/O\n");
         return false;
     }
     if (global_capacity_pool_) {
@@ -469,7 +469,7 @@ bool MoeExpertCache::configure_shallow_favoring(int shallow_layers) {
         if (it == layer_layouts_.end() || it->second.pair_bytes == 0 ||
             it->second.num_experts <= 0 ||
             it->second.pair_bytes > capacity_bytes_ - minimum_bytes) {
-            std::fprintf(stderr, "MoE SSD: cache is too small for one expert in every MoE layer\n");
+            std::fprintf(stderr, "Expert cache: cache is too small for one expert in every MoE layer\n");
             layer_capacity_bytes_.clear();
             return false;
         }
@@ -522,7 +522,7 @@ bool MoeExpertCache::set_weight_storage_allocator(HostVisibleWeightAllocator all
 bool MoeExpertCache::set_global_capacity_pool(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (demand_slots_ || !entries_.empty()) {
-        std::fprintf(stderr, "MoE SSD: cache policy must be configured before expert I/O\n");
+        std::fprintf(stderr, "Expert cache: cache policy must be configured before expert I/O\n");
         return false;
     }
     if (!enabled && (buffer_pool_ || read_alignment_)) return false;
@@ -633,7 +633,7 @@ void MoeExpertCache::advance_epoch_locked() {
     pending_predictions_.clear();
 }
 
-const MoeSsdTensorSource* MoeExpertCache::find_source(const std::string& weight_ref) const {
+const MoeExpertTensorSource* MoeExpertCache::find_source(const std::string& weight_ref) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = sources_.find(weight_ref);
     if (it != sources_.end()) return &it->second;
@@ -646,14 +646,14 @@ const MoeSsdTensorSource* MoeExpertCache::find_source(const std::string& weight_
 }
 
 bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
-    const MoeSsdTensorSource*, const MoeSsdTensorSource*>>& pairs) {
+    const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs) {
 #if defined(__linux__)
     std::lock_guard<std::mutex> lock(mutex_);
     if (!transport_ || !entries_.empty() || demand_slots_ || resident_arena_) return false;
     if (transport_->direct_alignment() || lock_expert_pages_ || pairs.empty()) return true;
     auto pool = std::make_unique<DemandSlots>();
     size_t experts = 0;
-    std::unordered_set<const MoeSsdTensorSource*> seen;
+    std::unordered_set<const MoeExpertTensorSource*> seen;
     for (const auto& [gate, down] : pairs) {
         if (!valid_pair(gate, down, 0) || !seen.insert(gate).second || !seen.insert(down).second)
             return false;
@@ -702,11 +702,11 @@ bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
 }
 
 bool MoeExpertCache::load_resident(const std::vector<std::pair<
-                              const MoeSsdTensorSource*,
-                              const MoeSsdTensorSource*>>& pairs) {
+                              const MoeExpertTensorSource*,
+                              const MoeExpertTensorSource*>>& pairs) {
     size_t total = 0;
     size_t arena_bytes = 0;
-    std::unordered_set<const MoeSsdTensorSource*> seen;
+    std::unordered_set<const MoeExpertTensorSource*> seen;
     for (const auto& [gate, down] : pairs) {
         size_t bytes = 0;
         if (!valid_pair(gate, down, 0) ||
@@ -859,8 +859,8 @@ bool MoeExpertCache::load_resident(const std::vector<std::pair<
     return true;
 }
 
-bool MoeExpertCache::valid_pair(const MoeSsdTensorSource* gate_up,
-                             const MoeSsdTensorSource* down,
+bool MoeExpertCache::valid_pair(const MoeExpertTensorSource* gate_up,
+                             const MoeExpertTensorSource* down,
                              int expert) const {
     return gate_up && down && (!demand_slots_ || demand_slots_->sizes ==
            std::array<uint64_t, 4>{gate_up->spec.data_bytes, gate_up->spec.scales_bytes,
@@ -872,15 +872,15 @@ bool MoeExpertCache::valid_pair(const MoeSsdTensorSource* gate_up,
 }
 
 MoeExpertCache::Entry* MoeExpertCache::find_entry_locked(
-    const MoeSsdTensorSource* gate_up, const MoeSsdTensorSource* down, int expert) {
+    const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down, int expert) {
     return const_cast<Entry*>(
         static_cast<const MoeExpertCache*>(this)->find_entry_locked(
             gate_up, down, expert));
 }
 
 const MoeExpertCache::Entry* MoeExpertCache::find_entry_locked(
-    const MoeSsdTensorSource* gate_up,
-    const MoeSsdTensorSource* down,
+    const MoeExpertTensorSource* gate_up,
+    const MoeExpertTensorSource* down,
     int expert) const {
     auto layer = layer_entries_.find(gate_up->spec.layer);
     if (layer == layer_entries_.end()) return nullptr;
@@ -944,7 +944,7 @@ std::unique_ptr<MoeExpertCache::Entry> MoeExpertCache::remove_entry_locked(
 }
 
 MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
-    const MoeSsdTensorSource* gate_up, const MoeSsdTensorSource* down, int expert,
+    const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down, int expert,
     bool speculative, float prediction_confidence) {
     size_t required = 0;
     if (!expert_pair_bytes(gate_up, down, required, read_alignment_))
@@ -954,7 +954,7 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     const size_t capacity = global_capacity_pool_ ? expert_capacity_bytes() : layer_capacity;
     if (required > capacity) {
         std::fprintf(stderr,
-                     "MoE SSD: one expert pair needs %.1f MB but cache holds %.1f MB\n",
+                     "Expert cache: one expert pair needs %.1f MB but cache holds %.1f MB\n",
                      required / 1e6, capacity / 1e6);
         return nullptr;
     }
@@ -1105,14 +1105,14 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
         entry->down_scales.resize_as_view(down->spec.scales_bytes);
 #endif
     } else {
-        const auto scales_follow_data = [&](const MoeSsdTensorSpec& spec) {
+        const auto scales_follow_data = [&](const MoeExpertTensorSpec& spec) {
             return spec.precision == Precision::NVFP4 && spec.data_bytes && spec.scales_bytes &&
                 spec.scales_file_offset(expert) == spec.data_file_offset(expert) + spec.data_bytes;
         };
         // The same condition under which the I/O queue reads a tensor's data
         // and scales as one job.
         const bool one_read_per_tensor = scales_follow_data(gate_up->spec) && scales_follow_data(down->spec);
-        const auto size_tensor = [&](ByteBuffer& data, ByteBuffer& scales, const MoeSsdTensorSpec& spec) {
+        const auto size_tensor = [&](ByteBuffer& data, ByteBuffer& scales, const MoeExpertTensorSpec& spec) {
             const size_t data_bytes = static_cast<size_t>(spec.data_bytes);
             const size_t scales_bytes = static_cast<size_t>(spec.scales_bytes);
 #if !defined(__APPLE__)
@@ -1197,8 +1197,8 @@ bool MoeExpertCache::global_victim_before_locked(
 }
 
 bool MoeExpertCache::retain_for_next_forward(
-    const MoeSsdTensorSource* gate_up,
-    const MoeSsdTensorSource* down,
+    const MoeExpertTensorSource* gate_up,
+    const MoeExpertTensorSource* down,
     const std::vector<int>& experts,
     bool keep_cross_token) {
     if (!gate_up || !down || !valid_pair(gate_up, down, 0))
@@ -1309,10 +1309,10 @@ bool MoeExpertCache::retain_for_next_forward(
     return true;
 }
 
-Tensor MoeExpertCache::make_tensor(const MoeSsdTensorSource& source,
+Tensor MoeExpertCache::make_tensor(const MoeExpertTensorSource& source,
                                 const uint8_t* data,
                                 const uint8_t* scales) const {
-    const MoeSsdTensorSpec& s = source.spec;
+    const MoeExpertTensorSpec& s = source.spec;
     Tensor t = Tensor::create(s.precision, MemoryType::EXTERNAL,
                               s.rows, s.cols, 1, 1,
                               const_cast<uint8_t*>(data));
@@ -1354,7 +1354,7 @@ Tensor MoeExpertCache::make_tensor(const MoeSsdTensorSource& source,
     return t;
 }
 
-bool MoeExpertCache::offer_prediction_locked(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
+bool MoeExpertCache::offer_prediction_locked(const MoeExpertTensorSource* gate, const MoeExpertTensorSource* down,
                                            uint64_t epoch, const std::vector<int>& ranked,
                                            const std::vector<float>& confidence, size_t count, bool learn) {
     if (!valid_pair(gate, down, 0) || stop_io_ || fully_resident_ || epoch != forward_epoch_ ||
@@ -1379,7 +1379,7 @@ bool MoeExpertCache::offer_prediction_locked(const MoeSsdTensorSource* gate, con
     return true;
 }
 
-bool MoeExpertCache::prefetch_many(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
+bool MoeExpertCache::prefetch_many(const MoeExpertTensorSource* gate, const MoeExpertTensorSource* down,
                                 const std::vector<int>& experts, const std::vector<float>& confidence,
                                 size_t prefetch_count) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1418,10 +1418,10 @@ void MoeExpertCache::score_prediction_locked(int layer, const std::vector<int>& 
     pending_predictions_.erase(it);
 }
 
-bool MoeExpertCache::request_many(const MoeSsdTensorSource* gate_up, const MoeSsdTensorSource* down,
+bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down,
                                const std::vector<int>& experts) {
     if (!valid_pair(gate_up, down, 0)) {
-        std::fprintf(stderr, "MoE SSD: invalid expert pair request\n");
+        std::fprintf(stderr, "Expert cache: invalid expert pair request\n");
         return false;
     }
     const uint64_t trace_start = mollm_trace::now_ns();
@@ -1549,15 +1549,15 @@ bool MoeExpertCache::schedule_prediction(std::function<void()> task) {
     return true;
 }
 
-bool MoeExpertCache::can_prefetch_pairs(const MoeSsdTensorSource* gate_up,
-                                     const MoeSsdTensorSource* down,
+bool MoeExpertCache::can_prefetch_pairs(const MoeExpertTensorSource* gate_up,
+                                     const MoeExpertTensorSource* down,
                                      size_t pairs) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return can_prefetch_pairs_locked(gate_up, down, pairs);
 }
 
-bool MoeExpertCache::can_prefetch_pairs_locked(const MoeSsdTensorSource* gate_up,
-                                            const MoeSsdTensorSource* down, size_t pairs) const {
+bool MoeExpertCache::can_prefetch_pairs_locked(const MoeExpertTensorSource* gate_up,
+                                            const MoeExpertTensorSource* down, size_t pairs) const {
     if (!valid_pair(gate_up, down, 0) || pairs == 0) return false;
     size_t pair_bytes = 0;
     if (!expert_pair_bytes(gate_up, down, pair_bytes, read_alignment_))
@@ -1579,8 +1579,8 @@ size_t MoeExpertCache::layer_capacity_bytes_locked(int layer) const {
     return layers_.empty() ? expert_capacity_bytes() : expert_capacity_bytes() / layers_.size();
 }
 
-size_t MoeExpertCache::resident_count(const MoeSsdTensorSource* gate_up,
-                                   const MoeSsdTensorSource* down,
+size_t MoeExpertCache::resident_count(const MoeExpertTensorSource* gate_up,
+                                   const MoeExpertTensorSource* down,
                                    const std::vector<int>& experts) const {
     if (!valid_pair(gate_up, down, 0)) return 0;
     std::vector<uint8_t> seen((size_t)gate_up->spec.num_experts, 0);
@@ -1596,8 +1596,8 @@ size_t MoeExpertCache::resident_count(const MoeSsdTensorSource* gate_up,
     return count;
 }
 
-bool MoeExpertCache::contains(const MoeSsdTensorSource* gate_up,
-                           const MoeSsdTensorSource* down,
+bool MoeExpertCache::contains(const MoeExpertTensorSource* gate_up,
+                           const MoeExpertTensorSource* down,
                            int expert) const {
     if (!valid_pair(gate_up, down, expert)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1605,8 +1605,8 @@ bool MoeExpertCache::contains(const MoeSsdTensorSource* gate_up,
     return entry && !entry->is_failed();
 }
 
-bool MoeExpertCache::is_ready(const MoeSsdTensorSource* gate_up,
-                           const MoeSsdTensorSource* down,
+bool MoeExpertCache::is_ready(const MoeExpertTensorSource* gate_up,
+                           const MoeExpertTensorSource* down,
                            int expert) const {
     if (!valid_pair(gate_up, down, expert)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1614,8 +1614,8 @@ bool MoeExpertCache::is_ready(const MoeSsdTensorSource* gate_up,
     return entry && entry->is_ready();
 }
 
-bool MoeExpertCache::release(const MoeSsdTensorSource* gate_up,
-                          const MoeSsdTensorSource* down,
+bool MoeExpertCache::release(const MoeExpertTensorSource* gate_up,
+                          const MoeExpertTensorSource* down,
                           int expert) {
     if (!valid_pair(gate_up, down, expert)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1627,8 +1627,8 @@ bool MoeExpertCache::release(const MoeSsdTensorSource* gate_up,
     return remove_entry_locked(entry, true) != nullptr;
 }
 
-bool MoeExpertCache::acquire(const MoeSsdTensorSource* gate_up,
-                          const MoeSsdTensorSource* down,
+bool MoeExpertCache::acquire(const MoeExpertTensorSource* gate_up,
+                          const MoeExpertTensorSource* down,
                           int expert,
                           Tensor& gate_up_out,
                           Tensor& down_out) {
@@ -1640,12 +1640,12 @@ bool MoeExpertCache::acquire(const MoeSsdTensorSource* gate_up,
     return acquire_impl(gate_up, down, expert, gate_up_out, down_out, nullptr, true);
 }
 
-bool MoeExpertCache::acquire_impl(const MoeSsdTensorSource* gate_up,
-                              const MoeSsdTensorSource* down, int expert,
+bool MoeExpertCache::acquire_impl(const MoeExpertTensorSource* gate_up,
+                              const MoeExpertTensorSource* down, int expert,
                               Tensor& gate_up_out, Tensor& down_out,
                               Entry** pinned_entry, bool wait, uint64_t* use) {
     if (!valid_pair(gate_up, down, expert)) {
-        std::fprintf(stderr, "MoE SSD: invalid expert pair request\n");
+        std::fprintf(stderr, "Expert cache: invalid expert pair request\n");
         return false;
     }
     const uint64_t trace_start = mollm_trace::now_ns();
@@ -1667,7 +1667,7 @@ bool MoeExpertCache::acquire_impl(const MoeSsdTensorSource* gate_up,
                                                    : layer_capacity_bytes_locked(gate_up->spec.layer);
     if (required > capacity) {
         std::fprintf(stderr,
-                     "MoE SSD: one expert pair needs %.1f MB but cache holds %.1f MB\n",
+                     "Expert cache: one expert pair needs %.1f MB but cache holds %.1f MB\n",
                      required / 1e6, capacity / 1e6);
         return false;
     }
@@ -1724,7 +1724,7 @@ bool MoeExpertCache::acquire_impl(const MoeSsdTensorSource* gate_up,
     if (entry && entry->is_loading()) begin_wait();
     ready_cv_.wait(lock, [&] { return entry && !entry->is_loading(); });
     if (!entry || !entry->is_ready()) {
-        std::fprintf(stderr, "MoE SSD: failed to load expert %d\n", expert);
+        std::fprintf(stderr, "Expert cache: failed to load expert %d\n", expert);
         return false;
     }
     const bool fresh_miss = entry->fresh_miss;

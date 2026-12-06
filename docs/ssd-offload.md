@@ -4,8 +4,13 @@ mollm runs Qwen3.5-122B-A10B, Qwen3.8-Flash-Next, DeepSeek-V4-Flash, and
 Hy3-295B-A21B on a 48GB Apple Silicon Mac without keeping the complete model
 resident. Always-used dense weights stay locked in RAM, while asynchronous
 `pread` workers fetch only the routed MoE expert pairs from the package. A
-bounded RAM cache, configured with `--ssd-cache-mb`, retains recently used
+bounded RAM cache, configured with `--expert-cache-mb`, retains recently used
 expert pairs.
+
+The shared cache also serves remote and mixed transports. Its options use
+`--expert-` and its benchmark counters use `expert_cache_` (formerly `moe_ssd_`).
+The previous `--ssd-` cache flags remain accepted as aliases. File-specific controls
+such as `--ssd-io-decode-poll` still refer to local storage.
 
 ## Cache policy
 
@@ -59,8 +64,8 @@ traffic. In particular, it must not be combined with decode-only throughput to
 estimate a bandwidth roofline.
 
 Current `mollm_bench` output takes a statistics snapshot after prefill and
-resets counters before timed decode. It reports separate `moe_ssd_prefill_*`
-and `moe_ssd_decode_*` keys. Within each phase:
+resets counters before timed decode. It reports separate `expert_cache_prefill_*`
+and `expert_cache_decode_*` keys. Within each phase:
 
 - `logical_load` is the logical size of cache entries whose load completed;
 - `demand_origin_load` and `prefetch_origin_load` split entries by the request
@@ -149,7 +154,7 @@ uses the compatible conversion fallback.
 
 The option requires a package with PLE weights, resident mode, enough RAM,
 and a sufficient OS locked-memory allowance (`ulimit -l`). It rejects
-`--mmap`, `--ssd-cache-mb`, and Metal devices. Locking failure aborts the
+`--mmap`, `--expert-cache-mb`, and Metal devices. Locking failure aborts the
 load rather than silently falling back to paging. `--no-load-warmup` and
 `--no-lock-dense-weights` do not disable its residency guarantee. Without this
 option, existing loading behavior is unchanged.
@@ -172,7 +177,7 @@ operations, and flow arrows from queued reads to their workers.
 ```bash
 ./build/mollm_bench \
   --package /path/to/qwen35_122b_a10b_w4g128_ssd.mollm \
-  --ssd-cache-mb 16384 --ssd-io-workers 8 --threads 4 \
+  --expert-cache-mb 16384 --expert-io-workers 8 --threads 4 \
   --prompt "Give me a short story" --max-new-tokens 128 --warmup 1 \
   --trace /tmp/mollm_122b_trace.json
 ```
@@ -184,7 +189,7 @@ Open the resulting JSON in [Perfetto](https://ui.perfetto.dev/).
 ### Cross-layer expert prefetch
 
 With a global demand cache, single-token decode can prepare the next MoE layer
-while the current layer runs. Use `--no-ssd-cross-layer-prefetch` for a
+while the current layer runs. Use `--no-expert-cross-layer-prefetch` for a
 demand-only comparison. The graph submits a ranked list of expert IDs through
 `ExpertProvider`. The target layer still executes its own router and computes
 with the weights and scores it selects.
@@ -233,7 +238,7 @@ batch even if foreground wait changes little.
 ### Local paired-expert reads
 
 On Linux, `MOLLM_SSD_DIRECT_IO=1` with an `expert_pair_v2` demand cache uses one
-native AIO submitter. `--ssd-io-workers` sets its maximum outstanding reads.
+native AIO submitter. `--expert-io-workers` sets its maximum outstanding reads.
 Each completion publishes that expert to the shared CPU/CUDA ready queue.
 If the kernel cannot create the AIO context the cache uses blocking direct-read
 workers. The benchmark reports completed direct bytes and transport active time

@@ -155,37 +155,37 @@ bool parse_common_args(int argc, char** argv, CliCommonOptions& opts,
             opts.cuda_prefill_reclaim = true;
         } else if (arg == "--cuda-prefill-logical-batch") {
             opts.cuda_prefill_logical_batch = true;
-        } else if (arg == "--ssd-cache-mb") {
-            if (!require_value(argc, argv, i, "--ssd-cache-mb", value, error)) return false;
-            if (!parse_int(value, opts.ssd_cache_mb) || opts.ssd_cache_mb < 1) {
-                error = "invalid value for --ssd-cache-mb";
+        } else if (arg == "--expert-cache-mb" || arg == "--ssd-cache-mb") {
+            if (!require_value(argc, argv, i, "--expert-cache-mb", value, error)) return false;
+            if (!parse_int(value, opts.expert_cache_mb) || opts.expert_cache_mb < 1) {
+                error = "invalid value for --expert-cache-mb";
                 return false;
             }
         } else if (arg == "--no-expert-decode-poll") {
             opts.expert_decode_poll = false;
         } else if (arg == "--ssd-io-decode-poll") {
             opts.ssd_io_decode_poll = true;
-        } else if (arg == "--ssd-io-workers") {
-            if (!require_value(argc, argv, i, "--ssd-io-workers", value, error)) return false;
-            if (!parse_int(value, opts.ssd_io_workers) || opts.ssd_io_workers < 1) {
-                error = "invalid value for --ssd-io-workers";
+        } else if (arg == "--expert-io-workers" || arg == "--ssd-io-workers") {
+            if (!require_value(argc, argv, i, "--expert-io-workers", value, error)) return false;
+            if (!parse_int(value, opts.expert_io_workers) || opts.expert_io_workers < 1) {
+                error = "invalid value for --expert-io-workers";
                 return false;
             }
-        } else if (arg == "--ssd-cross-layer-prefetch") {
-            opts.ssd_cross_layer_prefetch = true;
-        } else if (arg == "--no-ssd-cross-layer-prefetch") {
-            opts.ssd_cross_layer_prefetch = false;
-        } else if (arg == "--ssd-shallow-cache-layers") {
-            if (!require_value(argc, argv, i, "--ssd-shallow-cache-layers", value, error)) return false;
-            if (!parse_int(value, opts.ssd_shallow_cache_layers) ||
-                opts.ssd_shallow_cache_layers < 0) {
-                error = "invalid value for --ssd-shallow-cache-layers";
+        } else if (arg == "--expert-cross-layer-prefetch" || arg == "--ssd-cross-layer-prefetch") {
+            opts.expert_cross_layer_prefetch = true;
+        } else if (arg == "--no-expert-cross-layer-prefetch" || arg == "--no-ssd-cross-layer-prefetch") {
+            opts.expert_cross_layer_prefetch = false;
+        } else if (arg == "--expert-shallow-cache-layers" || arg == "--ssd-shallow-cache-layers") {
+            if (!require_value(argc, argv, i, "--expert-shallow-cache-layers", value, error)) return false;
+            if (!parse_int(value, opts.expert_shallow_cache_layers) ||
+                opts.expert_shallow_cache_layers < 0) {
+                error = "invalid value for --expert-shallow-cache-layers";
                 return false;
             }
-        } else if (arg == "--ssd-global-cache") {
-            opts.ssd_global_cache = true;
-        } else if (arg == "--no-ssd-global-cache") {
-            opts.ssd_global_cache = false;
+        } else if (arg == "--expert-global-cache" || arg == "--ssd-global-cache") {
+            opts.expert_global_cache = true;
+        } else if (arg == "--no-expert-global-cache" || arg == "--no-ssd-global-cache") {
+            opts.expert_global_cache = false;
         } else if (arg == "--metal-dense") {
             opts.metal_dense = true;
         } else if (arg == "--metal-moe-ffn") {
@@ -330,9 +330,9 @@ bool parse_common_args(int argc, char** argv, CliCommonOptions& opts,
         return false;
     if (opts.offload_ple &&
         (opts.weight_loading != WeightLoadingMode::RESIDENT ||
-         opts.ssd_cache_mb > 0)) {
+         opts.expert_cache_mb > 0)) {
         error = "--offload-ple requires resident mode; incompatible with "
-                "--mmap and --ssd-cache-mb";
+                "--mmap and --expert-cache-mb";
         return false;
     }
     if (!opts.qsa_companion_dir.empty() &&
@@ -345,7 +345,7 @@ bool parse_common_args(int argc, char** argv, CliCommonOptions& opts,
     // Neither the context nor the prompt needs to equal the maximum chunk size.
     if(opts.cuda_prefill_logical_batch&&
         (!opts.cuda_prefill_reclaim||opts.device!=Device::CUDA||!opts.offload_ple||
-         opts.weight_loading!=WeightLoadingMode::RESIDENT||opts.ssd_cache_mb!=0||
+         opts.weight_loading!=WeightLoadingMode::RESIDENT||opts.expert_cache_mb!=0||
          opts.n_ctx<1||opts.static_padded||
          opts.prefill_chunk_size<0||opts.prefill_chunk_size>mollm_prefill::logical_max_tokens)) {
         error="--cuda-prefill-logical-batch requires CUDA resident+offload-PLE+reclaim, positive context, dynamic shape, chunk 0..2048";
@@ -353,14 +353,14 @@ bool parse_common_args(int argc, char** argv, CliCommonOptions& opts,
     }
     if (opts.cuda_prefill_reclaim &&
         (opts.device != Device::CUDA || !opts.offload_ple ||
-         opts.weight_loading != WeightLoadingMode::RESIDENT || opts.ssd_cache_mb != 0 ||
+         opts.weight_loading != WeightLoadingMode::RESIDENT || opts.expert_cache_mb != 0 ||
          (!opts.cuda_prefill_logical_batch&&opts.n_ctx > 4096) || opts.prefill_chunk_size > (opts.cuda_prefill_logical_batch?mollm_prefill::logical_max_tokens:1024))) {
         error = "--cuda-prefill-reclaim requires CUDA resident+offload-PLE, context<=4096, chunk<=1024";
         return false;
     }
     if (opts.offload_ple && !opts.load_warmup_explicit)
         opts.load_warmup = false;  // Engine load already wires the working set.
-    if (opts.ssd_cache_mb > 0) {
+    if (opts.expert_cache_mb > 0) {
         // SSD offload uses explicit pread() rather than touching aggregate
         // expert mappings. Keep default startup light, but honour an explicit
         // --load-warmup: Engine then touches only dense mmap weights.
@@ -396,15 +396,15 @@ void print_common_usage(const char* program_name, const char* extra_usage) {
     std::printf("  --offload-ple           Resident mode: page PLE only; lock other weights (Metal: native provider MoE)\n");
     std::printf("  --cuda-prefill-reclaim  Opt-in CUDA resident+PLE temporary reclamation; without logical batching: ctx<=4096, chunk<=1024; requires MOLLM_CUDA_HOST_HEADROOM_MB>=24576\n");
     std::printf("  --cuda-prefill-logical-batch  Experimental Qwen3.8 batching; independent --n-ctx, chunk 0..2048 (0 defaults to 2048); short prompts/tail chunks are not padded; requires reclaim and bounded pool; decode segments are suspended during prefill\n");
-    std::printf("  --ssd-cache-mb <int>    CPU MoE SSD cache; pins dense weights by default\n");
+    std::printf("  --expert-cache-mb <int>    MoE expert cache; pins dense weights by default\n");
     std::printf("  --no-expert-decode-poll  Block on expert queues during CUDA decode (default: poll for dual-QP RoCE)\n");
     std::printf("  --ssd-io-decode-poll    Poll the Linux direct-AIO worker during CUDA decode\n");
-    std::printf("  --ssd-io-workers <int>  SSD I/O concurrency: AIO depth or pread workers (default: 8)\n");
-    std::printf("  --ssd-cross-layer-prefetch  Next-layer gate prefetch (default with global cache)\n");
-    std::printf("  --no-ssd-cross-layer-prefetch  Disable next-layer gate prefetch\n");
-    std::printf("  --ssd-shallow-cache-layers <int>  Favor the first N MoE layers in the RAM cache\n");
-    std::printf("  --ssd-global-cache      Shared capacity pool across MoE layers (default)\n");
-    std::printf("  --no-ssd-global-cache   Use legacy equal per-layer cache (also disables prefetch)\n");
+    std::printf("  --expert-io-workers <int>  Expert read concurrency: queue depth or workers (default: 8)\n");
+    std::printf("  --expert-cross-layer-prefetch  Next-layer gate prefetch (default with global cache)\n");
+    std::printf("  --no-expert-cross-layer-prefetch  Disable next-layer gate prefetch\n");
+    std::printf("  --expert-shallow-cache-layers <int>  Favor the first N MoE layers in the RAM cache\n");
+    std::printf("  --expert-global-cache      Shared capacity pool across MoE layers (default)\n");
+    std::printf("  --no-expert-global-cache   Use legacy equal per-layer cache (also disables prefetch)\n");
     std::printf("  --metal-dense           Accelerate large Hy4 Q5 decode projections; --device cpu\n");
     std::printf("  --metal-moe-ffn         Accelerate ready 8-expert Hy4 IQ2/IQ3 batches; --device cpu\n");
     std::printf("  --metal-ssd-full        Experimental full-Metal decode with direct Metal I/O\n");
@@ -459,14 +459,14 @@ EngineConfig make_engine_config(const CliCommonOptions& opts) {
     cfg.offload_ple = opts.offload_ple;
     cfg.cuda_prefill_reclaim = opts.cuda_prefill_reclaim;
     cfg.cuda_prefill_logical_batch = opts.cuda_prefill_logical_batch;
-    cfg.moe_ssd_cache_bytes = static_cast<size_t>(opts.ssd_cache_mb) * 1024 * 1024;
-    cfg.moe_ssd_io_workers = opts.ssd_io_workers;
+    cfg.expert_cache_bytes = static_cast<size_t>(opts.expert_cache_mb) * 1024 * 1024;
+    cfg.expert_cache_io_workers = opts.expert_io_workers;
     cfg.moe_expert_decode_poll = opts.expert_decode_poll;
-    cfg.moe_ssd_io_decode_poll = opts.ssd_io_decode_poll;
-    cfg.moe_ssd_cross_layer_prefetch = opts.ssd_global_cache &&
-                                         opts.ssd_cross_layer_prefetch;
-    cfg.moe_ssd_shallow_cache_layers = opts.ssd_shallow_cache_layers;
-    cfg.moe_ssd_global_cache = opts.ssd_global_cache;
+    cfg.ssd_io_decode_poll = opts.ssd_io_decode_poll;
+    cfg.expert_cache_cross_layer_prefetch = opts.expert_global_cache &&
+                                         opts.expert_cross_layer_prefetch;
+    cfg.expert_cache_shallow_cache_layers = opts.expert_shallow_cache_layers;
+    cfg.expert_cache_global_pool = opts.expert_global_cache;
     cfg.metal_ssd_full = opts.metal_ssd_full;
     cfg.metal_dense = opts.metal_dense;
     cfg.metal_moe_ffn = opts.metal_moe_ffn;
@@ -476,7 +476,7 @@ EngineConfig make_engine_config(const CliCommonOptions& opts) {
     cfg.qsa_companion_dir = opts.qsa_companion_dir;
     cfg.lock_dense_weights = opts.lock_dense_weights;
     cfg.pin_gguf_dense_weights = opts.pin_gguf_dense_weights;
-    cfg.lock_moe_ssd_cache = opts.lock_expert_cache;
+    cfg.lock_expert_cache = opts.lock_expert_cache;
     return cfg;
 }
 

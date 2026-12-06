@@ -325,7 +325,7 @@ bool MetalBackend::has_weight_copies() const {
     return impl_->resources && impl_->resources->has_weight_copies();
 }
 
-bool MetalBackend::configure_moe_ssd_io(
+bool MetalBackend::configure_expert_cache_io(
         const std::string& package_path, size_t capacity_bytes,
         int max_commands_in_flight, bool cross_layer_prefetch) {
     return impl_->ok && impl_->moe_ops &&

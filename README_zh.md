@@ -236,7 +236,7 @@ python3 models/deepseek_v4.py \
 
 ./build_i8mm/mollm_chat \
     --package deepseek_v4_flash_native.mollm \
-    --ssd-cache-mb 10240 --ssd-io-workers 8 --threads 6
+    --expert-cache-mb 10240 --expert-io-workers 8 --threads 6
 ```
 
 Qwen3.8-Flash-Next 转换保留 checkpoint 的 NVFP4 路由 expert，将稠密权重
@@ -249,7 +249,7 @@ python3 models/converter.py \
 
 ./build_i8mm/mollm_chat \
     --package qwen38_flash_next_nvfp4.mollm \
-    --ssd-cache-mb 16384 --ssd-io-workers 8 --threads 4
+    --expert-cache-mb 16384 --expert-io-workers 8 --threads 4
 ```
 
 新包采用 `expert_pair_v2` 布局。每个 expert 的 gate/up、down 及各自的量化 scales

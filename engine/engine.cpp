@@ -718,8 +718,8 @@ Tensor LLMEngine::run_graph(Graph& graph, ExecContext& exec_ctx,
                             const Tensor* target_hidden,
                             int position,
                             int stop_after_node_index) {
-    if (moe_ssd_cache_)
-        moe_ssd_cache_->begin_forward_pass(exec_ctx.moe_cross_layer_prefetch);
+    if (expert_cache_)
+        expert_cache_->begin_forward_pass(exec_ctx.moe_cross_layer_prefetch);
     auto& tensors = graph.runtime.tensors;
     int32_t graph_position = static_cast<int32_t>(
         position >= 0 ? position : past_len_);
@@ -1047,8 +1047,8 @@ bool LLMEngine::sync_mtp(const std::vector<int>& token_ids,
 // ---------------------------------------------------------------------------
 
 void LLMEngine::prepare_accelerator_prefill_weights() {
-    if (!moe_ssd_cache_ || !accelerator_backend_ ||
-        !accelerator_backend_->supports_moe_ssd_prefill_switching() ||
+    if (!expert_cache_ || !accelerator_backend_ ||
+        !accelerator_backend_->supports_expert_prefill_switching() ||
         exec_ctx_prefill_.backend != accelerator_backend_.get())
         return;
     if (accelerator_backend_->has_weight_copies()) return;
@@ -1147,19 +1147,19 @@ int LLMEngine::prefill(const std::vector<int>& token_ids) {
     sampler_.accept(token_ids);
 
     Backend* saved_prefill_backend = exec_ctx_prefill_.backend;
-    bool short_ssd_cpu_prefill = false;
-    const bool switchable_ssd_accelerator =
-        moe_ssd_cache_ && accelerator_backend_ &&
-        accelerator_backend_->supports_moe_ssd_prefill_switching() &&
+    bool short_offload_cpu_prefill = false;
+    const bool switchable_offload_accelerator =
+        expert_cache_ && accelerator_backend_ &&
+        accelerator_backend_->supports_expert_prefill_switching() &&
         saved_prefill_backend == accelerator_backend_.get();
     const bool metal_weights_ready =
-        switchable_ssd_accelerator &&
+        switchable_offload_accelerator &&
         accelerator_backend_->has_weight_copies();
-    short_ssd_cpu_prefill =
-        switchable_ssd_accelerator && !native_expert_provider_ &&
+    short_offload_cpu_prefill =
+        switchable_offload_accelerator && !native_expert_provider_ &&
         (n < metal_ssd_prefill_min_tokens() ||
          (!metal_weights_ready && !metal_ssd_reload_weights()));
-    if (short_ssd_cpu_prefill) {
+    if (short_offload_cpu_prefill) {
         // Small-M GPU kernels plus one GPU→CPU synchronization per MoE layer
         // lose to the CPU path. Retain any existing dense Metal copies so a
         // later long prompt can reuse them without VM/allocation churn.
@@ -1172,13 +1172,13 @@ int LLMEngine::prefill(const std::vector<int>& token_ids) {
     auto finish_prefill_phase = [&] {
         // Hybrid decode is CPU-only, so no prefill workspace is useful after
         // the last chunk. Dense Metal weights remain cached for later prompts.
-        if (moe_ssd_cache_) {
+        if (expert_cache_) {
             release_graph_temporaries(graph_prefill_,
                                       exec_ctx_prefill_.backend);
             invalidate_workspace_key(exec_ctx_prefill_);
         }
-        if (decode_uses_metal_expert_cache() && moe_ssd_cache_ &&
-            !moe_ssd_cache_->clear_resident()) {
+        if (decode_uses_metal_expert_cache() && expert_cache_ &&
+            !expert_cache_->clear_resident()) {
             fprintf(stderr,
                     "Engine: warning: CPU expert cache was still busy after "
                     "prefill\n");
@@ -1248,19 +1248,19 @@ Tensor LLMEngine::prefill_hidden(const std::vector<int>& token_ids,
     }
 
     Backend* saved_prefill_backend = exec_ctx_prefill_.backend;
-    bool short_ssd_cpu_prefill = false;
-    const bool switchable_ssd_accelerator =
-        moe_ssd_cache_ && accelerator_backend_ &&
-        accelerator_backend_->supports_moe_ssd_prefill_switching() &&
+    bool short_offload_cpu_prefill = false;
+    const bool switchable_offload_accelerator =
+        expert_cache_ && accelerator_backend_ &&
+        accelerator_backend_->supports_expert_prefill_switching() &&
         saved_prefill_backend == accelerator_backend_.get();
     const bool metal_weights_ready =
-        switchable_ssd_accelerator &&
+        switchable_offload_accelerator &&
         accelerator_backend_->has_weight_copies();
-    short_ssd_cpu_prefill =
-        switchable_ssd_accelerator && !native_expert_provider_ &&
+    short_offload_cpu_prefill =
+        switchable_offload_accelerator && !native_expert_provider_ &&
         (n < metal_ssd_prefill_min_tokens() ||
          (!metal_weights_ready && !metal_ssd_reload_weights()));
-    if (short_ssd_cpu_prefill) {
+    if (short_offload_cpu_prefill) {
         release_graph_temporaries(graph_prefill_, saved_prefill_backend);
         invalidate_workspace_key(exec_ctx_prefill_);
         exec_ctx_prefill_.backend = cpu_backend_.get();
@@ -1403,13 +1403,13 @@ Tensor LLMEngine::prefill_hidden(const std::vector<int>& token_ids,
     // A resident expert provider also uses this cache object. The admitted
     // verification scope owns retained CUDA outputs; its next shape/phase
     // transition retires graphs before those outputs can be recycled.
-    if (moe_ssd_cache_ && !verify_workspace.entered()) {
+    if (expert_cache_ && !verify_workspace.entered()) {
         release_graph_temporaries(graph_prefill_,
                                   exec_ctx_prefill_.backend);
         invalidate_workspace_key(exec_ctx_prefill_);
     }
-    if (decode_uses_metal_expert_cache() && moe_ssd_cache_ &&
-        !moe_ssd_cache_->clear_resident()) {
+    if (decode_uses_metal_expert_cache() && expert_cache_ &&
+        !expert_cache_->clear_resident()) {
         fprintf(stderr,
                 "Engine: warning: CPU expert cache was still busy after "
                 "prefill\n");

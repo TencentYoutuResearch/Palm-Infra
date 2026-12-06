@@ -42,7 +42,7 @@ bool MetalMoeOps::configure_ssd_io(
     if (!ssd_cache_->configure(
             package_path, capacity_bytes, max_commands_in_flight))
         return false;
-    ssd_cross_layer_prefetch_ = cross_layer_prefetch;
+    expert_cross_layer_prefetch_ = cross_layer_prefetch;
     return true;
 }
 

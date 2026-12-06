@@ -113,9 +113,9 @@ int main() {
     Tensor wr=weight(router,experts,hidden),wg=weight(sg,shared,hidden),wu=weight(su,shared,hidden),wd=weight(sd,hidden,shared),ws=weight(ss,1,hidden);
     Tensor gate=Tensor::create(Precision::NVFP4,MemoryType::EXTERNAL,2*inter,hidden,experts);
     Tensor down=Tensor::create(Precision::NVFP4,MemoryType::EXTERNAL,hidden,inter,experts);
-    gate.moe_ssd_source=&provider.gate_source;down.moe_ssd_source=&provider.down_source;
+    gate.expert_source=&provider.gate_source;down.expert_source=&provider.down_source;
     Tensor control_gate=gate,control_down=down;
-    if(canonical){control_gate.moe_ssd_source=&canonical->gate_source;control_down.moe_ssd_source=&canonical->down_source;}
+    if(canonical){control_gate.expert_source=&canonical->gate_source;control_down.expert_source=&canonical->down_source;}
     GraphNode node;node.op_type=OpType::MOE;node.params.i32={hidden,experts,2,inter,shared,0,1,1,1,1,1};
     for(int rows:{15,16,31,32,512,1024,1025,1743,2048,2049,1}) {
         Tensor x=Tensor::create(Precision::FP32,MemoryType::NONE,hidden,rows),y=x;

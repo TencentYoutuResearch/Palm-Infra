@@ -40,12 +40,12 @@ struct CliCommonOptions {
     // resident. Native GGUF can opt in separately when memory permits.
     bool lock_dense_weights = true;
     bool pin_gguf_dense_weights = false;
-    bool lock_expert_cache = kDefaultLockMoeSsdCache;
-    int ssd_cache_mb = 0;        // >0: page routed MoE experts from package
-    int ssd_io_workers = 8;      // dedicated pread workers for MoE SSD cache
-    bool ssd_cross_layer_prefetch = true;   // next-layer predictor (with global pool)
-    int ssd_shallow_cache_layers = 0;  // early MoE layers with priority cache quota
-    bool ssd_global_cache = true;   // dynamically shared cache capacity across layers
+    bool lock_expert_cache = kDefaultLockExpertCache;
+    int expert_cache_mb = 0;        // >0: page routed MoE experts from package
+    int expert_io_workers = 8;      // dedicated pread workers for MoE SSD cache
+    bool expert_cross_layer_prefetch = true;   // next-layer predictor (with global pool)
+    int expert_shallow_cache_layers = 0;  // early MoE layers with priority cache quota
+    bool expert_global_cache = true;   // dynamically shared cache capacity across layers
     bool metal_dense = false;       // selected Hy4 Q5 projections, CPU graph
     bool metal_moe_ffn = false;     // resident IQ2/IQ3 decode batches
     bool metal_ssd_full = false;    // full-Metal decode with direct Metal I/O

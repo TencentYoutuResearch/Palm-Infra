@@ -107,11 +107,11 @@ public:
 
     /// True when hybrid copy mode currently owns at least one dense weight.
     bool has_weight_copies() const override;
-    bool supports_moe_ssd_prefill_switching() const override { return true; }
+    bool supports_expert_prefill_switching() const override { return true; }
 
     /// Configure the full-Metal SSD expert cache. Metal I/O loads package
     /// ranges directly into Shared buffers consumed by routed-expert kernels.
-    bool configure_moe_ssd_io(const std::string& package_path,
+    bool configure_expert_cache_io(const std::string& package_path,
                               size_t capacity_bytes, int max_commands_in_flight,
                               bool cross_layer_prefetch) override;
 

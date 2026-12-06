@@ -110,7 +110,7 @@ void reset_profile_stats(ExecContext& ctx) {
 static void submit_hash_route(const MoePredictionTarget& target, bool demand_priority) {
     schedule_moe_hash_cross_layer_prefetch(
         *target.token_ids, *target.token_to_experts,
-        target.gate_up->moe_ssd_source, target.down->moe_ssd_source,
+        target.gate_up->expert_source, target.down->expert_source,
         target.num_experts, target.top_k, demand_priority);
 }
 

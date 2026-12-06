@@ -159,7 +159,7 @@ void MoeExpertCache::lock_read_buffer(ByteBuffer& buffer) {
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {
         std::fprintf(stderr,
-                     "MoE SSD: warning: could not lock expert cache pages: %s\n",
+                     "Expert cache: warning: could not lock expert cache pages: %s\n",
                      std::strerror(errno));
     }
 }

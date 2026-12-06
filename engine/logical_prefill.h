@@ -8,7 +8,7 @@ namespace mollm_prefill {
 inline constexpr int logical_max_tokens=2048;
 inline bool logical_config_supported(const EngineConfig& c) {
     return c.device==Device::CUDA&&c.offload_ple&&c.cuda_prefill_reclaim&&
-        c.weight_loading==WeightLoadingMode::RESIDENT&&!c.moe_ssd_cache_bytes&&
+        c.weight_loading==WeightLoadingMode::RESIDENT&&!c.expert_cache_bytes&&
         c.n_ctx>0&&c.prefill_chunk_size>=0&&c.prefill_chunk_size<=logical_max_tokens&&
         !c.static_padded&&!c.use_decode_as_prefill;
 }

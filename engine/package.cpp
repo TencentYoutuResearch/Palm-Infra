@@ -511,7 +511,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     package_weight_map_[name] = {off, sz};
                 }
             }
-            if (cfg_.moe_ssd_cache_bytes != 0 && !meta.contains("moe_expert_storage") &&
+            if (cfg_.expert_cache_bytes != 0 && !meta.contains("moe_expert_storage") &&
                 meta.value("architecture", std::string()) == "hy-v4" &&
                 meta.value("quantization", std::string()) == "gguf-native-blocks" &&
                 !derive_native_gguf_expert_storage(package_file.get(), ph, meta)) {
@@ -538,21 +538,21 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
             // Native resident experts do not require a PLE table. Keep the
             // explicit PLE offload choice for packages that actually have one.
             const bool resident_experts=cfg_.offload_ple || (cfg_.device==Device::METAL &&
-                cfg_.weight_loading==WeightLoadingMode::RESIDENT && !cfg_.moe_ssd_cache_bytes &&
+                cfg_.weight_loading==WeightLoadingMode::RESIDENT && !cfg_.expert_cache_bytes &&
                 !has_ple_weights && native_provider_capable);
             const bool paired_experts = expert_storage != meta.end() && expert_storage->is_object() &&
                 expert_storage->value("layout", std::string()) == "expert_pair_v2";
-            if (paired_experts && !cfg_.moe_ssd_cache_bytes && !resident_experts) {
-                std::fprintf(stderr, "Engine: packed NVFP4 experts require --ssd-cache-mb or --offload-ple\n");
+            if (paired_experts && !cfg_.expert_cache_bytes && !resident_experts) {
+                std::fprintf(stderr, "Engine: packed NVFP4 experts require --expert-cache-mb or --offload-ple\n");
                 return false;
             }
-            if (cfg_.moe_ssd_cache_bytes != 0 ||
+            if (cfg_.expert_cache_bytes != 0 ||
                 (resident_experts && meta.contains("moe_expert_storage"))) {
                 auto storage_it = meta.find("moe_expert_storage");
                 if (storage_it == meta.end() || !storage_it->is_object() ||
                     !storage_it->contains("layers") ||
                     !(*storage_it)["layers"].is_array()) {
-                    fprintf(stderr, "Engine: --ssd-cache-mb requires package "
+                    fprintf(stderr, "Engine: --expert-cache-mb requires package "
                                     "MoE expert storage metadata\n");
                     return false;
                 }
@@ -562,7 +562,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     return false;
                 }
                 auto cache = std::make_unique<MoeExpertCache>(cfg_.device == Device::CUDA &&
-                    cfg_.moe_expert_decode_poll && cfg_.moe_ssd_io_decode_poll);
+                    cfg_.moe_expert_decode_poll && cfg_.ssd_io_decode_poll);
                 // Full-Metal decode uses this host cache only for short CPU
                 // prefill and for carrying expert-source metadata. Giving it
                 // the full Metal arena budget temporarily doubles residency:
@@ -573,24 +573,24 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     size_t{1024} * 1024 * 1024;
                 // Resident loading computes its exact capacity after source
                 // registration, before admitting any I/O into this empty pool.
-                size_t host_cache_bytes = cfg_.moe_ssd_cache_bytes;
+                size_t host_cache_bytes = cfg_.expert_cache_bytes;
                 if (resident_experts)
                     host_cache_bytes = 1;
                 else if (cfg_.metal_ssd_full && !native_expert_provider_)
                     host_cache_bytes = std::min(host_cache_bytes,
                                                 kMetalCpuPrefillCacheBytes);
-                const bool prefetch = !resident_experts && cfg_.moe_ssd_global_cache &&
-                                      cfg_.moe_ssd_cross_layer_prefetch;
+                const bool prefetch = !resident_experts && cfg_.expert_cache_global_pool &&
+                                      cfg_.expert_cache_cross_layer_prefetch;
                 if (cfg_.moe_expert_transport && cfg_.moe_expert_transport->size() != file_size) {
                     std::fprintf(stderr, "Engine: expert transport size differs from package\n");
                     return false;
                 }
                 const bool paired_demand = paired_experts && !resident_experts;
                 const bool opened = cfg_.moe_expert_transport
-                    ? cache->open(cfg_.moe_expert_transport, host_cache_bytes, cfg_.moe_ssd_io_workers,
-                                  prefetch, cfg_.lock_moe_ssd_cache, paired_demand)
-                    : cache->open(path, host_cache_bytes, cfg_.moe_ssd_io_workers,
-                                  prefetch, cfg_.lock_moe_ssd_cache, paired_demand);
+                    ? cache->open(cfg_.moe_expert_transport, host_cache_bytes, cfg_.expert_cache_io_workers,
+                                  prefetch, cfg_.lock_expert_cache, paired_demand)
+                    : cache->open(path, host_cache_bytes, cfg_.expert_cache_io_workers,
+                                  prefetch, cfg_.lock_expert_cache, paired_demand);
                 if (!opened) return false;
                 if(native_expert_provider_) {
                     auto allocate=accelerator_backend_->weight_storage_allocator(resident_experts?
@@ -598,14 +598,14 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     if(allocate && !cache->set_weight_storage_allocator(std::move(allocate)))return false;
                 }
                 if (cfg_.metal_ssd_full &&
-                    host_cache_bytes < cfg_.moe_ssd_cache_bytes) {
+                    host_cache_bytes < cfg_.expert_cache_bytes) {
                     std::fprintf(
                         stderr,
                         "Engine: CPU prefill expert staging cache capped at "
                         "%.1f MB; full budget reserved for Metal\n",
                         host_cache_bytes / 1e6);
                 }
-                if (cfg_.lock_moe_ssd_cache) {
+                if (cfg_.lock_expert_cache) {
                     std::fprintf(stderr,
                                  "Engine: expert RAM cache pages will be locked on demand\n");
                 }
@@ -644,7 +644,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                             return false;
                         }
                         const auto& item = layer[name];
-                        MoeSsdTensorSpec spec;
+                        MoeExpertTensorSpec spec;
                         spec.weight_ref = item.value("weight", std::string());
                         spec.layer = layer_index;
                         spec.num_experts = num_experts;
@@ -798,8 +798,8 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                         "Engine: package has no MoE expert storage entries\n");
                     return false;
                 }
-                std::vector<std::pair<const MoeSsdTensorSource*,
-                                      const MoeSsdTensorSource*>> pairs;
+                std::vector<std::pair<const MoeExpertTensorSource*,
+                                      const MoeExpertTensorSource*>> pairs;
                 for (const auto& layer : (*storage_it)["layers"]) {
                     pairs.emplace_back(
                         cache->find_source(layer["gate_up"]["weight"].get<std::string>()),
@@ -809,13 +809,13 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     if (!cache->load_resident(pairs))
                         return false;
                 } else {
-                    if (!cache->set_global_capacity_pool(cfg_.moe_ssd_global_cache))
+                    if (!cache->set_global_capacity_pool(cfg_.expert_cache_global_pool))
                         return false;
 #if defined(__APPLE__)
                     // Validated for the native Hy4 CPU offload path at 4 and 8 GiB.
                     // Keep the fixed reuse reservation away from small caches;
                     // unsupported component alignment retains the existing policy.
-                    if (cfg_.device == Device::CPU && cfg_.moe_ssd_global_cache &&
+                    if (cfg_.device == Device::CPU && cfg_.expert_cache_global_pool &&
                         host_cache_bytes >= size_t{4} * 1024 * 1024 * 1024 &&
                         meta.value("architecture", std::string()) == "hy-v4" &&
                         meta.value("quantization", std::string()) == "gguf-native-blocks" &&
@@ -833,22 +833,22 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                     }
 #endif
                     if (!cache->configure_shallow_favoring(
-                            cfg_.moe_ssd_shallow_cache_layers)) {
+                            cfg_.expert_cache_shallow_cache_layers)) {
                         return false;
                     }
                     if (!cache->prepare_demand_slots(pairs)) return false;
-                    if (cfg_.moe_ssd_global_cache) {
-                        std::fprintf(stderr, "Engine: SSD cache uses a shared "
+                    if (cfg_.expert_cache_global_pool) {
+                        std::fprintf(stderr, "Engine: Expert cache uses a shared "
                                              "global capacity pool\n");
                     }
-                    if (cfg_.moe_ssd_shallow_cache_layers > 0) {
+                    if (cfg_.expert_cache_shallow_cache_layers > 0) {
                         std::fprintf(
                             stderr,
-                            "Engine: SSD cache favors the first %d MoE layers\n",
-                            cfg_.moe_ssd_shallow_cache_layers);
+                            "Engine: Expert cache favors the first %d MoE layers\n",
+                            cfg_.expert_cache_shallow_cache_layers);
                     }
                 }
-                moe_ssd_cache_ = std::move(cache);
+                expert_cache_ = std::move(cache);
             }
             // Retain all top-level scalar fields for CLI banner / display.
             // Skip "weights" (object) and any non-scalar. ints/bools are
@@ -905,7 +905,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
             stderr, "Engine: CUDA uses mmap-backed host package weights\n");
         cfg_.weight_loading = WeightLoadingMode::MMAP;
     }
-    if (cfg_.device == Device::METAL && cfg_.moe_ssd_cache_bytes == 0) {
+    if (cfg_.device == Device::METAL && cfg_.expert_cache_bytes == 0) {
         if (deepseek_v4) {
             cfg_.weight_loading = WeightLoadingMode::MMAP;
         } else if (cfg_.weight_loading == WeightLoadingMode::MMAP) {
@@ -1005,6 +1005,6 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
             "weights=%s)\n",
             path.c_str(), file_size / 1e6, package_weight_map_.size(),
             prefill_seq_len, cfg_.offload_ple ? "resident+PLE-offload" :
-                native_expert_provider_ && !cfg_.moe_ssd_cache_bytes?"native-experts+mmap":"mmap");
+                native_expert_provider_ && !cfg_.expert_cache_bytes?"native-experts+mmap":"mmap");
     return true;
 }

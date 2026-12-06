@@ -1659,8 +1659,8 @@ bool test_nvfp4_moe_provider() {
     Tensor scale = weight(shared_scale, 1, 32);
     Tensor gate = Tensor::create(Precision::NVFP4, MemoryType::EXTERNAL, 32, 32, 2);
     Tensor down = Tensor::create(Precision::NVFP4, MemoryType::EXTERNAL, 32, 16, 2);
-    gate.moe_ssd_source = &provider.gate_source;
-    down.moe_ssd_source = &provider.down_source;
+    gate.expert_source = &provider.gate_source;
+    down.expert_source = &provider.down_source;
     std::vector<float> distinct_logits(64, 0);
     distinct_logits[0] = 1.f;
     Tensor decode_router = weight(distinct_logits, 2, 32);

@@ -28,7 +28,7 @@
 // shared capacity, demand priority, expiring prefetch hints, and expert leases.
 // load_resident() also supports eagerly loading and locking the complete
 // expert set, with the same tensor layouts and no capacity-driven evictions.
-struct MoeSsdTensorSpec {
+struct MoeExpertTensorSpec {
     std::string weight_ref;
     int layer = -1;
     int num_experts = 0;
@@ -67,27 +67,27 @@ class MoeExpertCache;
 
 // Attached to an otherwise data-less aggregate expert Tensor.  It is owned by
 // MoeExpertCache and remains valid for the Engine lifetime.
-struct MoeSsdTensorSource : ExpertSource {
-    MoeSsdTensorSpec spec;
+struct MoeExpertTensorSource : ExpertSource {
+    MoeExpertTensorSpec spec;
     MoeExpertCache* cache = nullptr;
 };
 
 #if defined(__APPLE__)
 // Device registrations contain backend-specific resources but are owned by
 // the cache allocation. The cache destroys them before changing its mapping.
-struct MoeSsdBufferRegistration {
-    virtual ~MoeSsdBufferRegistration() = default;
+struct MoeExpertBufferRegistration {
+    virtual ~MoeExpertBufferRegistration() = default;
 };
 
-struct MoeSsdRegisteredBuffer {
-    MoeSsdBufferRegistration* registration = nullptr;
+struct MoeExpertRegisteredBuffer {
+    MoeExpertBufferRegistration* registration = nullptr;
     size_t payload_offset = 0;
     size_t active_bytes = 0;
 };
 
-struct MoeSsdRegisteredPair {
-    MoeSsdRegisteredBuffer gate_up;
-    MoeSsdRegisteredBuffer down;
+struct MoeExpertRegisteredPair {
+    MoeExpertRegisteredBuffer gate_up;
+    MoeExpertRegisteredBuffer down;
 };
 #endif
 
@@ -106,8 +106,8 @@ public:
     // the caller must finish GPU work before releasing it.
     bool get_or_register_borrowed_buffers(
         const ExpertLease& lease,
-        const std::function<std::unique_ptr<MoeSsdBufferRegistration>(void*, size_t)>& factory,
-        MoeSsdRegisteredPair& out);
+        const std::function<std::unique_ptr<MoeExpertBufferRegistration>(void*, size_t)>& factory,
+        MoeExpertRegisteredPair& out);
 #endif
     std::shared_ptr<ExpertReadyQueue> ready_queue(
         const ExpertSource*, const ExpertSource*, const std::vector<int>&) override;
@@ -201,11 +201,11 @@ public:
               int io_workers = 8, bool enable_cross_layer_worker = false,
               bool lock_expert_pages = false, bool paired_demand = false);
     // Serve them from any transport that exposes the package's byte range;
-    // the offsets in each MoeSsdTensorSpec address that range.
+    // the offsets in each MoeExpertTensorSpec address that range.
     bool open(std::shared_ptr<mollm::RangeTransport> transport, size_t capacity_bytes,
               int io_workers = 8, bool enable_cross_layer_worker = false,
               bool lock_expert_pages = false, bool paired_demand = false);
-    bool add_source(const MoeSsdTensorSpec& spec);
+    bool add_source(const MoeExpertTensorSpec& spec);
     // Configure after open(), before any expert I/O. Allocator owns native
     // storage; the cache writes directly through its host-visible view.
     bool set_weight_storage_allocator(HostVisibleWeightAllocator allocator);
@@ -213,11 +213,11 @@ public:
     // eagerly read and lock all pairs, and fail if any page cannot be locked.
     // Reuses the same per-expert layouts/scales as demand-paged execution.
     bool load_resident(const std::vector<std::pair<
-                       const MoeSsdTensorSource*, const MoeSsdTensorSource*>>& pairs);
+                       const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs);
     // After registering all pairs and configuring budgets, prepare uniform
     // Linux host slots where supported. Other layouts retain dynamic buffers.
     bool prepare_demand_slots(const std::vector<std::pair<
-                              const MoeSsdTensorSource*, const MoeSsdTensorSource*>>& pairs);
+                              const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs);
     // Switch from isolated per-layer quotas to one shared capacity pool.
     // Call before any expert I/O.
     bool set_global_capacity_pool(bool enabled);
@@ -239,12 +239,12 @@ public:
     // Pass true for a decode that can predict. Only consecutive such passes
     // contribute to the transport occupancy estimate.
     void begin_forward_pass(bool sample_prefetch = false);
-    const MoeSsdTensorSource* find_source(const std::string& weight_ref) const;
+    const MoeExpertTensorSource* find_source(const std::string& weight_ref) const;
 
     // Fetch a single expert pair. The output Tensors borrow cache-owned
     // storage and are valid until the next acquire() which evicts that entry.
-    bool acquire(const MoeSsdTensorSource* gate_up,
-                 const MoeSsdTensorSource* down,
+    bool acquire(const MoeExpertTensorSource* gate_up,
+                 const MoeExpertTensorSource* down,
                  int expert,
                  Tensor& gate_up_out,
                  Tensor& down_out);
@@ -253,8 +253,8 @@ public:
     // soon as jobs are queued; acquire() waits only for the specific pair it
     // needs. Call this immediately after router top-k to overlap disk reads
     // with shared-expert work and cache-hit routed work.
-    bool request_many(const MoeSsdTensorSource* gate_up,
-                      const MoeSsdTensorSource* down,
+    bool request_many(const MoeExpertTensorSource* gate_up,
+                      const MoeExpertTensorSource* down,
                       const std::vector<int>& experts);
 
     // Keep as many of the previous token's highest-confidence routes as this
@@ -263,14 +263,14 @@ public:
     // recycle unprotected/finished-layer entries first. A 1 GiB V4 cache
     // protects roughly top-1 per layer, while larger caches can retain the
     // complete route without hard-partitioning the shared pool.
-    bool retain_for_next_forward(const MoeSsdTensorSource* gate_up,
-                                 const MoeSsdTensorSource* down,
+    bool retain_for_next_forward(const MoeExpertTensorSource* gate_up,
+                                 const MoeExpertTensorSource* down,
                                  const std::vector<int>& experts,
                                  bool keep_cross_token = true);
 
     // Speculative reads are only serviced after real router requests.
-    bool prefetch_many(const MoeSsdTensorSource* gate_up,
-                       const MoeSsdTensorSource* down,
+    bool prefetch_many(const MoeExpertTensorSource* gate_up,
+                       const MoeExpertTensorSource* down,
                        const std::vector<int>& experts,
                        const std::vector<float>& confidence = {},
                        size_t prefetch_count = static_cast<size_t>(-1));
@@ -281,31 +281,31 @@ public:
 
     // A cross-layer prediction must not displace the next layer's real route
     // when its per-layer RAM window is too small for both candidate sets.
-    bool can_prefetch_pairs(const MoeSsdTensorSource* gate_up,
-                            const MoeSsdTensorSource* down,
+    bool can_prefetch_pairs(const MoeExpertTensorSource* gate_up,
+                            const MoeExpertTensorSource* down,
                             size_t pairs) const;
 
     // Number of requested pairs currently resident or loading. Used by the
     // MoE kernel to detect when its route set exceeds the per-layer window.
-    size_t resident_count(const MoeSsdTensorSource* gate_up,
-                          const MoeSsdTensorSource* down,
+    size_t resident_count(const MoeExpertTensorSource* gate_up,
+                          const MoeExpertTensorSource* down,
                           const std::vector<int>& experts) const;
 
-    bool contains(const MoeSsdTensorSource* gate_up,
-                  const MoeSsdTensorSource* down,
+    bool contains(const MoeExpertTensorSource* gate_up,
+                  const MoeExpertTensorSource* down,
                   int expert) const;
 
     // Unlike contains(), this is false while an asynchronous read is still
     // in flight. It lets compute choose an optimization that must borrow
     // several already-materialized expert pairs without introducing I/O wait.
-    bool is_ready(const MoeSsdTensorSource* gate_up,
-                  const MoeSsdTensorSource* down,
+    bool is_ready(const MoeExpertTensorSource* gate_up,
+                  const MoeExpertTensorSource* down,
                   int expert) const;
 
     // Drop a pair once its borrowed Tensor views are no longer in use. This
     // lets a small cache slide its async prefetch window forward.
-    bool release(const MoeSsdTensorSource* gate_up,
-                 const MoeSsdTensorSource* down,
+    bool release(const MoeExpertTensorSource* gate_up,
+                 const MoeExpertTensorSource* down,
                  int expert);
 
     size_t capacity_bytes() const { return capacity_bytes_; }
@@ -326,7 +326,7 @@ private:
     struct ReadyQueue;
     void release_lease(void*) noexcept override;
     void release_consumed_lease(void*, uint64_t use) noexcept override;
-    bool acquire_impl(const MoeSsdTensorSource*, const MoeSsdTensorSource*, int,
+    bool acquire_impl(const MoeExpertTensorSource*, const MoeExpertTensorSource*, int,
                       Tensor&, Tensor&, Entry** pinned_entry, bool wait, uint64_t* use = nullptr);
     struct ByteBuffer;
     struct BufferPool;
@@ -343,8 +343,8 @@ private:
     // Unissued candidates carry no cache slot. They share the target's
     // lifetime with the ranking used for feedback at its real route.
     struct PredictionRecord {
-        const MoeSsdTensorSource* gate = nullptr;
-        const MoeSsdTensorSource* down = nullptr;
+        const MoeExpertTensorSource* gate = nullptr;
+        const MoeExpertTensorSource* down = nullptr;
         std::vector<int> experts;
         std::vector<float> confidence;
         // Only cold positions in the ranked prefix can initiate a read.
@@ -382,26 +382,26 @@ private:
         bool speculative = false;
     };
 
-    bool valid_pair(const MoeSsdTensorSource* gate_up,
-                    const MoeSsdTensorSource* down,
+    bool valid_pair(const MoeExpertTensorSource* gate_up,
+                    const MoeExpertTensorSource* down,
                     int expert) const;
-    bool offer_prediction_locked(const MoeSsdTensorSource* gate, const MoeSsdTensorSource* down,
+    bool offer_prediction_locked(const MoeExpertTensorSource* gate, const MoeExpertTensorSource* down,
                                  uint64_t epoch, const std::vector<int>& ranked,
                                  const std::vector<float>& confidence, size_t count,
                                  bool learn = true);
     void score_prediction_locked(int layer, const std::vector<int>& actual);
     size_t recommended_prefetch_count_locked(size_t count) const;
-    bool can_prefetch_pairs_locked(const MoeSsdTensorSource*, const MoeSsdTensorSource*,
+    bool can_prefetch_pairs_locked(const MoeExpertTensorSource*, const MoeExpertTensorSource*,
                                    size_t pairs) const;
     void advance_epoch_locked();
     void admit_next_hint_locked();
-    Entry* find_entry_locked(const MoeSsdTensorSource* gate_up,
-                             const MoeSsdTensorSource* down, int expert);
-    const Entry* find_entry_locked(const MoeSsdTensorSource* gate_up,
-                                   const MoeSsdTensorSource* down,
+    Entry* find_entry_locked(const MoeExpertTensorSource* gate_up,
+                             const MoeExpertTensorSource* down, int expert);
+    const Entry* find_entry_locked(const MoeExpertTensorSource* gate_up,
+                                   const MoeExpertTensorSource* down,
                                    int expert) const;
-    Entry* reserve_entry_locked(const MoeSsdTensorSource* gate_up,
-                                const MoeSsdTensorSource* down, int expert,
+    Entry* reserve_entry_locked(const MoeExpertTensorSource* gate_up,
+                                const MoeExpertTensorSource* down, int expert,
                                 bool speculative = false,
                                 float prediction_confidence = 0.0f);
     std::unique_ptr<Entry> remove_entry_locked(Entry* entry,
@@ -439,7 +439,7 @@ private:
     void io_worker_main(int worker_index);
     void cross_layer_worker_main();
     void stop_io_workers();
-    Tensor make_tensor(const MoeSsdTensorSource& source,
+    Tensor make_tensor(const MoeExpertTensorSource& source,
                        const uint8_t* data,
                        const uint8_t* scales) const;
 
@@ -497,7 +497,7 @@ private:
     std::deque<std::function<void()>> cross_layer_tasks_;
     std::vector<std::thread> io_workers_;
     std::thread cross_layer_worker_;
-    std::unordered_map<std::string, MoeSsdTensorSource> sources_;
+    std::unordered_map<std::string, MoeExpertTensorSource> sources_;
     std::unordered_set<int> layers_;
     std::unordered_map<int, LayerLayout> layer_layouts_;
     // Empty means the legacy equal-per-layer layout. Otherwise each value is

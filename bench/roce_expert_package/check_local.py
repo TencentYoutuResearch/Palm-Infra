@@ -19,10 +19,10 @@ with (out/"local-references.csv").open("w") as f:
             log = out/f"local-{device}-{i}.log"
             with log.open("w") as fp:
                 subprocess.run([repo/"build_cuda/mollm_bench",
-                                "--device",device,"--package",package,"--prompt",prompt,"--ssd-cache-mb","4096",
-                                "--threads","8","--ssd-io-workers","1","--warmup","0","--repeat","1",
+                                "--device",device,"--package",package,"--prompt",prompt,"--expert-cache-mb","4096",
+                                "--threads","8","--expert-io-workers","1","--warmup","0","--repeat","1",
                                 "--temperature","0","--max-new-tokens","8","--n-ctx","32768",
-                                "--no-ssd-cross-layer-prefetch","--print-token-ids"],stdout=fp,stderr=subprocess.STDOUT,
+                                "--no-expert-cross-layer-prefetch","--print-token-ids"],stdout=fp,stderr=subprocess.STDOUT,
                                env={**os.environ,"MOLLM_SSD_DIRECT_IO":"1"},check=True)
             data = log.read_text()
             ids = re.search(r"^generated_token_ids=(.*)$",data,re.M)[1]

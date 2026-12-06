@@ -146,10 +146,10 @@ public:
     virtual bool has_weight_copies() const { return false; }
     // Unified-memory backends may switch short SSD-MoE prefills to CPU while
     // retaining or rebuilding dense accelerator weight copies for long runs.
-    virtual bool supports_moe_ssd_prefill_switching() const { return false; }
+    virtual bool supports_expert_prefill_switching() const { return false; }
     // Native expert compute can consume host leases from any range transport.
     virtual bool supports_provider_moe(Precision) const { return false; }
-    virtual bool configure_moe_ssd_io(const std::string&, size_t, int, bool) {
+    virtual bool configure_expert_cache_io(const std::string&, size_t, int, bool) {
         return false;
     }
     // Backends that do not override this retain their established reference

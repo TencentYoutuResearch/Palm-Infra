@@ -132,7 +132,7 @@ struct Tensor {
     const void* sparse_data = nullptr; // optional [N/8,K,8] sparse-A GEMV layout
     // Provider-owned expert source. The historical field name is retained;
     // compute uses ExpertProvider rather than a concrete SSD cache.
-    const ExpertSource* moe_ssd_source = nullptr;
+    const ExpertSource* expert_source = nullptr;
 
     // -----------------------------------------------------------------------
     // factory

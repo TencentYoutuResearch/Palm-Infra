@@ -411,7 +411,7 @@ static bool validate_inputs(const std::vector<const Tensor*>& inputs,
         // Routed expert aggregates may be data-less: their provider supplies
         // one selected expert pair at a time.
         bool is_provider_expert = (i == 2 || i == 3) && inputs[i] &&
-                             inputs[i]->moe_ssd_source != nullptr;
+                             inputs[i]->expert_source != nullptr;
         if (!inputs[i] || (!inputs[i]->data && !is_provider_expert)) {
             std::fprintf(stderr, "MOE: missing input %zu\n", i);
             return false;
@@ -659,8 +659,8 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         experts_gate_up.prec == Precision::NVFP4;
     if (experts_gate_up.prec == Precision::MXFP4 && g_mollm_force_fp32_acc)
         host_moe_ffn = nullptr;
-    const auto* gate_up_source = experts_gate_up.moe_ssd_source;
-    const auto* down_source = experts_down.moe_ssd_source;
+    const auto* gate_up_source = experts_gate_up.expert_source;
+    const auto* down_source = experts_down.expert_source;
     const bool use_provider = gate_up_source || down_source;
     if (use_provider && (!gate_up_source || !down_source || !gate_up_source->provider ||
                     gate_up_source->provider != down_source->provider)) {

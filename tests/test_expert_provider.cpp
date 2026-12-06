@@ -107,8 +107,8 @@ void test_prediction_snapshot() {
         Tensor input = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, 1, 1, 1, 1, &value);
         Tensor router = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, 2, 1, 1, 1, weights);
         Tensor gate, down;
-        gate.moe_ssd_source = &provider.gate_source;
-        down.moe_ssd_source = &provider.down_source;
+        gate.expert_source = &provider.gate_source;
+        down.expert_source = &provider.down_source;
         MoePredictionTarget target;
         target.gate_up = &gate;
         target.down = &down;
@@ -164,8 +164,8 @@ void test_gated_residual_prediction() {
         auto r = node(OpType::CONSTANT, {}, 2, hidden_width, {}, router.data());
         auto gu = node(OpType::CONSTANT, {}, 1, 1, {});
         auto dw = node(OpType::CONSTANT, {}, 1, 1, {});
-        graph.runtime.tensors[gu].moe_ssd_source = &provider.gate_source;
-        graph.runtime.tensors[dw].moe_ssd_source = &provider.down_source;
+        graph.runtime.tensors[gu].expert_source = &provider.gate_source;
+        graph.runtime.tensors[dw].expert_source = &provider.down_source;
         auto source_norm = node(OpType::GROUP_RMS_NORM, {x,g}, wide, 1, {hidden_width});
         auto source_hidden = node(OpType::GR_REDUCE, {source_norm,x}, hidden_width, 1, {hidden_width,2});
         auto previous = node(OpType::MOE, {source_hidden,r,gu,dw}, hidden_width, 1, {hidden_width,2,1});
@@ -279,8 +279,8 @@ void run_case(bool threaded, bool readiness_changed, bool read_failed, bool dela
                                  2, 2, 1, 1, nullptr);
     Tensor down = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                                  2, 1, 1, 1, nullptr);
-    gate.moe_ssd_source = &provider.gate_source;
-    down.moe_ssd_source = &provider.down_source;
+    gate.expert_source = &provider.gate_source;
+    down.expert_source = &provider.down_source;
     Tensor output = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
                                    1, 1, 1, 1, &result);
     ThreadPool pool(2);

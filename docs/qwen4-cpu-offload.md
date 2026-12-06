@@ -13,7 +13,7 @@ MOLLM_QUANT_HELPER=build/mollm-quantize python models/qwen4_exp.py \
   --prefill-seq-len 32 --n-ctx 2048 --nvfp4-method max
 
 build/mollm_bench --package qwen4_nvfp4.mollm --device cpu \
-  --ssd-cache-mb 4096 --threads 4 --n-ctx 2048 \
+  --expert-cache-mb 4096 --threads 4 --n-ctx 2048 \
   --prompt '请用两句话介绍你自己。' --no-think --max-new-tokens 64
 ```
 
@@ -87,7 +87,7 @@ immediate host-slot recycling and more than eight selected experts across waves.
 
 Validation: all 103 CTests pass, including CPU/Metal numerical comparisons,
 provider lifetime tests and native-only rejection. A real-model smoke test with
-`--device metal --require-native --ssd-cache-mb 512 --n-ctx 2048`, prompt
+`--device metal --require-native --expert-cache-mb 512 --n-ctx 2048`, prompt
 `请用两句话介绍你自己。`, greedy sampling and 32 generated tokens matches the
 frozen CPU token IDs exactly. It also exposed and fixed the GDN fused decode
 kernel ignoring sigmoid output gating. Smoke throughput was approximately
@@ -122,7 +122,7 @@ This is another single-run observation, not a repeated performance comparison.
 
 Metal now accepts `--offload-ple` for native provider-supported MoE precisions.
 It eagerly loads and locks every expert and dense non-PLE weight, leaving the
-PLE table pageable. It is incompatible with `--mmap` and `--ssd-cache-mb`.
+PLE table pageable. It is incompatible with `--mmap` and `--expert-cache-mb`.
 The original profiling below used host residency and temporary GPU copies;
 the native allocation implementation described below replaces that path.
 

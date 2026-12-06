@@ -68,7 +68,7 @@ int main(int argc,char** argv) {
             case 1:bad.offload_ple=false;break;
             case 2:bad.cuda_prefill_reclaim=false;break;
             case 3:bad.weight_loading=WeightLoadingMode::MMAP;break;
-            case 4:bad.moe_ssd_cache_bytes=1;break;
+            case 4:bad.expert_cache_bytes=1;break;
             case 5:bad.prefill_chunk_size=-1;break;
             case 6:bad.n_ctx=0;break;
             case 7:bad.prefill_chunk_size=2049;break;

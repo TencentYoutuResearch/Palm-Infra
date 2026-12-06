@@ -180,7 +180,7 @@ bool CudaBackend::dispatch_moe_pair(const GraphNode& node,
         if (!a[i] || !b[i] || a[i]->data != b[i]->data ||
             a[i]->device.buffer != b[i]->device.buffer ||
             a[i]->device.offset != b[i]->device.offset ||
-            a[i]->moe_ssd_source != b[i]->moe_ssd_source ||
+            a[i]->expert_source != b[i]->expert_source ||
             a[i]->prec != b[i]->prec || !same_shape(*a[i], *b[i])) return false;
     }
     if (a[2]->prec != Precision::NVFP4 || a[3]->prec != Precision::NVFP4 ||
@@ -264,8 +264,8 @@ bool CudaBackend::try_nvfp4_moe(
         inputs[0]->shape[1] <= 0 || inputs[2]->prec != Precision::NVFP4 ||
         inputs[3]->prec != Precision::NVFP4)
         return false;
-    const ExpertSource* gate_source = inputs[2]->moe_ssd_source;
-    const ExpertSource* down_source = inputs[3]->moe_ssd_source;
+    const ExpertSource* gate_source = inputs[2]->expert_source;
+    const ExpertSource* down_source = inputs[3]->expert_source;
     if (!gate_source || !down_source || !gate_source->provider ||
         gate_source->provider != down_source->provider) return false;
     // Prefer calibrated native NVFP4 prefill MMA when the device and package

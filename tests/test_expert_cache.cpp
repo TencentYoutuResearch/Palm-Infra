@@ -49,8 +49,8 @@ bool wait_until(Predicate predicate,
     return true;
 }
 
-MoeSsdTensorSpec spec(const char* name, uint64_t offset) {
-    MoeSsdTensorSpec out;
+MoeExpertTensorSpec spec(const char* name, uint64_t offset) {
+    MoeExpertTensorSpec out;
     out.weight_ref = name;
     out.layer = 0;
     out.num_experts = 3;
@@ -439,7 +439,7 @@ void test_demand_slots() {
 
 // Reuse, completed prefetch and readiness describe different events.
 void test_readiness_counters() {
-    const std::string path = "/tmp/mollm_test_moe_ssd_readiness.bin";
+    const std::string path = "/tmp/mollm_test_expert_cache_readiness.bin";
     { std::ofstream out(path, std::ios::binary);
       const uint16_t data[12] = {}; out.write(reinterpret_cast<const char*>(data), sizeof(data)); }
     MoeExpertCache cache;
@@ -486,7 +486,7 @@ void test_readiness_counters() {
 #if defined(__APPLE__)
 void test_aligned_reads() {
     const size_t page = static_cast<size_t>(getpagesize());
-    const std::string path = "/tmp/mollm_test_moe_ssd_aligned.bin";
+    const std::string path = "/tmp/mollm_test_expert_cache_aligned.bin";
     std::vector<uint8_t> bytes(16 * page + 74);
     for (size_t i = 0; i < bytes.size(); ++i)
         bytes[i] = static_cast<uint8_t>(i * 23 + i / page + i / 4096);
@@ -586,7 +586,7 @@ int main() {
 #if defined(__APPLE__)
     test_aligned_reads();
 #endif
-    const std::string path = "/tmp/mollm_test_moe_ssd.bin";
+    const std::string path = "/tmp/mollm_test_expert_cache.bin";
     // Three gate expert slices, then three down slices. The values are raw
     // fp16 bit patterns; the cache must preserve their byte ordering exactly.
     const uint16_t contents[] = {
@@ -915,7 +915,7 @@ int main() {
     // retain exact payload bytes, and leave cache capacity available.
     {
         const size_t page = static_cast<size_t>(getpagesize());
-        const std::string resized_path = "/tmp/mollm_test_moe_ssd_resized.bin";
+        const std::string resized_path = "/tmp/mollm_test_expert_cache_resized.bin";
         std::vector<uint8_t> bytes(24 * page);
         for (size_t i = 0; i < bytes.size(); ++i)
             bytes[i] = static_cast<uint8_t>(i * 17 + i / page);
@@ -1007,7 +1007,7 @@ int main() {
     // of the total budget. Exercise payloads, lease pins, clear and reopen.
     {
         const size_t page = static_cast<size_t>(getpagesize());
-        const std::string path = "/tmp/mollm_test_moe_ssd_pool.bin";
+        const std::string path = "/tmp/mollm_test_expert_cache_pool.bin";
         std::vector<uint8_t> bytes(24 * page);
         for (size_t i = 0; i < bytes.size(); ++i)
             bytes[i] = static_cast<uint8_t>(i * 31 + i / page);
@@ -1039,16 +1039,16 @@ int main() {
             ExpertLease lease;
             check(!cache.borrow(g, g, 0, lease), "pool pair margin excludes duplicate source aliases");
             check(cache.borrow(g, d, 0, lease), "borrow pool-backed expert");
-            struct TestRegistration final : MoeSsdBufferRegistration {};
+            struct TestRegistration final : MoeExpertBufferRegistration {};
             int registrations = 0;
             const auto register_buffer = [&](void* address, size_t bytes)
-                    -> std::unique_ptr<MoeSsdBufferRegistration> {
+                    -> std::unique_ptr<MoeExpertBufferRegistration> {
                 check(address != nullptr && bytes >= page,
                       "registration receives readable allocation prefix");
                 ++registrations;
                 return std::make_unique<TestRegistration>();
             };
-            MoeSsdRegisteredPair registered;
+            MoeExpertRegisteredPair registered;
             check(!cache.get_or_register_borrowed_buffers(
                       ExpertLease{}, register_buffer, registered) &&
                   !registered.gate_up.registration && registrations == 0,
@@ -1150,7 +1150,7 @@ int main() {
     // Native GGUF blocks have no scale sidecar. Expert-major Q8_0 rows must
     // retain their exact bytes when read into the asynchronous cache.
     {
-        const std::string gguf_path = "/tmp/mollm_test_moe_ssd_gguf.bin";
+        const std::string gguf_path = "/tmp/mollm_test_expert_cache_gguf.bin";
         std::vector<uint8_t> bytes(4 * 34, 0);
         for (int block = 0; block < 4; ++block) {
             bytes[block * 34 + 1] = 0x3c; // fp16 scale = 1
@@ -1164,7 +1164,7 @@ int main() {
                       static_cast<std::streamsize>(bytes.size()));
         }
         auto gguf_spec = [](const char* name, uint64_t offset) {
-            MoeSsdTensorSpec out;
+            MoeExpertTensorSpec out;
             out.weight_ref = name;
             out.layer = 0;
             out.num_experts = 2;
@@ -1201,7 +1201,7 @@ int main() {
     // Direct BG128 blocks carry their own scales. The SSD cache should accept
     // a source without a duplicate scale sidecar and expose a tensor that
     // dispatches through the embedded-scale kernels.
-    const std::string bg128_path = "/tmp/mollm_test_moe_ssd_bg128.bin";
+    const std::string bg128_path = "/tmp/mollm_test_expert_cache_bg128.bin";
     {
         constexpr size_t block_bytes = 544;
         std::vector<uint8_t> bg128_contents(2 * block_bytes);
@@ -1211,7 +1211,7 @@ int main() {
                       static_cast<std::streamsize>(bg128_contents.size()));
         }
         auto bg128_spec = [&](const char* name, uint64_t offset) {
-            MoeSsdTensorSpec out;
+            MoeExpertTensorSpec out;
             out.weight_ref = name;
             out.layer = 0;
             out.num_experts = 1;
@@ -1232,8 +1232,8 @@ int main() {
         check(cache.add_source(bg128_spec("bg128_gate", 0)) &&
                   cache.add_source(bg128_spec("bg128_down", block_bytes)),
               "add BG128 sources without scale sidecars");
-        const MoeSsdTensorSource* gate = cache.find_source("bg128_gate");
-        const MoeSsdTensorSource* down = cache.find_source("bg128_down");
+        const MoeExpertTensorSource* gate = cache.find_source("bg128_gate");
+        const MoeExpertTensorSource* down = cache.find_source("bg128_down");
         Tensor gu, dw;
         check(cache.acquire(gate, down, 0, gu, dw),
               "load embedded-scale BG128 expert");
@@ -1258,7 +1258,7 @@ int main() {
     // Native MXFP4 experts keep one raw E8M0 byte per 32-value block.
     {
         const std::string mxfp4_path =
-            "/tmp/mollm_test_moe_ssd_mxfp4.bin";
+            "/tmp/mollm_test_expert_cache_mxfp4.bin";
         std::vector<uint8_t> bytes(34, 0x22); // E2M1 value 1 in both nibbles
         bytes[32] = 127; // gate scale = 1
         bytes[33] = 127; // down scale = 1
@@ -1269,7 +1269,7 @@ int main() {
         }
         auto mx_spec = [](const char* name, uint64_t data_offset,
                           uint64_t scale_offset) {
-            MoeSsdTensorSpec out;
+            MoeExpertTensorSpec out;
             out.weight_ref = name;
             out.layer = 0;
             out.num_experts = 1;
@@ -1329,7 +1329,7 @@ int main() {
             scales.data() + rows * (cols / 16));
         for (int row = 0; row < rows; ++row) row_scales[row] = 1.0f;
         const std::string nvfp4_path =
-            "/tmp/mollm_test_moe_ssd_nvfp4_pair.bin";
+            "/tmp/mollm_test_expert_cache_nvfp4_pair.bin";
         {
             std::ofstream out(nvfp4_path, std::ios::binary);
             out.write(reinterpret_cast<const char*>(pair_packed.data()),
@@ -1343,7 +1343,7 @@ int main() {
         }
         auto nv_spec = [&](const char* name, uint64_t data_offset,
                            uint64_t scales_offset) {
-            MoeSsdTensorSpec out;
+            MoeExpertTensorSpec out;
             out.weight_ref = name;
             out.layer = 0;
             out.num_experts = 1;
@@ -1436,7 +1436,7 @@ int main() {
     // than treating the intervening sidecar bytes as matrix data.
     {
         const std::string interleaved_path =
-            "/tmp/mollm_test_moe_ssd_interleaved.bin";
+            "/tmp/mollm_test_expert_cache_interleaved.bin";
         std::vector<uint16_t> interleaved(24, 0xffff);
         for (int expert = 0; expert < 3; ++expert) {
             interleaved[expert * 4] =
@@ -1479,8 +1479,8 @@ int main() {
         check(cache.open(path, 16), "open cache");  // holds exactly two expert pairs
         check(cache.add_source(spec("./gate", 0)), "add gate source");
         check(cache.add_source(spec("./down", 6 * sizeof(uint16_t))), "add down source");
-        const MoeSsdTensorSource* gate = cache.find_source("gate");
-        const MoeSsdTensorSource* down = cache.find_source("./down");
+        const MoeExpertTensorSource* gate = cache.find_source("gate");
+        const MoeExpertTensorSource* down = cache.find_source("./down");
         check(gate && down, "find normalized source refs");
 
         Tensor gu, dw;
@@ -1527,8 +1527,8 @@ int main() {
         check(cache.add_source(spec("gate", 0)), "add sliding-window gate source");
         check(cache.add_source(spec("down", 6 * sizeof(uint16_t))),
               "add sliding-window down source");
-        const MoeSsdTensorSource* gate = cache.find_source("gate");
-        const MoeSsdTensorSource* down = cache.find_source("down");
+        const MoeExpertTensorSource* gate = cache.find_source("gate");
+        const MoeExpertTensorSource* down = cache.find_source("down");
         check(gate && down, "find sliding-window sources");
         check(cache.request_many(gate, down, {0, 1, 2}), "queue sliding-window routes");
         check(cache.resident_count(gate, down, {0, 1, 2}) == 2,
@@ -1557,8 +1557,8 @@ int main() {
         check(cache.add_source(spec("gate", 0)), "add coalesced gate source");
         check(cache.add_source(spec("down", 6 * sizeof(uint16_t))),
               "add coalesced down source");
-        const MoeSsdTensorSource* gate = cache.find_source("gate");
-        const MoeSsdTensorSource* down = cache.find_source("down");
+        const MoeExpertTensorSource* gate = cache.find_source("gate");
+        const MoeExpertTensorSource* down = cache.find_source("down");
         check(gate && down, "find coalesced sources");
         check(cache.request_many(gate, down, {0, 1, 2}),
               "queue adjacent coalesced expert requests");
@@ -1587,8 +1587,8 @@ int main() {
         check(cache.open(path, 8, 2), "open one-entry async cache");
         check(cache.add_source(spec("gate", 0)), "add async gate source");
         check(cache.add_source(spec("down", 6 * sizeof(uint16_t))), "add async down source");
-        const MoeSsdTensorSource* gate = cache.find_source("gate");
-        const MoeSsdTensorSource* down = cache.find_source("down");
+        const MoeExpertTensorSource* gate = cache.find_source("gate");
+        const MoeExpertTensorSource* down = cache.find_source("down");
         check(gate && down, "find async sources");
         check(cache.request_many(gate, down, {0, 1, 2}), "queue async expert requests");
 
@@ -1612,9 +1612,9 @@ int main() {
                   cache.add_source(
                       spec("hash_down", 6 * sizeof(uint16_t))),
               "add exact hash-prefetch sources");
-        const MoeSsdTensorSource* gate =
+        const MoeExpertTensorSource* gate =
             cache.find_source("hash_gate");
-        const MoeSsdTensorSource* down =
+        const MoeExpertTensorSource* down =
             cache.find_source("hash_down");
         int32_t token_id = 1;
         const int32_t lookup[] = {
@@ -1665,8 +1665,8 @@ int main() {
         check(cache.add_source(spec("retry_gate", 0)), "add retry gate source");
         check(cache.add_source(spec("retry_down", 6 * sizeof(uint16_t))),
               "add retry down source");
-        const MoeSsdTensorSource* gate = cache.find_source("retry_gate");
-        const MoeSsdTensorSource* down = cache.find_source("retry_down");
+        const MoeExpertTensorSource* gate = cache.find_source("retry_gate");
+        const MoeExpertTensorSource* down = cache.find_source("retry_down");
 
         {
             std::ofstream empty(path, std::ios::binary | std::ios::trunc);
@@ -1708,10 +1708,10 @@ int main() {
         check(cache.configure_shallow_favoring(1), "configure shallow-favoring layout");
         check(cache.layer_capacity_bytes(0) == 24 && cache.layer_capacity_bytes(1) == 8,
               "shallow layer receives the surplus cache budget");
-        const MoeSsdTensorSource* g0 = cache.find_source("gate0");
-        const MoeSsdTensorSource* d0 = cache.find_source("down0");
-        const MoeSsdTensorSource* g1 = cache.find_source("gate1");
-        const MoeSsdTensorSource* d1 = cache.find_source("down1");
+        const MoeExpertTensorSource* g0 = cache.find_source("gate0");
+        const MoeExpertTensorSource* d0 = cache.find_source("down0");
+        const MoeExpertTensorSource* g1 = cache.find_source("gate1");
+        const MoeExpertTensorSource* d1 = cache.find_source("down1");
         check(cache.request_many(g0, d0, {0, 1, 2}), "queue shallow layer routes");
         check(cache.request_many(g1, d1, {0, 1, 2}), "queue deep layer routes");
         check(cache.resident_count(g0, d0, {0, 1, 2}) == 3,
@@ -1736,10 +1736,10 @@ int main() {
               cache.add_source(gate1) && cache.add_source(down1),
               "add global-pool sources");
         check(cache.set_global_capacity_pool(true), "enable global capacity pool");
-        const MoeSsdTensorSource* g0 = cache.find_source("global_gate0");
-        const MoeSsdTensorSource* d0 = cache.find_source("global_down0");
-        const MoeSsdTensorSource* g1 = cache.find_source("global_gate1");
-        const MoeSsdTensorSource* d1 = cache.find_source("global_down1");
+        const MoeExpertTensorSource* g0 = cache.find_source("global_gate0");
+        const MoeExpertTensorSource* d0 = cache.find_source("global_down0");
+        const MoeExpertTensorSource* g1 = cache.find_source("global_gate1");
+        const MoeExpertTensorSource* d1 = cache.find_source("global_down1");
         check(cache.request_many(g0, d0, {0, 1, 2}), "fill global cache from layer zero");
         Tensor gu, dw;
         check(cache.acquire(g0, d0, 0, gu, dw) && cache.acquire(g0, d0, 1, gu, dw) &&
@@ -1780,17 +1780,17 @@ int main() {
               "add forward-aware cache sources");
         check(cache.set_global_capacity_pool(true),
               "enable forward-aware global pool");
-        const MoeSsdTensorSource* g0 =
+        const MoeExpertTensorSource* g0 =
             cache.find_source("forward_gate0");
-        const MoeSsdTensorSource* d0 =
+        const MoeExpertTensorSource* d0 =
             cache.find_source("forward_down0");
-        const MoeSsdTensorSource* g1 =
+        const MoeExpertTensorSource* g1 =
             cache.find_source("forward_gate1");
-        const MoeSsdTensorSource* d1 =
+        const MoeExpertTensorSource* d1 =
             cache.find_source("forward_down1");
-        const MoeSsdTensorSource* g2 =
+        const MoeExpertTensorSource* g2 =
             cache.find_source("forward_gate2");
-        const MoeSsdTensorSource* d2 =
+        const MoeExpertTensorSource* d2 =
             cache.find_source("forward_down2");
         Tensor gu, dw;
         check(cache.acquire(g1, d1, 0, gu, dw) &&
@@ -1833,17 +1833,17 @@ int main() {
               "add retained-route cache sources");
         check(cache.set_global_capacity_pool(true),
               "enable retained-route global pool");
-        const MoeSsdTensorSource* g0 =
+        const MoeExpertTensorSource* g0 =
             cache.find_source("retained_gate0");
-        const MoeSsdTensorSource* d0 =
+        const MoeExpertTensorSource* d0 =
             cache.find_source("retained_down0");
-        const MoeSsdTensorSource* g1 =
+        const MoeExpertTensorSource* g1 =
             cache.find_source("retained_gate1");
-        const MoeSsdTensorSource* d1 =
+        const MoeExpertTensorSource* d1 =
             cache.find_source("retained_down1");
-        const MoeSsdTensorSource* g2 =
+        const MoeExpertTensorSource* g2 =
             cache.find_source("retained_gate2");
-        const MoeSsdTensorSource* d2 =
+        const MoeExpertTensorSource* d2 =
             cache.find_source("retained_down2");
         Tensor gu, dw;
         check(cache.retain_for_next_forward(g0, d0, {0, 1}) &&
@@ -1885,13 +1885,13 @@ int main() {
                   cache.add_source(gate1) && cache.add_source(down1) &&
                   cache.set_global_capacity_pool(true),
               "configure exact-route retention cache");
-        const MoeSsdTensorSource* g0 =
+        const MoeExpertTensorSource* g0 =
             cache.find_source("exact_retain_gate0");
-        const MoeSsdTensorSource* d0 =
+        const MoeExpertTensorSource* d0 =
             cache.find_source("exact_retain_down0");
-        const MoeSsdTensorSource* g1 =
+        const MoeExpertTensorSource* g1 =
             cache.find_source("exact_retain_gate1");
-        const MoeSsdTensorSource* d1 =
+        const MoeExpertTensorSource* d1 =
             cache.find_source("exact_retain_down1");
         Tensor gu, dw;
         check(cache.retain_for_next_forward(g0, d0, {0, 1}) &&
@@ -1934,17 +1934,17 @@ int main() {
                   "add pressure-adaptive cache sources");
             check(cache.set_global_capacity_pool(true),
                   "enable pressure-adaptive global pool");
-            const MoeSsdTensorSource* g0 =
+            const MoeExpertTensorSource* g0 =
                 cache.find_source("pressure_gate0");
-            const MoeSsdTensorSource* d0 =
+            const MoeExpertTensorSource* d0 =
                 cache.find_source("pressure_down0");
-            const MoeSsdTensorSource* g1 =
+            const MoeExpertTensorSource* g1 =
                 cache.find_source("pressure_gate1");
-            const MoeSsdTensorSource* d1 =
+            const MoeExpertTensorSource* d1 =
                 cache.find_source("pressure_down1");
-            const MoeSsdTensorSource* g2 =
+            const MoeExpertTensorSource* g2 =
                 cache.find_source("pressure_gate2");
-            const MoeSsdTensorSource* d2 =
+            const MoeExpertTensorSource* d2 =
                 cache.find_source("pressure_down2");
             Tensor gu, dw;
             check(cache.acquire(g0, d0, 0, gu, dw) &&
@@ -2009,9 +2009,9 @@ int main() {
               "add route-protection sources");
         check(cache.set_global_capacity_pool(true),
               "enable route-protection global pool");
-        const MoeSsdTensorSource* gate =
+        const MoeExpertTensorSource* gate =
             cache.find_source("route_gate");
-        const MoeSsdTensorSource* down =
+        const MoeExpertTensorSource* down =
             cache.find_source("route_down");
         Tensor gu, dw;
         check(cache.acquire(gate, down, 0, gu, dw) &&
@@ -2034,8 +2034,8 @@ int main() {
         check(cache.add_source(spec("clear_gate", 0)) &&
               cache.add_source(spec("clear_down", 6 * sizeof(uint16_t))),
               "add clear-resident sources");
-        const MoeSsdTensorSource* gate = cache.find_source("clear_gate");
-        const MoeSsdTensorSource* down = cache.find_source("clear_down");
+        const MoeExpertTensorSource* gate = cache.find_source("clear_gate");
+        const MoeExpertTensorSource* down = cache.find_source("clear_down");
         Tensor gu, dw;
         check(cache.acquire(gate, down, 0, gu, dw),
               "populate clear-resident cache");
@@ -2058,8 +2058,8 @@ int main() {
         check(cache.add_source(spec("adaptive_gate", 0)) &&
               cache.add_source(spec("adaptive_down", 6 * sizeof(uint16_t))),
               "add adaptive-prediction sources");
-        const MoeSsdTensorSource* gate = cache.find_source("adaptive_gate");
-        const MoeSsdTensorSource* down = cache.find_source("adaptive_down");
+        const MoeExpertTensorSource* gate = cache.find_source("adaptive_gate");
+        const MoeExpertTensorSource* down = cache.find_source("adaptive_down");
         for (int sample = 0; sample < 128; ++sample) {
             cache.begin_forward_pass();
             check(cache.prefetch_many(gate, down, {0, 1}, {1.0f, 0.5f}, 0),
@@ -2088,8 +2088,8 @@ int main() {
         check(cache.add_source(spec("useful_gate", 0)) &&
                   cache.add_source(spec("useful_down", 6 * sizeof(uint16_t))),
               "add useful-prefetch sources");
-        const MoeSsdTensorSource* gate = cache.find_source("useful_gate");
-        const MoeSsdTensorSource* down = cache.find_source("useful_down");
+        const MoeExpertTensorSource* gate = cache.find_source("useful_gate");
+        const MoeExpertTensorSource* down = cache.find_source("useful_down");
         check(cache.prefetch_many(gate, down, {0}, {1.0f}),
               "queue useful speculative expert");
         check(wait_until([&] { return cache.stats().bytes_read >= 8; }),
@@ -2114,8 +2114,8 @@ int main() {
               "add cache-statistics sources");
         check(cache.set_global_capacity_pool(true),
               "enable cache-statistics global pool");
-        const MoeSsdTensorSource* gate = cache.find_source("stats_gate");
-        const MoeSsdTensorSource* down = cache.find_source("stats_down");
+        const MoeExpertTensorSource* gate = cache.find_source("stats_gate");
+        const MoeExpertTensorSource* down = cache.find_source("stats_down");
         check(cache.prefetch_many(gate, down, {0}, {1.0f}),
               "queue unused speculative expert");
         check(wait_until([&] { return cache.stats().bytes_read >= 8; }),

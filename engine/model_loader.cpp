@@ -130,7 +130,7 @@ void LLMEngine::clear_model_state() {
     // Backends may hold long-lived resident expert leases. Drain device work
     // and release those leases before stopping/destroying their provider.
     // Readers still stop before invalidating the package mapping below.
-    moe_ssd_cache_.reset();
+    expert_cache_.reset();
     if (!cfg_.trace_path.empty())
         mollm_trace::write();
 
@@ -249,7 +249,7 @@ size_t LLMEngine::warmup_package_weights() {
 
 size_t LLMEngine::lock_dense_package_weights() {
     if (!package_weights_mmap_backed() ||
-        (!moe_ssd_cache_ && !cfg_.pin_gguf_dense_weights && !cfg_.offload_ple) ||
+        (!expert_cache_ && !cfg_.pin_gguf_dense_weights && !cfg_.offload_ple) ||
         !locked_dense_ranges_.empty()) {
         return 0;
     }
@@ -761,27 +761,27 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
             auto pit = package_weight_map_.find(wref);
             if (pit == package_weight_map_.end())
                 pit = package_weight_map_.find(wpath);
-            const MoeSsdTensorSource* ssd_source = nullptr;
-            if (moe_ssd_cache_) {
-                ssd_source = moe_ssd_cache_->find_source(wref);
-                if (!ssd_source)
-                    ssd_source = moe_ssd_cache_->find_source(wpath);
+            const MoeExpertTensorSource* expert_source = nullptr;
+            if (expert_cache_) {
+                expert_source = expert_cache_->find_source(wref);
+                if (!expert_source)
+                    expert_source = expert_cache_->find_source(wpath);
             }
-            if (ssd_source) {
-                if (node.out_shape[0] != (int64_t)ssd_source->spec.rows *
-                                             ssd_source->spec.num_experts ||
-                    node.out_shape[1] != ssd_source->spec.cols) {
+            if (expert_source) {
+                if (node.out_shape[0] != (int64_t)expert_source->spec.rows *
+                                             expert_source->spec.num_experts ||
+                    node.out_shape[1] != expert_source->spec.cols) {
                     fprintf(stderr,
-                            "Engine: MoE SSD shape mismatch for %s\n",
+                            "Engine: MoE expert shape mismatch for %s\n",
                             wref.c_str());
                     return false;
                 }
-                setup_weight(nullptr, ssd_source->spec.precision);
-                t.moe_ssd_source = ssd_source;
-                t.group_size = ssd_source->spec.group_size;
-                t.groups_per_row = ssd_source->spec.groups_per_row;
+                setup_weight(nullptr, expert_source->spec.precision);
+                t.expert_source = expert_source;
+                t.group_size = expert_source->spec.group_size;
+                t.groups_per_row = expert_source->spec.groups_per_row;
                 t.num_groups = static_cast<uint32_t>(node.out_shape[0]) *
-                               ssd_source->spec.groups_per_row;
+                               expert_source->spec.groups_per_row;
                 // Do not set data/scales or invoke load-time packing: that
                 // would fault or duplicate every routed expert tensor.
                 continue;
@@ -968,14 +968,14 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                      t.data != data);
                 const bool gguf_source_to_skip =
                     gguf_k_block_bytes(t.prec) &&
-                    (!(cfg_.pin_gguf_dense_weights || moe_ssd_cache_) ||
+                    (!(cfg_.pin_gguf_dense_weights || expert_cache_) ||
                      mollm::detail::is_routed_expert_aggregate_ref(wref));
                 // Offloaded decode only looks up a few embedding rows. Keep
                 // the table mapped, but avoid warming and wiring every row at
                 // the expense of memory available for expert reads. Explicit
                 // dense pinning still requests the original resident policy.
                 const bool pageable_lookup =
-                    moe_ssd_cache_ && lookup_table &&
+                    expert_cache_ && lookup_table &&
                     !cfg_.pin_gguf_dense_weights;
                 if (complete_cpu_sidecar || gguf_source_to_skip ||
                     pageable_lookup) {
@@ -1387,7 +1387,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     cfg_ = cfg;
     native_expert_provider_ = false;
     if (cfg_.moe_expert_transport &&
-        ((!cfg_.moe_ssd_cache_bytes && !cfg_.offload_ple) || cfg_.metal_ssd_full)) {
+        ((!cfg_.expert_cache_bytes && !cfg_.offload_ple) || cfg_.metal_ssd_full)) {
         std::fprintf(stderr, "Engine: an expert transport requires host expert offload\n");
         return false;
     }
@@ -1411,7 +1411,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         const bool valid_pool=mollm_memory::parse_cuda_host_headroom(
             std::getenv("MOLLM_CUDA_OUTPUT_POOL_MB"),pool_limit);
         if (!cfg_.cuda_prefill_reclaim || cfg_.device!=Device::CUDA || !cfg_.offload_ple ||
-            cfg_.weight_loading!=WeightLoadingMode::RESIDENT || cfg_.moe_ssd_cache_bytes ||
+            cfg_.weight_loading!=WeightLoadingMode::RESIDENT || cfg_.expert_cache_bytes ||
             cfg_.n_ctx<1 || cfg_.prefill_chunk_size<0 ||
             cfg_.use_decode_as_prefill || cfg_.static_padded ||
             !arena || std::strcmp(arena,"cuda-device") ||
@@ -1423,7 +1423,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     }
     if (cfg_.cuda_prefill_reclaim &&
         (cfg_.device != Device::CUDA || !cfg_.offload_ple ||
-         cfg_.weight_loading != WeightLoadingMode::RESIDENT || cfg_.moe_ssd_cache_bytes != 0 ||
+         cfg_.weight_loading != WeightLoadingMode::RESIDENT || cfg_.expert_cache_bytes != 0 ||
          cfg_.n_ctx < 1 || (!cfg_.cuda_prefill_logical_batch&&cfg_.n_ctx > 4096) || cfg_.prefill_chunk_size > (cfg_.cuda_prefill_logical_batch?2048:1024))) {
         std::fprintf(stderr, "Engine: CUDA prefill reclamation requires resident+offload-PLE, context<=4096, chunk<=1024\n");
         return false;
@@ -1446,9 +1446,9 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     }
     if (cfg_.offload_ple &&
         (cfg_.weight_loading != WeightLoadingMode::RESIDENT ||
-         cfg_.moe_ssd_cache_bytes != 0)) {
+         cfg_.expert_cache_bytes != 0)) {
         std::fprintf(stderr, "Engine: PLE offload requires resident mode "
-                             "without an SSD expert cache\n");
+                             "without an expert cache\n");
         return false;
     }
     if (cfg_.image_max_pixels < EngineConfig::kMinImageMaxPixels ||
@@ -1467,10 +1467,10 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     }
     sampler_.reset();
     if (cfg_.metal_ssd_full &&
-        (cfg_.device != Device::METAL || cfg_.moe_ssd_cache_bytes == 0)) {
+        (cfg_.device != Device::METAL || cfg_.expert_cache_bytes == 0)) {
         fprintf(stderr,
                 "Engine: --metal-ssd-full requires --device metal and "
-                "--ssd-cache-mb\n");
+                "--expert-cache-mb\n");
         return false;
     }
     if (cfg_.metal_dense) {
@@ -1487,9 +1487,9 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         cfg_.weight_loading = WeightLoadingMode::MMAP;
     }
     if (cfg_.metal_moe_ffn) {
-        if (cfg_.device != Device::CPU || cfg_.moe_ssd_cache_bytes == 0) {
+        if (cfg_.device != Device::CPU || cfg_.expert_cache_bytes == 0) {
             std::fprintf(stderr,
-                         "Engine: --metal-moe-ffn requires --device cpu and --ssd-cache-mb\n");
+                         "Engine: --metal-moe-ffn requires --device cpu and --expert-cache-mb\n");
             return false;
         }
         std::string reason;
@@ -1502,7 +1502,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     }
     mollm_trace::start(cfg_.trace_path);
     mollm_trace::set_thread_name("main");
-    if (cfg_.moe_ssd_cache_bytes != 0) {
+    if (cfg_.expert_cache_bytes != 0) {
         // Expert tensors must remain unmaterialized; resident package loading
         // would copy the complete aggregate tensors before the cache can help.
         cfg_.weight_loading = WeightLoadingMode::MMAP;
@@ -1521,9 +1521,9 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     exec_ctx_mtp_.moe_cross_layer_prefetch = false;
     exec_ctx_mtp_.moe_hash_cross_layer_prefetch = false;
     exec_ctx_decode_.moe_cross_layer_prefetch =
-        cfg_.moe_ssd_cache_bytes != 0 &&
-        !cfg_.metal_ssd_full && cfg_.moe_ssd_global_cache &&
-        cfg_.moe_ssd_cross_layer_prefetch;
+        cfg_.expert_cache_bytes != 0 &&
+        !cfg_.metal_ssd_full && cfg_.expert_cache_global_pool &&
+        cfg_.expert_cache_cross_layer_prefetch;
     exec_ctx_decode_.moe_hash_cross_layer_prefetch =
         exec_ctx_decode_.moe_cross_layer_prefetch;
     exec_ctx_prefill_.backend = cpu_backend_.get();
@@ -1568,7 +1568,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             // large prefill matrices and use the established CPU SSD pipeline
             // (including cross-layer prefetch) for token generation.
             exec_ctx_decode_.backend =
-                cfg_.moe_ssd_cache_bytes != 0 && !cfg_.metal_ssd_full
+                cfg_.expert_cache_bytes != 0 && !cfg_.metal_ssd_full
                 ? cpu_backend_.get()
                 : accelerator_backend_.get();
             exec_ctx_mtp_.backend = exec_ctx_decode_.backend;
@@ -1683,7 +1683,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         exec_ctx_prefill_.backend=accelerator_backend_.get();
         exec_ctx_decode_.backend=accelerator_backend_.get();
         exec_ctx_mtp_.backend=accelerator_backend_.get();
-        exec_ctx_decode_.moe_cross_layer_prefetch=cfg_.moe_ssd_global_cache && cfg_.moe_ssd_cross_layer_prefetch;
+        exec_ctx_decode_.moe_cross_layer_prefetch=cfg_.expert_cache_global_pool && cfg_.expert_cache_cross_layer_prefetch;
         exec_ctx_decode_.moe_hash_cross_layer_prefetch=exec_ctx_decode_.moe_cross_layer_prefetch;
     }
     const auto quantization_it = package_metadata_.find("quantization");
@@ -1752,7 +1752,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             exec_ctx_mtp_.backend = cpu_backend_.get();
             const bool metal_hybrid =
                 cfg_.device == Device::METAL &&
-                cfg_.moe_ssd_cache_bytes != 0;
+                cfg_.expert_cache_bytes != 0;
             if (!metal_hybrid) {
                 if (!fallback_to_cpu(
                         "DeepSeek-V4 is unsupported by the Metal backend"))
@@ -1764,7 +1764,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
     // Give the accelerator the package region before constants are loaded.
     if (accelerator_backend_ && package_weights_base_ &&
         package_weights_size_) {
-        if (moe_ssd_cache_) {
+        if (expert_cache_) {
             accelerator_backend_->enable_weight_copy_mode();
             const bool dsv4_hybrid =
                 architecture == "deepseek-v4" &&
@@ -1772,10 +1772,10 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             if (native_expert_provider_) {
                 fprintf(stderr,"Engine: native GPU expert compute uses shared provider/cache transport\n");
             } else if (cfg_.metal_ssd_full || dsv4_hybrid) {
-                if (!accelerator_backend_->configure_moe_ssd_io(
-                             cfg_.package_path, cfg_.moe_ssd_cache_bytes,
-                             cfg_.moe_ssd_io_workers,
-                             cfg_.moe_ssd_cross_layer_prefetch)) {
+                if (!accelerator_backend_->configure_expert_cache_io(
+                             cfg_.package_path, cfg_.expert_cache_bytes,
+                             cfg_.expert_cache_io_workers,
+                             cfg_.expert_cache_cross_layer_prefetch)) {
                     return false;
                 }
                 if (dsv4_hybrid) {
@@ -1925,7 +1925,7 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             return false;
         }
     } else if (cfg_.lock_dense_weights &&
-               (moe_ssd_cache_ || cfg_.pin_gguf_dense_weights)) {
+               (expert_cache_ || cfg_.pin_gguf_dense_weights)) {
         const size_t locked = lock_dense_package_weights();
         if (cfg_.pin_gguf_dense_weights && locked == 0)
             return false;

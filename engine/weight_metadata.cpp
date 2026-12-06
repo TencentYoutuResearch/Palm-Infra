@@ -122,7 +122,7 @@ bool configure_weight_metadata(Tensor& tensor,
     // one Tensor per expert and can attach the correct scalar.
     if (tensor.prec == Precision::NVFP4) {
         std::fprintf(stderr,
-                     "Engine: NVFP4 weight %s requires SSD expert storage\n",
+                     "Engine: NVFP4 weight %s requires expert storage\n",
                      label);
         return false;
     }

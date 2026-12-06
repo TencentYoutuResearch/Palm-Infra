@@ -88,10 +88,10 @@ bool MetalMoeOps::dispatch(
                 : nullptr;
         float routed_scale = params.f32.size()>0 ? params.f32[0] : 1.0f;
         const auto* ssd_gate = inputs.size() > 2
-            ? dynamic_cast<const MoeSsdTensorSource*>(inputs[2]->moe_ssd_source)
+            ? dynamic_cast<const MoeExpertTensorSource*>(inputs[2]->expert_source)
             : nullptr;
         const auto* ssd_down = inputs.size() > 3
-            ? dynamic_cast<const MoeSsdTensorSource*>(inputs[3]->moe_ssd_source)
+            ? dynamic_cast<const MoeExpertTensorSource*>(inputs[3]->expert_source)
             : nullptr;
         // Qwen-style W4 routed experts stay on the GPU. Resident package
         // weights use native BG128 blocks: short prefill uses independent
@@ -103,7 +103,7 @@ bool MetalMoeOps::dispatch(
             ssd_gate->spec.precision == Precision::INT4 &&
             ssd_down->spec.precision == Precision::INT4;
         if (ssd_w4 && inputs[0]->shape[1] == 1) {
-            ssd_moe_layers_[ssd_gate->spec.layer] = {
+            expert_cache_layers_[ssd_gate->spec.layer] = {
                 inputs[1],
                 router_bias,
                 ssd_gate,
@@ -180,16 +180,16 @@ bool MetalMoeOps::dispatch(
                 commands_->enc = [commands_->cmd computeCommandEncoder];
                 enc = commands_->enc;
             };
-            const SsdMoeLayerInfo* predicted_layer = nullptr;
+            const ExpertCacheLayerInfo* predicted_layer = nullptr;
             void* predicted_idx_h = nullptr;
             void* predicted_tw_h = nullptr;
             size_t predicted_idx_bytes = 0;
             size_t predicted_tw_bytes = 0;
             MetalSsdSharedExpert::Work shared_work;
-            if (ssd_w4 && ssd_cross_layer_prefetch_) {
-                auto next = ssd_moe_layers_.find(
+            if (ssd_w4 && expert_cross_layer_prefetch_) {
+                auto next = expert_cache_layers_.find(
                     ssd_gate->spec.layer + 1);
-                if (next != ssd_moe_layers_.end() &&
+                if (next != expert_cache_layers_.end() &&
                     next->second.hidden == hidden_size &&
                     next->second.router &&
                     next->second.router->device.buffer &&

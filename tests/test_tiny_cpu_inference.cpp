@@ -219,8 +219,8 @@ int main(int argc, char** argv) {
         EngineConfig config;
         config.num_threads = 1;
         config.n_ctx = 8;
-        config.moe_ssd_cache_bytes = 4096;
-        config.lock_moe_ssd_cache = false;
+        config.expert_cache_bytes = 4096;
+        config.lock_expert_cache = false;
         for (int i = 2; i < argc; ++i) {
             config.package_path = argv[i];
             CHECK(engine.load(config) == (i == 2),
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         if(probe.available()) {
             LLMEngine metal;
             EngineConfig native=config;
-            native.device=Device::METAL;native.moe_ssd_cache_bytes=0;
+            native.device=Device::METAL;native.expert_cache_bytes=0;
             native.weight_loading=WeightLoadingMode::RESIDENT;
             native.device_fallback=DeviceFallbackPolicy::REQUIRE_REQUESTED;
             native.operator_fallback=OperatorFallbackPolicy::REQUIRE_NATIVE;
@@ -279,9 +279,9 @@ int main(int argc, char** argv) {
         config.weight_loading = WeightLoadingMode::MMAP;
         CHECK(!engine.load(config), "reject PLE offload with mmap mode");
         config.weight_loading = WeightLoadingMode::RESIDENT;
-        config.moe_ssd_cache_bytes = 1024;
+        config.expert_cache_bytes = 1024;
         CHECK(!engine.load(config), "reject PLE offload with bounded expert cache");
-        config.moe_ssd_cache_bytes = 0;
+        config.expert_cache_bytes = 0;
         config.device = Device::METAL;
         CHECK(!engine.load(config), "reject Metal PLE offload without native provider experts");
         config.device = Device::CPU;

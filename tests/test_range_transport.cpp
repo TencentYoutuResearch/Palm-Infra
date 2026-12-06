@@ -68,8 +68,8 @@ void check_reads(mollm::RangeTransport& transport, const std::vector<uint8_t>& e
     for (int good : ok) check(good != 0, what);
 }
 
-MoeSsdTensorSpec spec(const char* name, uint64_t offset) {
-    MoeSsdTensorSpec out;
+MoeExpertTensorSpec spec(const char* name, uint64_t offset) {
+    MoeExpertTensorSpec out;
     out.weight_ref = name;
     out.layer = 0;
     out.num_experts = 3;
@@ -274,8 +274,8 @@ int main() {
 
             // An expert cache on a direct transport reads every payload from
             // the device into its final buffer, at offsets inside blocks.
-            MoeSsdTensorSpec gate = spec("g", 5000);
-            MoeSsdTensorSpec down = spec("d", 5000 + 3 * 70000);
+            MoeExpertTensorSpec gate = spec("g", 5000);
+            MoeExpertTensorSpec down = spec("d", 5000 + 3 * 70000);
             gate.cols = down.cols = 35000;
             gate.data_bytes = down.data_bytes = 35000 * sizeof(uint16_t);
             MoeExpertCache cache;
@@ -297,8 +297,8 @@ int main() {
 
             // NVFP4 keeps a tensor's scales right after its data. Each tensor
             // is then one direct read into one allocation, not two.
-            MoeSsdTensorSpec fp4_gate, fp4_down;
-            for (MoeSsdTensorSpec* tensor : {&fp4_gate, &fp4_down}) {
+            MoeExpertTensorSpec fp4_gate, fp4_down;
+            for (MoeExpertTensorSpec* tensor : {&fp4_gate, &fp4_down}) {
                 tensor->layer = 1;
                 tensor->num_experts = 2;
                 tensor->rows = 16;

@@ -15,7 +15,7 @@
 #endif
 
 namespace {
-struct MetalRegistration final : MoeSsdBufferRegistration {
+struct MetalRegistration final : MoeExpertBufferRegistration {
     id<MTLDevice> device = nil;
     id<MTLBuffer> buffer = nil;
     MetalRegistration(id<MTLDevice> owner, id<MTLBuffer> value)
@@ -116,7 +116,7 @@ HostFfnResult MetalHostMoeFfn::run_ready_batch(
             return HostFfnResult::Declined;
     }
     auto register_allocation = [&](void* address, size_t bytes)
-            -> std::unique_ptr<MoeSsdBufferRegistration> {
+            -> std::unique_ptr<MoeExpertBufferRegistration> {
         if (!address || !bytes || bytes > p.device.maxBufferLength)
             return nullptr;
         id<MTLBuffer> buffer = [p.device newBufferWithBytesNoCopy:address
@@ -124,7 +124,7 @@ HostFfnResult MetalHostMoeFfn::run_ready_batch(
         if (!buffer || buffer.contents != address) return nullptr;
         return std::make_unique<MetalRegistration>(p.device, buffer);
     };
-    MoeSsdRegisteredPair views[B];
+    MoeExpertRegisteredPair views[B];
     id<MTLBuffer> gate_weights[B], down_weights[B];
     constexpr size_t gate_bytes = size_t(2 * I) * (H / 256) * 66;
     constexpr size_t down_bytes = size_t(H) * (I / 256) * 98;

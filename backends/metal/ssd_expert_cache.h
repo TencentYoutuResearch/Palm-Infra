@@ -36,8 +36,8 @@ public:
                    int max_commands_in_flight);
     bool available() const;
 
-    bool acquire(const MoeSsdTensorSpec& gate,
-                 const MoeSsdTensorSpec& down,
+    bool acquire(const MoeExpertTensorSpec& gate,
+                 const MoeExpertTensorSpec& down,
                  const std::vector<int>& experts,
                  std::vector<ExpertView>& views,
                  bool speculative = false);

@@ -105,7 +105,7 @@ struct MoeExpertCache::BufferPool {
         size_t mapped = 0;
         size_t active = 0;
         size_t locked = 0;
-        std::unique_ptr<MoeSsdBufferRegistration> registration;
+        std::unique_ptr<MoeExpertBufferRegistration> registration;
     };
     size_t capacity = 0;
     size_t bytes = 0;
@@ -177,7 +177,7 @@ struct MoeExpertCache::ByteBuffer {
     size_t mapped_bytes = 0;
     size_t active_bytes = 0;
     size_t locked_bytes = 0;
-    std::unique_ptr<MoeSsdBufferRegistration> registration;
+    std::unique_ptr<MoeExpertBufferRegistration> registration;
 
     ByteBuffer() = default;
     ByteBuffer(const ByteBuffer&) = delete;
@@ -473,8 +473,8 @@ struct MoeExpertCache::Entry {
         Failed,
     };
 
-    const MoeSsdTensorSource* gate_up = nullptr;
-    const MoeSsdTensorSource* down = nullptr;
+    const MoeExpertTensorSource* gate_up = nullptr;
+    const MoeExpertTensorSource* down = nullptr;
     int expert = -1;
     uint64_t used_at = 0;
     uint64_t consumed_at = 0;  // used_at captured by the last confirmed lease.

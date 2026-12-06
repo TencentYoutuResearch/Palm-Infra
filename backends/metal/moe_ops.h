@@ -19,7 +19,7 @@ class ThreadPool;
 class MetalMatmulOps;
 class ExpertLease;
 struct ExpertSource;
-struct MoeSsdTensorSource;
+struct MoeExpertTensorSource;
 namespace mollm::detail {
 struct MoeRoutingParams;
 }
@@ -61,11 +61,11 @@ private:
     id<MTLDevice> device_ = nil;
     MetalMatmulOps* matmul_ = nullptr;
     bool native_only_ = false;
-    struct SsdMoeLayerInfo {
+    struct ExpertCacheLayerInfo {
         const Tensor* router = nullptr;
         const Tensor* bias = nullptr;
-        const MoeSsdTensorSource* gate_up = nullptr;
-        const MoeSsdTensorSource* down = nullptr;
+        const MoeExpertTensorSource* gate_up = nullptr;
+        const MoeExpertTensorSource* down = nullptr;
         int hidden = 0;
         int experts = 0;
         int top_k = 0;
@@ -91,6 +91,6 @@ private:
     bool& dispatch_failed_;
     std::unique_ptr<MetalSsdExpertCache> ssd_cache_;
     std::unique_ptr<MetalSsdSharedExpert> ssd_shared_expert_;
-    bool ssd_cross_layer_prefetch_ = true;
-    std::unordered_map<int, SsdMoeLayerInfo> ssd_moe_layers_;
+    bool expert_cross_layer_prefetch_ = true;
+    std::unordered_map<int, ExpertCacheLayerInfo> expert_cache_layers_;
 };

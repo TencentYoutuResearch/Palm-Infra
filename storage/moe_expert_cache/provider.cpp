@@ -7,8 +7,8 @@
 #include <chrono>
 
 namespace {
-const MoeSsdTensorSource* ssd_source(const ExpertSource* source) {
-    return dynamic_cast<const MoeSsdTensorSource*>(source);
+const MoeExpertTensorSource* expert_source(const ExpertSource* source) {
+    return dynamic_cast<const MoeExpertTensorSource*>(source);
 }
 }  // namespace
 
@@ -16,7 +16,7 @@ uint64_t MoeExpertCache::prefetch_epoch(const ExpertSource* gate, const ExpertSo
                                      size_t route_width, bool exact) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_io_ || fully_resident_ ||
-        !can_prefetch_pairs_locked(ssd_source(gate), ssd_source(down), route_width))
+        !can_prefetch_pairs_locked(expert_source(gate), expert_source(down), route_width))
         return 0;
     const auto layout = layer_layouts_.find(gate->layer);
     if (layout == layer_layouts_.end() || layout->second.routed_epoch == forward_epoch_) return 0;
@@ -34,7 +34,7 @@ void MoeExpertCache::hint_experts(const ExpertSource* gate, const ExpertSource* 
     {
         std::lock_guard<std::mutex> lock(mutex_);
         count = exact ? ranked.size() : recommended_prefetch_count_locked(ranked.size());
-        accepted = offer_prediction_locked(ssd_source(gate), ssd_source(down), epoch, ranked, confidence, count, !exact);
+        accepted = offer_prediction_locked(expert_source(gate), expert_source(down), epoch, ranked, confidence, count, !exact);
     }
     if (start) {
         std::string args = "{\"layer\":" + std::to_string(gate ? gate->layer : -1) +
@@ -63,7 +63,7 @@ bool MoeExpertCache::borrow_native(const ExpertSource* gate, const ExpertSource*
     Tensor gate_weight, down_weight;
     Entry* entry = nullptr;
     uint64_t use = 0;
-    if (!acquire_impl(ssd_source(gate), ssd_source(down), expert,
+    if (!acquire_impl(expert_source(gate), expert_source(down), expert,
                       gate_weight, down_weight, &entry, wait, &use))
         return false;
     lease = ExpertLease(*this, entry, gate_weight, down_weight, use);
@@ -158,8 +158,8 @@ bool MoeExpertCache::materialize_host(ExpertLease& lease) {
 #if defined(__APPLE__)
 bool MoeExpertCache::get_or_register_borrowed_buffers(
     const ExpertLease& lease,
-    const std::function<std::unique_ptr<MoeSsdBufferRegistration>(void*, size_t)>& factory,
-    MoeSsdRegisteredPair& out) {
+    const std::function<std::unique_ptr<MoeExpertBufferRegistration>(void*, size_t)>& factory,
+    MoeExpertRegisteredPair& out) {
     out = {};
     if (lease.owner_ != this || !lease.token_ || !factory) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -169,7 +169,7 @@ bool MoeExpertCache::get_or_register_borrowed_buffers(
         lease.down.data != entry->down_data.data())
         return false;
 
-    auto register_buffer = [&](ByteBuffer& buffer, MoeSsdRegisteredBuffer& view) {
+    auto register_buffer = [&](ByteBuffer& buffer, MoeExpertRegisteredBuffer& view) {
         if (!buffer.storage || !buffer.active_bytes ||
             buffer.payload_offset >= buffer.active_bytes)
             return false;
@@ -179,7 +179,7 @@ bool MoeExpertCache::get_or_register_borrowed_buffers(
         view = {buffer.registration.get(), buffer.payload_offset, buffer.active_bytes};
         return true;
     };
-    MoeSsdRegisteredPair pair;
+    MoeExpertRegisteredPair pair;
     if (!register_buffer(entry->gate_up_data, pair.gate_up) ||
         !register_buffer(entry->down_data, pair.down))
         return false;
@@ -209,8 +209,8 @@ bool MoeExpertCache::borrow_resident_layer(
     const ExpertSource* gate_source, const ExpertSource* down_source,
     std::vector<ExpertLease>& leases) {
     leases.clear();
-    const auto* gate = ssd_source(gate_source);
-    const auto* down = ssd_source(down_source);
+    const auto* gate = expert_source(gate_source);
+    const auto* down = expert_source(down_source);
     std::lock_guard<std::mutex> lock(mutex_);
     if (!fully_resident_ || !valid_pair(gate, down, 0)) return false;
     std::vector<Entry*> entries;
@@ -240,8 +240,8 @@ bool MoeExpertCache::borrow_resident_layer(
 std::shared_ptr<ExpertReadyQueue> MoeExpertCache::ready_queue(
     const ExpertSource* gate, const ExpertSource* down, const std::vector<int>& experts) {
     auto queue = std::make_shared<ReadyQueue>(*this, gate, down, experts);
-    auto* g = ssd_source(gate);
-    auto* d = ssd_source(down);
+    auto* g = expert_source(gate);
+    auto* d = expert_source(down);
     std::lock_guard<std::mutex> lock(mutex_);
     for (int id : experts) {
         if (!valid_pair(g, d, id)) {
@@ -279,31 +279,31 @@ std::vector<int> MoeExpertCache::ReadyQueue::next_ids(bool wait) {
 
 bool MoeExpertCache::request_many(const ExpertSource* gate, const ExpertSource* down,
                               const std::vector<int>& experts) {
-    return request_many(ssd_source(gate), ssd_source(down), experts);
+    return request_many(expert_source(gate), expert_source(down), experts);
 }
 
 bool MoeExpertCache::retain_for_next_forward(
     const ExpertSource* gate, const ExpertSource* down,
     const std::vector<int>& experts, bool keep) {
-    return retain_for_next_forward(ssd_source(gate), ssd_source(down), experts, keep);
+    return retain_for_next_forward(expert_source(gate), expert_source(down), experts, keep);
 }
 
 size_t MoeExpertCache::resident_count(const ExpertSource* gate, const ExpertSource* down,
                                   const std::vector<int>& experts) const {
-    return resident_count(ssd_source(gate), ssd_source(down), experts);
+    return resident_count(expert_source(gate), expert_source(down), experts);
 }
 
 bool MoeExpertCache::contains(const ExpertSource* gate, const ExpertSource* down,
                           int expert) const {
-    return contains(ssd_source(gate), ssd_source(down), expert);
+    return contains(expert_source(gate), expert_source(down), expert);
 }
 
 bool MoeExpertCache::is_ready(const ExpertSource* gate, const ExpertSource* down,
                           int expert) const {
-    return is_ready(ssd_source(gate), ssd_source(down), expert);
+    return is_ready(expert_source(gate), expert_source(down), expert);
 }
 
 bool MoeExpertCache::evict(const ExpertSource* gate, const ExpertSource* down,
                        int expert) {
-    return release(ssd_source(gate), ssd_source(down), expert);
+    return release(expert_source(gate), expert_source(down), expert);
 }

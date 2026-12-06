@@ -154,8 +154,8 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
        in[3]->prec!=Precision::NVFP4 || (shared && in.size()<size_t(shared_gate?8:7))) {
         std::fprintf(stderr,"MetalBackend: unsupported NVFP4 MoE geometry/routing\n");return false;
     }
-    const ExpertSource* gate_source=in[2]->moe_ssd_source;
-    const ExpertSource* down_source=in[3]->moe_ssd_source;
+    const ExpertSource* gate_source=in[2]->expert_source;
+    const ExpertSource* down_source=in[3]->expert_source;
     ExpertProvider* provider=gate_source?gate_source->provider:nullptr;
     if((gate_source || down_source) && (!provider || !down_source || down_source->provider!=provider))return false;
     MetalCommandContext::ScheduleScope total_timing(commands_,tokens==1?"moe.decode.total":"moe.prefill.total");
