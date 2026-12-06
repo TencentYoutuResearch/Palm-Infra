@@ -1987,3 +1987,20 @@ growth. No production changes or flags; archives/objects removed after terminal
 jobs. Sources, logs, branch checks and summary remain in
 `bench-results/metal-allocation-layout/`. Next hypothesis compares raw cached
 scale reduction with the validated resident scale path; no gain is assumed.
+
+
+The final artifact-only investigation classifies pinned down scales when the
+immutable descriptor is built, then compares existing raw and normal-scale
+reduction kernels. All40 ready layouts have normal positive codes (337117184
+scale bytes checked). Two independent12-pair token-interleaved trials show
++0.692% (9/12 positive) and +1.003% (11/12 positive) median throughput; CPU
+reductions0.337% and0.673%. Branch/transaction counters prove execution; all48
+measured128-token sequences match and timed misses/transfers/replays stay zero.
+Classification initialization is common to both arms, so these numbers isolate
+dispatch, not whole-feature startup cost. Raw-logit/replay/eviction validation
+was not run for this prototype. At the user's request to conclude this round,
+the small candidate is not adopted and no new resident comparison is launched.
+Production stays at the accepted c59db02 implementation. Sources, guarded logs
+and summaries remain in `bench-results/metal-ready-normal-scales/`; temporary
+archives/objects were removed after terminal jobs. This conclusion does not
+establish a stable exact current full-hit/resident ratio.
