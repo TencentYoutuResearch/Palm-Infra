@@ -54,6 +54,33 @@ byte-identical. An earlier reverse run contaminated by overlapping test
 compilation is explicitly invalidated and excluded. Frozen pairs, hashes and
 raw logs are under `bench-results/metal-demand-table-pool/`.
 
+## Fuse cached NVFP4 down projections with route reduction
+
+Ready native demand batches can use a raw E4M3 variant of the existing fused
+NVFP4 down/reduction helper. It preserves per-expert globals, the BF16 boundary
+and ordered top-k sum without building an FP16 scale sidecar or pinning a
+complete layer. One-token K<1024,N>=128,top<=16 geometry and pipeline thread
+limits select it; other cases retain separate projection/reduction. Resident
+normal/FP16 variants keep their original scale conversion. No new runtime
+switch or model-specific dispatch is introduced.
+
+A same-Engine comparison uses one warm 12GiB cache, the same33-token chat
+prompt and greedy128-token generation,threads4,ctx2048,workers8. The existing
+unfused control is changed only between complete generations. Twelve randomly
+ordered pairs measured **32.6659 → 35.5778 tok/s, +9.14% median paired**;
+all twelve gains are positive (+7.28..+10.09%). Process CPU time does not rise.
+All24 full greedy sequences match, with zero timed decode misses/reads. This
+Engine-loop measurement includes LM-head sampling and excludes detokenization.
+Frozen cross-process fixed-input replay measured +8.55%; separate greedy
+process comparisons suffered large late slowdowns, so same-Engine pairs form
+the acceptance evidence rather than filtered cross-process results.
+
+All108 tests pass. Expanded demand/resident fused-vs-unfused tests include
+negative/subnormal scales and varied globals. GPU Validation passes extended
+provider/lifetime tests and matched real-model64-token output;105/467-target
+decode loss CSVs remain byte-identical. Source,complete frozen pairs, hashes,
+all timing samples and protocol are in `bench-results/metal-demand-raw-reduce/`.
+
 ## Fold scalar output scaling into pointwise activation fusion
 
 The generic executor can extend its existing MUL → SiLU/sigmoid fusion through

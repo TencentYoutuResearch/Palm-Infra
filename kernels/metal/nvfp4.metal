@@ -76,6 +76,9 @@ struct Nvfp4ReduceExpertWeights {
     array<device const float*,1024> globals [[id(2048)]];
 };
 
+inline float nvfp4_reduce_scale(half value){return float(value);}
+inline float nvfp4_reduce_scale(uchar value){return decode_e4m3(value);}
+
 // Each SIMD group evaluates the same output channel for a different selected
 // expert. Finish the BF16 boundary and ordered top-k sum inside the workgroup.
 template<typename Weights,bool NormalScales>
@@ -97,7 +100,7 @@ inline void nvfp4_reduce_impl(constant Weights& table,device const float* x,
     for(int k=lane,g=0;k<p.K;k+=32,at+=step,g+=2) {
         uchar code=(w[at]>>shift)&15;
         float v=decode_e2m1(code);
-        float scale=NormalScales?as_type<float>(0x3c000000u+(uint(sc[g])<<20)):float(sc[g]);
+        float scale=NormalScales?as_type<float>(0x3c000000u+(uint(sc[g])<<20)):nvfp4_reduce_scale(sc[g]);
         sum+=x[k]*v*scale;
     }
     float value=simd_sum(sum)*table.globals[expert][row];
@@ -115,6 +118,14 @@ kernel void nvfp4_selected_reduce_f16_scales_bf16(constant Nvfp4ReduceExpertWeig
     ushort selection [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float partials[16];
     nvfp4_reduce_impl<Nvfp4ReduceExpertWeights,false>(table,x,ids,out,p,partials,row,tid,selection,lane);
+}
+kernel void nvfp4_selected_reduce_raw_scales_bf16(constant Nvfp4ExpertWeights& table [[buffer(0)]],
+    device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],
+    device float* out [[buffer(3)]],constant Nvfp4SelectedParams& p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+    ushort selection [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partials[16];
+    nvfp4_reduce_impl<Nvfp4ExpertWeights,false>(table,x,ids,out,p,partials,row,tid,selection,lane);
 }
 kernel void nvfp4_selected_reduce_normal_scales_bf16(constant Nvfp4ExpertWeights& table [[buffer(0)]],
     device const float* x [[buffer(1)]],device const int* ids [[buffer(2)]],

@@ -434,7 +434,7 @@ int main(int argc,char** argv) {
             std::memset(ptr,0x30,block_scales);
             if(resident && m==1 && h>=1024 && !shared && spec.weight_ref=="gate" && expert==e-1)
                 ptr[block_scales-1]=0x81; // A late invalid block must reject the gate's normal-scale path.
-            const bool reduction_scale_case=resident && m==1 && h>=128 && spec.weight_ref=="down";
+            const bool reduction_scale_case=m==1 && h>=128 && spec.weight_ref=="down";
             if(reduction_scale_case) {
                 // Both packed layouts exercise the validated positive-normal
                 // path and the FP16 cache fallback against raw GPU arithmetic.
@@ -505,7 +505,7 @@ int main(int argc,char** argv) {
             run(*runner,OpType::MOE,inputs,out,{h,e,top,i,i,0,1,int(shared),1,1,1,-1,-1,-1},{route_scale,limit,-1});
             check(std::memcmp(out.data,initial.data(),h*4)==0,"reused demand descriptors preserve original output bits");
         }
-        if(resident && m==1 && h>=128) {
+        if(m==1 && h>=128) {
             // Test varied per-row/global scales against the exact unfused GPU
             // path. The CPU quantized reference is not a bitwise FP32 oracle
             // near BF16 rounding boundaries. The previous graph is complete,

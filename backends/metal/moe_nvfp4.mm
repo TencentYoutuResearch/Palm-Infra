@@ -282,7 +282,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
                 // Partial tables contain only this route's pinned weights.
                 // Keep all leases through the final device completion, including
                 // early error returns; never cache the transient descriptors.
-                expert_batch->fused_reduce=false;expert_batch->gate_adaptive_supported=false;
+                expert_batch->gate_adaptive_supported=false;
                 expert_batch->finish_leases=true;
                 native_wave.leases=std::move(expert_batch->leases);borrowed_batch=true;
                 commands_->record_schedule("moe.decode.borrowed_batch",0);
@@ -297,7 +297,7 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
            dw.shape[0]!=hidden || dw.shape[1]!=inter)return false;
         id<MTLComputePipelineState> reduce_pipeline=nil;
         id<MTLBuffer> reduce_arguments=nil;
-        if(tokens==1 && expert_batch->fused_reduce && inter<1024 && hidden>=128 && top<=16 &&
+        if(!borrowed_batch && tokens==1 && expert_batch->fused_reduce && inter<1024 && hidden>=128 && top<=16 &&
            (expert_batch->reduce_scales_checked || (expert_batch->down_validation_command &&
             expert_batch->down_validation_command.status==MTLCommandBufferStatusCompleted))) {
             bool normal=nvfp4_reduce_scales_normal(*expert_batch);
@@ -308,13 +308,19 @@ bool MetalMoeOps::dispatch_nvfp4(const GraphNode& node,
                 reduce_pipeline=candidate;reduce_arguments=normal?expert_batch->down_args:expert_batch->reduce_args;
             }
         }
+        if(borrowed_batch && expert_batch->fused_reduce && inter<1024 && hidden>=128 && top<=16) {
+            auto candidate=pipelines_->pipeline("nvfp4_selected_reduce_raw_scales_bf16");
+            if(candidate && NSUInteger(32*top)<=candidate.maxTotalThreadsPerThreadgroup) {
+                reduce_pipeline=candidate;reduce_arguments=expert_batch->down_args;
+            }
+        }
         if(!prepare_shared())return false;
         // Indirect resource usage is encoder-scoped. Both projections and the
         // reduction below stay in this encoder, so declare the layer once.
         auto expert_encoder=commands_->ensure_encoder();
         [expert_encoder useResources:expert_batch->resources.data()
             count:expert_batch->resources.size() usage:MTLResourceUsageRead];
-        if(!expert_batch->down_validation_attempted && expert_batch->fused_reduce &&
+        if(!borrowed_batch && !expert_batch->down_validation_attempted && expert_batch->fused_reduce &&
            inter<1024 && hidden>=128 && top<=16) {
             expert_batch->down_validation_attempted=true;
             auto validation=pipelines_->pipeline("nvfp4_validate_scale_class");
