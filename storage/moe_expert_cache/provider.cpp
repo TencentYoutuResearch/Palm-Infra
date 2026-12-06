@@ -3,6 +3,7 @@
 #include "storage/mapped_file.h"
 #include "runtime/trace.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 
