@@ -161,6 +161,7 @@ int main(){@autoreleasepool {
         auto& node=graph.nodes.back();node.op_type=OpType::MOE;node.inputs={0,1,2,3};
         node.params.i32={h,e,top,inter,inter,0,1,0,1,1,1,-1,-1,-1};node.params.f32={1,0,-1};
         std::vector<int> all;for(int id=0;id<e;++id)all.push_back(id);
+        NSUInteger first_cycle_bytes=0;
         for(int cycle=0;cycle<50;++cycle) {
             for(int id:all){ExpertLease lease;check(cache.borrow_native(gs,ds,id,lease,true),"bounded fixture warms expert");lease.finish_use();}
             for(int pass=0;pass<2;++pass){cache.begin_forward_pass();check(cache.request_many(gs,ds,all),"bounded fixture establishes hot history");}
@@ -172,6 +173,12 @@ int main(){@autoreleasepool {
             int retained=0;for(const auto& weight:weights)retained+=weight.buffer!=nil;
             if(retained){std::printf("CACHE_CYCLE%d RETAINED_BUFFERS %d\n",cycle,retained);check(false,"cleared cache must release actual Metal weight objects");return 1;}
             weights.clear();
+            if(cycle==0)first_cycle_bytes=device.currentAllocatedSize;
+            if(cycle==49) {
+                const auto final_bytes=device.currentAllocatedSize;
+                std::printf("CACHE_TABLE_BYTES %llu -> %llu\n",(unsigned long long)first_cycle_bytes,(unsigned long long)final_bytes);
+                check(final_bytes<=first_cycle_bytes+128*1024,"replaced ready tables do not accumulate across cache generations");
+            }
         }
         check(true,"50 cache warm/GPU trial/clear cycles release all actual Metal weights without draining the caller pool");
     }

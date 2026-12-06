@@ -1793,3 +1793,15 @@ GPU submission and pool-reuse rules are unchanged. This is a resource-lifetime
 fix, with no claimed throughput benefit or claim that the separate persistent
 argument-table drift above is resolved. Guarded reproduction logs are in
 `bench-results/metal-resource-lifetime/pool-{before,after}.log`.
+
+Persistent ready argument tables now give the local `MTLBuffer` receiver a
+precise ARC lifetime too. A real one-layer cache fixture repeatedly warms all
+eight NVFP4 experts, dispatches a ready GPU transaction, commits and clears the
+cache without draining the outer autorelease pool. Over 50 generations the
+process's Metal allocation previously grew from 802816 to 4014080 bytes;
+with the fix it stays at 802816 bytes. The regression allows 128 KiB of bounded
+allocation variation, while still rejecting the previous per-generation growth.
+Actual expert buffers also release after every clear. Metal debug validation
+passes. This resolves the reproduced table accumulation; a full-model rerun
+is still required before claiming a flat full-model plateau or a speed gain.
+Logs: `bench-results/metal-resource-lifetime/tables-{before,after,validation}.log`.

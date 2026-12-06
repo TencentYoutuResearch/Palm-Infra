@@ -99,7 +99,9 @@ std::shared_ptr<MetalMoeOps::Nvfp4ExpertBatch> MetalMoeOps::make_nvfp4_expert_ba
     for(int projection=0;projection<2;++projection) {
         const size_t property_bytes=size_t(experts)*sizeof(uint32_t);
         const size_t table_bytes=arguments.encodedLength+property_bytes;
-        id<MTLBuffer> table=temporary && !token?
+        // contents is an interior pointer; keep its receiver precise so old
+        // tables are released with their batch/descriptor, not the caller pool.
+        id<MTLBuffer> table __attribute__((objc_precise_lifetime))=temporary && !token?
             (__bridge id<MTLBuffer>)commands_->acquire_graph_scratch(table_bytes):
             [device_ newBufferWithLength:table_bytes options:MTLResourceStorageModeShared];
         if(!table)return {};
