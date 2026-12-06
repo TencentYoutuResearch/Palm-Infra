@@ -200,6 +200,8 @@ MetalBackend::~MetalBackend() {
 }
 
 HostVisibleWeightAllocator MetalBackend::weight_storage_allocator(WeightStorageLifetime lifetime) const {
+    // contents is NS_RETURNS_INNER_POINTER: scope its temporary receiver
+    // retains here; returned pointers stay alive through their explicit owner.
     id<MTLDevice> device=impl_->device;
     if(lifetime==WeightStorageLifetime::MODEL) {
         struct ArenaState {
@@ -209,38 +211,42 @@ HostVisibleWeightAllocator MetalBackend::weight_storage_allocator(WeightStorageL
         };
         auto arena=std::make_shared<ArenaState>();
         return [device,arena](size_t bytes) -> HostVisibleWeightStorage {
-            constexpr size_t alignment=256,chunk_bytes=size_t{64}*1024*1024;
-            if(!bytes || bytes>std::numeric_limits<size_t>::max()-(alignment-1))return {};
-            const size_t padded=(bytes+alignment-1)&~(alignment-1);
-            if(padded>device.maxBufferLength)return {};
-            std::lock_guard<std::mutex> lock(arena->mutex);
-            auto owner=arena->current.lock();
-            if(!owner || padded>arena->capacity-arena->used) {
-                const size_t capacity=std::max(padded,std::min(chunk_bytes,size_t(device.maxBufferLength)));
-                id<MTLBuffer> buffer=[device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
-                if(!buffer || !buffer.contents)return {};
-                owner=std::shared_ptr<void>((__bridge_retained void*)buffer,[](void* p){CFRelease(p);});
-                arena->current=owner;arena->capacity=capacity;arena->used=0;
+            @autoreleasepool {
+                constexpr size_t alignment=256,chunk_bytes=size_t{64}*1024*1024;
+                if(!bytes || bytes>std::numeric_limits<size_t>::max()-(alignment-1))return {};
+                const size_t padded=(bytes+alignment-1)&~(alignment-1);
+                if(padded>device.maxBufferLength)return {};
+                std::lock_guard<std::mutex> lock(arena->mutex);
+                auto owner=arena->current.lock();
+                if(!owner || padded>arena->capacity-arena->used) {
+                    const size_t capacity=std::max(padded,std::min(chunk_bytes,size_t(device.maxBufferLength)));
+                    id<MTLBuffer> buffer=[device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+                    if(!buffer || !buffer.contents)return {};
+                    owner=std::shared_ptr<void>((__bridge_retained void*)buffer,[](void* p){CFRelease(p);});
+                    arena->current=owner;arena->capacity=capacity;arena->used=0;
+                }
+                id<MTLBuffer> buffer=(__bridge id<MTLBuffer>)owner.get();
+                HostVisibleWeightStorage result;
+                result.owner=std::move(owner);result.device_buffer=(__bridge void*)buffer;
+                result.device_offset=arena->used;result.bytes=bytes;
+                result.data=static_cast<uint8_t*>(buffer.contents)+arena->used;
+                arena->used+=padded;
+                // Only allocation views own the backing. Keeping the allocator
+                // alive after cache clear must not retain a model-sized arena.
+                return result;
             }
-            id<MTLBuffer> buffer=(__bridge id<MTLBuffer>)owner.get();
-            HostVisibleWeightStorage result;
-            result.owner=std::move(owner);result.device_buffer=(__bridge void*)buffer;
-            result.device_offset=arena->used;result.bytes=bytes;
-            result.data=static_cast<uint8_t*>(buffer.contents)+arena->used;
-            arena->used+=padded;
-            // Only allocation views own the backing. Keeping the allocator
-            // alive after cache clear must not retain a model-sized arena.
-            return result;
         };
     }
     return [device](size_t bytes) -> HostVisibleWeightStorage {
-        if(!bytes || bytes>device.maxBufferLength)return {};
-        id<MTLBuffer> buffer=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if(!buffer || !buffer.contents)return {};
-        HostVisibleWeightStorage result;
-        result.data=buffer.contents;result.device_buffer=(__bridge void*)buffer;result.bytes=bytes;
-        result.owner=std::shared_ptr<void>((__bridge_retained void*)buffer,[](void* p){CFRelease(p);});
-        return result;
+        @autoreleasepool {
+            if(!bytes || bytes>device.maxBufferLength)return {};
+            id<MTLBuffer> buffer=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if(!buffer || !buffer.contents)return {};
+            HostVisibleWeightStorage result;
+            result.data=buffer.contents;result.device_buffer=(__bridge void*)buffer;result.bytes=bytes;
+            result.owner=std::shared_ptr<void>((__bridge_retained void*)buffer,[](void* p){CFRelease(p);});
+            return result;
+        }
     };
 }
 

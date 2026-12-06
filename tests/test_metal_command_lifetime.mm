@@ -2,6 +2,8 @@
 #include "backends/metal/pipeline_cache.h"
 #include "backends/metal/state_snapshot.h"
 #include "backends/metal/backend.h"
+#include "storage/moe_expert_cache/cache.h"
+#include "graph/graph.h"
 #import <Foundation/Foundation.h>
 #include <vector>
 #include <cstring>
@@ -76,7 +78,88 @@ int main(){@autoreleasepool {
             [encoder setArgumentBuffer:nil offset:0];
         }
         check(persistent!=nil && weak_data==nil,"persistent encoded addresses do not retain expert weight buffers");
+        for(auto lifetime:{WeightStorageLifetime::INDEPENDENT,WeightStorageLifetime::MODEL}) {
+            MetalBackend storage_backend;
+            auto allocate=storage_backend.weight_storage_allocator(lifetime);
+            MetalCommandContext commands((__bridge void*)queue,nullptr);
+            __weak id<MTLBuffer> released[50]={};
+            auto guard=pipelines.pipeline("moe_guard_ready_routes");
+            const uint32_t shape[4]={1,0,1,0};
+            const int cycles=lifetime==WeightStorageLifetime::MODEL?2:50;
+            for(int iteration=0;iteration<cycles;++iteration) {
+                auto storage=allocate(1024*1024);
+                if(!storage){check(false,"bounded native allocation succeeds");return 1;}
+                auto data=(__bridge id<MTLBuffer>)storage.device_buffer;
+                released[iteration]=data;std::memset(storage.data,0,64);
+                static_cast<uint32_t*>(storage.data)[8]=1;
+                commands.begin_graph();[commands.enc setComputePipelineState:guard];
+                for(int binding=0;binding<4;++binding)[commands.enc setBuffer:data offset:16*binding atIndex:binding];
+                [commands.enc setBytes:shape length:sizeof(shape) atIndex:7];
+                [commands.enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+                commands.end_graph(failed);
+            }
+            int retained=0;for(auto buffer:released)retained+=buffer!=nil;
+            std::printf("STORAGE_LIFETIME%d RETAINED_BUFFERS %d/%d (1 MiB views)\n",int(lifetime),retained,cycles);
+            check(retained==0,"native storage releases GPU buffers before the caller autorelease pool drains");
+        }
 
+
+
+    }
+    {
+        struct Bytes final : mollm::RangeTransport {
+            std::vector<uint8_t> bytes;
+            uint64_t size() const override{return bytes.size();}
+            const char* kind() const override{return "lifetime-memory";}
+            ReadResult do_read(uint64_t at,void* dst,size_t n) override {
+                if(at>bytes.size() || n>bytes.size()-at)return {false,0};
+                std::memcpy(dst,bytes.data()+at,n);return {true,n};
+            }
+        };
+        constexpr int h=1024,inter=512,e=8,top=2;
+        auto transport=std::make_shared<Bytes>();
+        MoeExpertTensorSpec g;g.weight_ref="g";g.layer=0;g.num_experts=e;g.rows=2*inter;g.cols=h;
+        g.precision=Precision::NVFP4;g.group_size=16;g.groups_per_row=h/16;
+        g.data_bytes=g.rows*h/2;g.scales_bytes=g.rows*(h/16+4);g.scales_offset=e*g.data_bytes;
+        auto d=g;d.weight_ref="d";d.rows=h;d.cols=inter;d.groups_per_row=inter/16;
+        d.data_bytes=h*inter/2;d.scales_bytes=h*(inter/16+4);d.data_offset=g.scales_offset+e*g.scales_bytes;d.scales_offset=d.data_offset+e*d.data_bytes;
+        transport->bytes.resize(d.scales_offset+e*d.scales_bytes,0x11);
+        for(const auto& spec:{g,d})for(int expert=0;expert<e;++expert) {
+            auto scales=transport->bytes.data()+spec.scales_file_offset(expert);size_t blocks=spec.rows*spec.groups_per_row;
+            std::memset(scales,0x38,blocks);float global=.01f;
+            for(int row=0;row<spec.rows;++row)std::memcpy(scales+blocks+row*4,&global,4);
+        }
+        MetalBackend backend;backend.set_operator_fallback_policy(OperatorFallbackPolicy::REQUIRE_NATIVE);
+        auto allocate=backend.weight_storage_allocator();
+        struct Weak {__weak id<MTLBuffer> buffer=nil;};std::vector<Weak> weights;weights.reserve(4*e);
+        MoeExpertCache cache;check(cache.open(transport,128*1024*1024,2) && cache.add_source(g) && cache.add_source(d),"bounded native cache fixture opens");
+        check(cache.set_weight_storage_allocator([&](size_t bytes){auto result=allocate(bytes);Weak weak;weak.buffer=(__bridge id<MTLBuffer>)result.device_buffer;weights.push_back(weak);return result;}),"track actual Metal objects independently of C++ owners");
+        auto gs=cache.find_source("g"),ds=cache.find_source("d");
+        auto xs=allocate(h*4),rs=allocate(e*h*2),ys=allocate(h*4);
+        Tensor x=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,h,1,1,1,xs.data);
+        Tensor router=Tensor::create(Precision::FP16,MemoryType::EXTERNAL,e,h,1,1,rs.data);
+        Tensor out=Tensor::create(Precision::FP32,MemoryType::EXTERNAL,h,1,1,1,ys.data);
+        x.device.buffer=xs.device_buffer;router.device.buffer=rs.device_buffer;out.device.buffer=ys.device_buffer;
+        for(int n=0;n<h;++n)x.ptr<float>()[n]=.125f;std::memset(rs.data,0,e*h*2);
+        Tensor gate=Tensor::create(Precision::NVFP4,MemoryType::EXTERNAL,e*2*inter,h),down=Tensor::create(Precision::NVFP4,MemoryType::EXTERNAL,e*h,inter);
+        gate.expert_source=gs;down.expert_source=ds;std::vector<const Tensor*> inputs{&x,&router,&gate,&down};
+        Graph graph;graph.nodes.resize(5);graph.runtime.tensors={x,router,gate,down,{}};
+        auto& node=graph.nodes.back();node.op_type=OpType::MOE;node.inputs={0,1,2,3};
+        node.params.i32={h,e,top,inter,inter,0,1,0,1,1,1,-1,-1,-1};node.params.f32={1,0,-1};
+        std::vector<int> all;for(int id=0;id<e;++id)all.push_back(id);
+        for(int cycle=0;cycle<50;++cycle) {
+            for(int id:all){ExpertLease lease;check(cache.borrow_native(gs,ds,id,lease,true),"bounded fixture warms expert");lease.finish_use();}
+            for(int pass=0;pass<2;++pass){cache.begin_forward_pass();check(cache.request_many(gs,ds,all),"bounded fixture establishes hot history");}
+            auto transaction=backend.prepare_expert_transaction(graph);if(!transaction){check(false,"bounded ready transaction admitted");return 1;}
+            cache.begin_forward_pass();check(transaction->start(),"bounded ready snapshot starts");
+            backend.begin_execution();backend.begin_graph();backend.dispatch(node,inputs,&out,nullptr);backend.end_graph();
+            check(!backend.dispatch_failed() && transaction->commit(),"bounded GPU decode transaction completes");transaction.reset();
+            check(cache.clear_resident(),"bounded cache clears while backend/descriptors stay alive");
+            int retained=0;for(const auto& weight:weights)retained+=weight.buffer!=nil;
+            if(retained){std::printf("CACHE_CYCLE%d RETAINED_BUFFERS %d\n",cycle,retained);check(false,"cleared cache must release actual Metal weight objects");return 1;}
+            weights.clear();
+        }
+        check(true,"50 cache warm/GPU trial/clear cycles release all actual Metal weights without draining the caller pool");
     }
     {
         MetalCommandContext commands((__bridge void*)queue,nullptr);

@@ -1700,3 +1700,36 @@ matching and zero I/O. Artifact sources/logs are under
 `bench-results/metal-queued-state-backup/` in the workspace. A separate gate-scale
 classification trial was rejected (-0.33% paired throughput); no production
 implementation or switch from that trial remains.
+
+## Bound native weight pointer lifetimes under ARC
+
+The native Metal weight allocator used `MTLBuffer.contents` without a local
+autorelease boundary. The SDK marks this accessor `NS_RETURNS_INNER_POINTER`;
+[ARC's interior-pointer rules](https://clang.llvm.org/docs/AutomaticReferenceCounting.html#interior-pointers)
+can retain/autorelease its receiver. Dropping the C++ storage owner therefore
+was insufficient to release the actual Metal buffer in a long-lived caller
+pool. An experiment repeatedly clearing/reloading a demand cache accumulated
+memory until macOS exhausted swap and killed it. That incomplete performance
+run is invalid and retained only as an incident record.
+
+Both independent and model-arena allocation callbacks now scope those temporary
+retains locally. Returned host pointers remain backed by their explicit shared
+owner; GPU command/lease retention is unchanged. There are no shader, cache
+policy or production diagnostic-switch changes.
+
+A 50 x 1 MiB native allocation/GPU-completion regression retained all 50 objects
+before the fix and zero afterward, without draining the caller's pool. The
+model-arena mode also releases its actual objects (two bounded iterations), and
+50 small-cache warm/GPU-transaction/clear cycles release every weight object
+while the backend and cached descriptors remain alive. The fixture has a
+128 MiB capacity and about 7 MiB of actual weights. Tests use Objective-C weak
+references, not just weak C++ owners. All 109 CTests and Metal validation pass.
+The same lifetime tests also pass with the exact b841dc0 cache implementation,
+independently of the pending expert-buffer grouping change.
+
+Artifacts are in `bench-results/metal-resource-lifetime/`. The external watchdog
+checks kernel physical footprint, global swap growth and free disk space; it
+was independently exercised with a bounded allocation that deliberately trips
+its cap. Small regression jobs use a 1 GiB cap and no swap growth was observed.
+Large-model performance testing must use the actual model process under these
+checks; the old unmonitored clear/reload benchmark must not be reused.
