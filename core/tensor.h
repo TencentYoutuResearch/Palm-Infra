@@ -115,6 +115,11 @@ struct Tensor {
     // from a BF16 checkpoint. Stored as interleaved raw BF16 bits; decode uses
     // FP32 accumulation, so this only halves weight traffic and storage.
     const void* fp32_bf16_data = nullptr;
+    // The values come from a bfloat16 checkpoint tensor and must stay exact.
+    // With FP16 precision the two-byte elements are raw bfloat16 bits (see
+    // MappedFile::FLAG_FP16_BF16_BITS). With FP32 precision it marks a linear
+    // layer the reference evaluates as a BF16 matmul.
+    bool        bf16_values = false;
     uint32_t    group_size = 0;    // K-dim quant group size; K means per-channel
     uint32_t    num_groups = 0;    // total groups = N * groups_per_row
     uint32_t    groups_per_row = 0;

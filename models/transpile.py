@@ -38,6 +38,8 @@ WEIGHT_FLAG_INT4_BG128 = 1 << 1
 WEIGHT_FLAG_INT4_BG32 = 1 << 2
 WEIGHT_FLAG_FP8_BLOCK128 = 1 << 3
 WEIGHT_FLAG_FP8_BLOCK32 = 1 << 6
+# FP16-sized elements that are raw bfloat16 bits (FP16 cannot hold every BF16 value).
+WEIGHT_FLAG_FP16_BF16_BITS = 1 << 7
 WEIGHT_FLAG_EXPERT_INTERLEAVED = 1 << 4
 WEIGHT_FLAG_NVFP4_Q8_PAIR = 1 << 5
 _CPP_QUANT_HELPER: str | None | bool = None

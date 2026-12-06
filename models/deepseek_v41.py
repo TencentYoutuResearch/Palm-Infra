@@ -50,8 +50,9 @@ class V41TextCheckpoint:
         return gate_up, down
 
     def dense_weight(self, name: str):
+        # BF16 sources keep their bits: FP16 would change the small weights.
         return dense_streamed_weight(
-            self.index, name, fp8_block=self.fp8_block_size)
+            self.index, name, fp8_block=self.fp8_block_size, bf16_bits=True)
 
     def engram_table(self, layer: int):
         """Return FP8 codes and per-row E8M0 scales as indexed byte ranges."""
@@ -304,6 +305,9 @@ def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024):
         node = next(node for node in graph._nodes if node.weight_path == _ref("lm_head"))
         node.out_prec = Precision.FP32
     streamed[_ref("lm_head")] = fp32_streamed_weight(checkpoint.index, "head.weight")
+    # The embedding table is BF16 in the checkpoint and stays bit for bit.
+    streamed[_ref("embed_tokens")] = dense_streamed_weight(
+        checkpoint.index, "embed.weight", bf16_bits=True)
     layers = []
     for layer in range(cfg["num_hidden_layers"]):
         layers.append({

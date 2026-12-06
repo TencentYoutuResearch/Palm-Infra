@@ -444,6 +444,15 @@ Tensor LLMEngine::embed(const std::vector<int>& token_ids, int pad_to) {
                 if (tid < 0 || tid >= vocab_size)
                     tid = 0;
                 float* dst = t.ptr<float>() + s * hidden_dim;
+                if (embed_weight_->bf16_values) {
+                    const auto* bits = reinterpret_cast<const uint16_t*>(embed_weight_->data) +
+                                       static_cast<size_t>(tid) * hidden_dim;
+                    for (int d = 0; d < hidden_dim; d++) {
+                        const uint32_t widened = static_cast<uint32_t>(bits[d]) << 16;
+                        std::memcpy(dst + d, &widened, sizeof(float));
+                    }
+                    continue;
+                }
                 for (int d = 0; d < hidden_dim; d++) {
                     dst[d] = (float)embed_data[tid * hidden_dim + d];
                 }

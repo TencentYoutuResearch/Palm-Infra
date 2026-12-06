@@ -705,8 +705,9 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
         }
 
         // Helper: set up weight tensor.
-        auto setup_weight = [&](void* data, Precision file_prec) {
+        auto setup_weight = [&](void* data, Precision file_prec, bool bf16_values = false) {
             t.prec = file_prec;
+            t.bf16_values = bf16_values;
             int64_t dim0 = node.out_shape[0]; // N
             int64_t dim1 = node.out_shape[1]; // K
             t.shape[0] = dim0;
@@ -968,7 +969,26 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     weight_header.data_size = data_bytes;
                     weight_header.scales_size = scale_bytes;
                 }
-                setup_weight(data, precision);
+                const bool bf16_bits = precision == Precision::FP16 &&
+                    (weight_header.flags & MappedFile::FLAG_FP16_BF16_BITS) != 0;
+                weight_header.flags &= ~MappedFile::FLAG_FP16_BF16_BITS;
+                Precision loaded_precision = precision;
+                if (bf16_bits && wref.find("embed_tokens") == std::string::npos) {
+                    // A linear layer: widen to FP32, which holds every BF16
+                    // value, and keep the mark for backends that reproduce
+                    // the reference's BF16 matmul.
+                    const size_t elements = static_cast<size_t>(weight_header.data_size) / 2;
+                    auto& widened = packed_weights_[wref + "#bf16_fp32"];
+                    widened.resize(elements * sizeof(float));
+                    const auto* bits = static_cast<const uint16_t*>(data);
+                    auto* values = reinterpret_cast<uint32_t*>(widened.data());
+                    for (size_t i = 0; i < elements; ++i) values[i] = static_cast<uint32_t>(bits[i]) << 16;
+                    data = widened.data();
+                    loaded_precision = Precision::FP32;
+                    weight_header.precision = static_cast<uint32_t>(Precision::FP32);
+                    weight_header.data_size = elements * sizeof(float);
+                }
+                setup_weight(data, loaded_precision, bf16_bits);
                 if (!mollm::detail::configure_weight_metadata(
                         t, weight_header, scales, wref.c_str())) {
                     return false;

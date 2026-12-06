@@ -846,6 +846,9 @@ void CudaBackend::wrap_weight(Tensor& tensor) {
         return;
     const int n = static_cast<int>(tensor.shape[0]);
     const int k = static_cast<int>(tensor.shape[1]);
+    // Raw bfloat16 bits are not a half-precision matrix. The engine reads the
+    // embedding table from the host.
+    if (tensor.prec == Precision::FP16 && tensor.bf16_values) return;
     if (tensor.prec == Precision::FP16) {
         impl_->upload_weight(tensor, tensor.data, tensor.data,
                              static_cast<size_t>(n) * k * sizeof(__half),

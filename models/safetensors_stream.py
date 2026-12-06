@@ -21,6 +21,7 @@ from transpile import (
     WEIGHT_FLAG_INT4_BG32,
     WEIGHT_FLAG_FP8_BLOCK128,
     WEIGHT_FLAG_FP8_BLOCK32,
+    WEIGHT_FLAG_FP16_BF16_BITS,
     WEIGHT_FLAG_NVFP4_Q8_PAIR,
     WeightByteRange,
 )
@@ -250,8 +251,15 @@ def aggregate_fp16_experts(index: SafeTensorIndex,
 
 
 def dense_streamed_weight(index: SafeTensorIndex,
-                          name: str, *, fp8_block: int = 128) -> StreamedWeight:
-    """Create a streamed dense weight, preserving native quantization."""
+                          name: str, *, fp8_block: int = 128,
+                          bf16_bits: bool = False) -> StreamedWeight:
+    """Create a streamed dense weight, preserving native quantization.
+
+    A BF16 source is converted to FP16 by default. That changes values below
+    2^-14, so models compared element for element with a BF16 reference pass
+    ``bf16_bits=True`` to store the original bits under an FP16-sized tensor
+    flagged WEIGHT_FLAG_FP16_BF16_BITS.
+    """
     tensor = index.tensor(name)
     if tensor.dtype in ("BF16", "F16", "F32"):
         precision = {
@@ -259,13 +267,15 @@ def dense_streamed_weight(index: SafeTensorIndex,
             "F16": Precision.FP16,
             "F32": Precision.FP32,
         }[tensor.dtype]
-        transform = _bf16_to_fp16 if tensor.dtype == "BF16" else None
+        keep_bits = bf16_bits and tensor.dtype == "BF16"
+        transform = _bf16_to_fp16 if tensor.dtype == "BF16" and not keep_bits else None
         data_range = WeightByteRange(
             tensor.source.path, tensor.source.offset,
             tensor.source.size, transform)
         return StreamedWeight(
             precision=precision, logical_shape=tensor.shape,
-            data_ranges=[data_range])
+            data_ranges=[data_range],
+            flags=WEIGHT_FLAG_FP16_BF16_BITS if keep_bits else 0)
 
     scale = index.tensor(name.rsplit(".", 1)[0] + ".scale")
     if scale.dtype != "F8_E8M0":

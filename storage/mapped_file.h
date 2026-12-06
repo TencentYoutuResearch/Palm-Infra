@@ -59,6 +59,10 @@ public:
     static constexpr uint32_t FLAG_NVFP4_Q8_PAIR = 1u << 5;
 
     static constexpr uint32_t FLAG_FP8_BLOCK32 = 1u << 6;
+    // An FP16-precision tensor whose two-byte elements are raw bfloat16 bits.
+    // FP16 cannot hold BF16 values below 2^-14 exactly, and DeepSeek V4.1 is
+    // compared with its reference element for element.
+    static constexpr uint32_t FLAG_FP16_BF16_BITS = 1u << 7;
 
     struct Header {
         uint32_t magic;
