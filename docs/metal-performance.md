@@ -154,6 +154,29 @@ raw paired samples, isolated control sources and validation logs are under
 experiments; do not combine these timings with older resident measurements as
 an exact gap or additive cost breakdown.
 
+## Enumerate ready snapshots without repeated linear lookup
+
+Ready snapshot construction now walks each layer's cache entries once, filters
+the matching ready pair, sorts pointers by expert ID and creates the same native
+views in that order. The old path queried every possible ID through a linear
+layer scan. No weight/address, pin lifetime, accounting, GPU kernel or runtime
+control changes. A sparse out-of-order fixture checks ID/view association and
+successful commit to the selected entry.
+
+On the same all-hit Engine protocol, twelve whole-generation random pairs
+measured +2.06% median paired throughput, but only8/12 were positive and clocks
+varied substantially; CPU fell in every pair. A second comparison
+randomly interleaves old/new collection per token, then complements the assignment
+on an identical generation: each position has one execution of each variant.
+Twelve such pairs measured **+2.53% median paired**,11/12 positive, retaining the
+negative pair (-5.77..+5.11% range). Summed CPU medians were **1.01894 → 0.96010s
+per127 steps**, with **6.15% median paired CPU reduction**, all12 positive.
+All48 measured128-ID sequences match, with zero timed misses, bytes and replays.
+This is a modest local scheduling improvement; absolute rates from different
+clock periods must not be compared as a regression or additional speedup.
+All109 CTests pass. Raw controls and all samples are in
+`bench-results/metal-ready-linear-scan/`.
+
 ## Fold scalar output scaling into pointwise activation fusion
 
 The generic executor can extend its existing MUL → SiLU/sigmoid fusion through

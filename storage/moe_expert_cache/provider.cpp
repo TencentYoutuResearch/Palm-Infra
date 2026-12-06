@@ -347,9 +347,15 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
         view->ids.reserve(gate->spec.num_experts);
         view->entries.reserve(gate->spec.num_experts);
         view->leases.reserve(gate->spec.num_experts);
-        for (int id = 0; id < gate->spec.num_experts; ++id) {
-            Entry* entry = cache.find_entry_locked(gate, down, id);
-            if (!entry || !entry->is_ready()) continue;
+        const auto layer = cache.layer_entries_.find(gate->layer);
+        if (layer != cache.layer_entries_.end())
+            for (Entry* entry : layer->second)
+                if (entry->gate_up == gate && entry->down == down && entry->is_ready())
+                    view->entries.push_back(entry);
+        std::sort(view->entries.begin(), view->entries.end(),
+                  [](const Entry* a, const Entry* b) { return a->expert < b->expert; });
+        for (Entry* entry : view->entries) {
+            const int id = entry->expert;
             Tensor gu = cache.make_tensor(*gate, entry->gate_up_data.data(), entry->gate_up_scales.data());
             Tensor dw = cache.make_tensor(*down, entry->down_data.data(), entry->down_scales.data());
 #if defined(__APPLE__)
@@ -360,7 +366,6 @@ struct MoeExpertCache::ReadyTransaction final : ExpertReadyTransaction {
 #endif
             view->positions[id] = static_cast<int>(view->ids.size());
             view->ids.push_back(id);
-            view->entries.push_back(entry);
             ++entry->pins;
             view->leases.emplace_back(cache, entry, gu, dw);
         }

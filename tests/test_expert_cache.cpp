@@ -595,6 +595,18 @@ void test_ready_transactions() {
         cache.reset_stats();
     };
     {
+        MoeExpertCache cache;setup(cache,24);
+        auto* g=cache.find_source("g0");auto* d=cache.find_source("d0");
+        for(int id:{2,0}){ExpertLease lease;check(cache.borrow_native(g,d,id,lease,true),"load sparse experts out of ID order");lease.finish_use();}
+        auto tx=cache.begin_ready_transaction();auto view=tx->snapshot(g,d);
+        check(view && view->expert_ids()==std::vector<int>({0,2}) &&
+              static_cast<const uint8_t*>(view->gate_up(0).data)[0]==0 &&
+              static_cast<const uint8_t*>(view->gate_up(1).data)[0]==8 &&
+              static_cast<const uint8_t*>(view->down(1).data)[0]==20,
+              "ready snapshot sorts sparse entries without separating IDs from native views");
+        check(tx->commit({{view,{2},{2}}}),"sparse sorted snapshot commits the matching actual entry");
+    }
+    {
         MoeExpertCache cache;
         setup(cache, 32);
         warm(cache, 2, 2);
