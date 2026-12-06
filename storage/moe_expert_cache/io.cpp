@@ -53,14 +53,11 @@ uint64_t MoeExpertCache::component_offset(const Entry& entry, uint8_t component)
     }
 }
 
-bool MoeExpertCache::has_contiguous_pair(const Entry& entry) {
-    const auto& gate = entry.gate_up->spec;
-    const auto& down = entry.down->spec;
-    if (gate.precision != Precision::NVFP4 || down.precision != Precision::NVFP4) return false;
-    const int e = entry.expert;
-    return gate.data_file_offset(e) + gate.data_bytes == gate.scales_file_offset(e) &&
-           gate.scales_file_offset(e) + gate.scales_bytes == down.data_file_offset(e) &&
-           down.data_file_offset(e) + down.data_bytes == down.scales_file_offset(e);
+unsigned MoeExpertCache::read_group_size(const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down, int e) {
+    if (gate.precision != Precision::NVFP4 || down.precision != Precision::NVFP4 ||
+        gate.data_file_offset(e) + gate.data_bytes != gate.scales_file_offset(e) ||
+        down.data_file_offset(e) + down.data_bytes != down.scales_file_offset(e)) return 1;
+    return gate.scales_file_offset(e) + gate.scales_bytes == down.data_file_offset(e) ? 4 : 2;
 }
 
 void MoeExpertCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
@@ -85,25 +82,9 @@ void MoeExpertCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entri
         const size_t end = std::min(sorted.size(), begin + kWindow);
         for (size_t index = begin; index < end; ++index) {
             Entry* entry = sorted[index];
-            const bool is_nvfp4 =
-                entry->gate_up->spec.precision == Precision::NVFP4 &&
-                entry->down->spec.precision == Precision::NVFP4;
-            const bool adjacent_gate =
-                component_offset(*entry, 1) ==
-                component_offset(*entry, 0) +
-                    component_buffer(*entry, 0).size();
-            const bool adjacent_down =
-                component_offset(*entry, 3) ==
-                component_offset(*entry, 2) +
-                    component_buffer(*entry, 2).size();
-            // NVFP4 stores each expert's data and scales contiguously. One
-            // preadv per tensor halves foreground I/O jobs without changing
-            // the storage assumptions of the other quantization formats.
-            const bool combine =
-                is_nvfp4 && adjacent_gate && adjacent_down;
-            const bool pair = has_contiguous_pair(*entry);
-            const uint8_t first_component = pair ? IoJob::ExpertPair : combine ? 4 : 0;
-            const uint8_t component_count = pair ? 1 : combine ? 2 : 4;
+            const unsigned width = read_group_size(entry->gate_up->spec, entry->down->spec, entry->expert);
+            const uint8_t first_component = width == 4 ? IoJob::ExpertPair : width == 2 ? 4 : 0;
+            const uint8_t component_count = 4 / width;
             for (uint8_t component_index = 0;
                  component_index < component_count; ++component_index) {
                 const uint8_t component = first_component + component_index;
@@ -176,23 +157,50 @@ void MoeExpertCache::bind_pair_views(Entry& entry) {
 }
 #endif
 
-bool MoeExpertCache::read_job(const IoJob& job) {
+bool MoeExpertCache::read_job(const IoJob& job, size_t staging_slot) {
     if (job.entries.empty()) return false;
 #if defined(MOLLM_CUDA)
-    const auto owner = component_buffer(*job.entries.front(), 0).arena;
-    if (owner && owner->device_only) {
-        MoeCudaDeviceScope scope(owner->device_id);
+    const auto& first_entry = *job.entries.front();
+    if (first_entry.pool && first_entry.pool->mapped_host) {
+        const uint8_t first = job.component == 5 ? 2 : job.component >= 4 ? 0 : job.component;
+        const unsigned count = job.component == IoJob::ExpertPair ? 4 : job.component >= 4 ? 2 : 1;
+        for (Entry* entry : job.entries) {
+            size_t bytes = 0;
+            for (unsigned j = first; j < first + count; ++j) bytes += component_buffer(*entry, j).size();
+            const uint64_t offset = component_offset(*entry, first);
+            const auto window = DemandSlots::read_window(offset, component_buffer(*entry, first).data(),
+                                                          bytes, transport_->direct_alignment());
+            if (!read_exact(window.offset, window.data, window.bytes)) return false;
+        }
+        return true;
+    }
+    const int device = first_entry.device_only_id();
+    if (device >= 0) {
+        MoeCudaDeviceScope scope(device);
         if (!scope.ok) return false;
         // Reuse one small uninitialized staging allocation per I/O worker.
         // No model-sized host expert copy is ever materialized.
         static thread_local std::unique_ptr<uint8_t[]> staging;
         static thread_local size_t staging_capacity = 0;
-        auto reserve_staging = [&](size_t bytes) {
+        auto read_staging = [&](uint64_t offset, size_t bytes) -> uint8_t* {
+            if (auto* pool = first_entry.pool) {
+                auto* base = pool->staging_slot(staging_slot);
+                auto* payload = pool->payload(staging_slot, offset);
+                const size_t alignment = transport_->direct_alignment();
+                if (alignment) {
+                    const size_t prefix = offset % alignment;
+                    const size_t length = (prefix + bytes + alignment - 1) & ~(alignment - 1);
+                    auto* target = payload - prefix;
+                    if (length > pool->staging_stride - size_t(target - base) ||
+                        !read_exact(offset - prefix, target, length)) return nullptr;
+                } else if (!read_exact(offset, payload, bytes)) return nullptr;
+                return payload;
+            }
             if (bytes > staging_capacity) {
                 staging.reset(new uint8_t[bytes]);
                 staging_capacity = bytes;
             }
-            return staging.get();
+            return read_exact(offset, staging.get(), bytes) ? staging.get() : nullptr;
         };
         auto upload = [&](Entry& entry, uint8_t first, int count, uint8_t* payload) {
             ByteBuffer& data = component_buffer(entry, first);
@@ -249,8 +257,8 @@ bool MoeExpertCache::read_job(const IoJob& job) {
         };
         for (Entry* entry : job.entries) {
             if (job.component == IoJob::ExpertPair) {
-                uint8_t* payload = reserve_staging(entry->bytes());
-                if (!read_exact(component_offset(*entry, 0), payload, entry->bytes()) ||
+                uint8_t* payload = read_staging(component_offset(*entry, 0), entry->bytes());
+                if (!payload ||
                     !upload(*entry, 0, 2, payload) ||
                     !upload(*entry, 2, 2, payload + entry->gate_up_data.size() +
                                                  entry->gate_up_scales.size())) return false;
@@ -262,8 +270,8 @@ bool MoeExpertCache::read_job(const IoJob& job) {
                 (count == 2 ? component_buffer(*entry, first + 1).size() : 0);
             if (!bytes) continue;
             // Combined tensor jobs are queued only when its scales follow its codes.
-            uint8_t* payload = reserve_staging(bytes);
-            if (!read_exact(component_offset(*entry, first), payload, bytes) ||
+            uint8_t* payload = read_staging(component_offset(*entry, first), bytes);
+            if (!payload ||
                 !upload(*entry, first, count, payload)) return false;
         }
         return true;
@@ -523,7 +531,21 @@ void MoeExpertCache::io_worker_main(int worker_index) {
                 const auto offset = component_offset(entry, 0);
                 const size_t slot = available.back();
                 bool submitted = false;
-                if (gate.direct() && entry.gate_up_scales.is_view) {
+                if (entry.pool && entry.pool->device_id >= 0) {
+                    auto& pool = *entry.pool;
+                    auto* base = pool.mapped_host ? entry.slot : pool.staging_slot(slot);
+                    auto* payload = pool.mapped_host ? gate.data() : pool.payload(slot, offset);
+                    const size_t capacity = pool.mapped_host ? pool.stride : pool.staging_stride;
+                    const size_t prefix = size_t(payload - base);
+                    const size_t alignment = transport_->direct_alignment();
+                    if (alignment) {
+                        const auto window = DemandSlots::read_window(offset, payload, entry.bytes(), alignment);
+                        submitted = read_queue_->submit(slot, window.offset, window.data, window.bytes);
+                    } else {
+                        submitted = read_queue_->submit_expert(slot, offset, payload, entry.bytes(),
+                            job.batch_index, job.batch_size, prefix, capacity - prefix - entry.bytes());
+                    }
+                } else if (gate.direct() && entry.gate_up_scales.is_view) {
                     const auto range = gate.direct_range(offset);
                     submitted = range.bytes <= gate.allocated &&
                         read_queue_->submit(slot, range.offset, gate.storage.get(), range.bytes);
@@ -542,23 +564,43 @@ void MoeExpertCache::io_worker_main(int worker_index) {
                 }
             }
 #endif
-            const bool ok = read_job(job);
+            const bool ok = read_job(job, read_queue_ ? available.back() : size_t(worker_index));
             complete_io_job(job, ok);
             continue;
         }
         if (!in_flight) return;  // Stopping with both queues empty.
         const auto done = read_queue_->wait_for_completion(poll_decode_io_);
         auto& completed = pending[done.slot];
+        bool ok = done.ok;
 #if !defined(__APPLE__)
-        if (done.ok) {
+        if (ok) {
             Entry& entry = *completed.entries.front();
+#if defined(MOLLM_CUDA)
+            if (entry.device_only_id() >= 0 && entry.pool) {
+                MoeCudaDeviceScope scope(entry.device_only_id());
+                auto* payload = entry.pool->payload(done.slot, component_offset(entry, 0));
+                ok = scope.ok;
+                if (ok && entry.pool->component_span == entry.bytes()) {
+                    ok = cudaMemcpyAsync(entry.slot, payload, entry.bytes(), cudaMemcpyHostToDevice,
+                                         cudaStreamPerThread) == cudaSuccess;
+                } else {
+                    for (int i = 0; ok && i < 4; ++i) {
+                        auto& part = component_buffer(entry, i);
+                        ok = cudaMemcpyAsync(part.data(), payload, part.size(), cudaMemcpyHostToDevice,
+                                             cudaStreamPerThread) == cudaSuccess;
+                        payload += part.size();
+                    }
+                }
+                if (scope.ok && cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) ok = false;
+            } else
+#endif
             if (entry.gate_up_scales.is_view) {
                 bind_pair_views(entry);
                 lock_read_buffer(entry.gate_up_data);
             }
         }
 #endif
-        complete_io_job(completed, done.ok, static_cast<int>(done.slot));
+        complete_io_job(completed, ok, static_cast<int>(done.slot));
         available.push_back(done.slot);
     }
 }

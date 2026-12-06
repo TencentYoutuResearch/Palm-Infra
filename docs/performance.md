@@ -24,13 +24,28 @@ Build the public binaries with:
 ```bash
 cmake -S . -B build_cuda \
   -DMOLLM_CUDA=ON -DMOLLM_BUILD_TESTS=ON \
-  -DMOLLM_CUDA_DECODE_SEGMENTS=ON \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
 cmake --build build_cuda -j 2
 ```
 
 Use an explicit architecture only for a known target. The normal build can
 select local architectures automatically and retains generic fallbacks.
+
+CUDA builds enable decode segment replay by default. During single-token
+Qwen3.8 expert-offload decode without MTP, the backend replays the Gated DeltaNet attention
+branch and the projections around standard SDPA after warmup. The SDPA core
+uses the current KV length. Expert prediction, routing and weight acquisition
+run at each layer as usual. This applies to NVMe, remote DRAM and combined
+sources with a recognized decode graph. Set
+`MOLLM_CUDA_DISABLE_OFFLOAD_ATTENTION_REPLAY=1` to compare the offload path
+alone, or `MOLLM_CUDA_DISABLE_DECODE_SEGMENTS=1` to disable all decode segment
+replay. Configure with `-DMOLLM_CUDA_DECODE_SEGMENTS=OFF` to disable replay for the entire build.
+
+With `--expert-cache-mb`, the Linux CUDA backend allocates uniform NVFP4 and
+MXFP4 expert slots on demand. On NVIDIA GB10 it uses `cudaHostAllocMapped`.
+The transport fills each slot directly and CPU and GPU consumers share it.
+Other CUDA devices use `cudaMalloc` slots with a bounded host upload window.
+The fully resident CUDA expert arena defaults to `cudaMalloc` on both platforms.
 
 ## Public presets
 

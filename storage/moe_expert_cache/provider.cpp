@@ -74,8 +74,7 @@ bool MoeExpertCache::materialize_host(ExpertLease& lease) {
     if (lease.owner_ != this || !lease.token_) return false;
 #if defined(MOLLM_CUDA)
     const auto* entry = static_cast<const Entry*>(lease.token_);
-    const auto& arena = entry->gate_up_data.arena;
-    const int device = arena && arena->device_only ? arena->device_id : -1;
+    const int device = entry->device_only_id();
     if (device >= 0 && !lease.owned_payload) {
         MoeCudaDeviceScope scope(device);
         if (!scope.ok) { lease.reset(); return false; }

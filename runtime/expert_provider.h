@@ -11,6 +11,8 @@ class ExpertProvider;
 class ExpertReadyQueue;
 class MoeExpertCache;
 
+enum class ExpertCacheMemory { Host, CudaDevice, CudaMappedHost };
+
 // Stable source identity. The provider owns sources and outlives all leases.
 // Storage-specific descriptors belong to the provider, not to compute code.
 struct ExpertSource {

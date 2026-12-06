@@ -389,6 +389,60 @@ public:
     }
 };
 
+#if defined(MOLLM_CUDA)
+void test_cuda_demand_slots(ExpertCacheMemory memory) {
+    const bool mapped = memory == ExpertCacheMemory::CudaMappedHost;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return;
+    cudaDeviceProp prop{};
+    if (mapped && (cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+                   !prop.canMapHostMemory || !prop.unifiedAddressing)) return;
+    auto registration = mapped ? std::make_shared<RegisteredReads>() : nullptr;
+    auto transport = mapped ? std::shared_ptr<PausedReads>(registration) : std::make_shared<PausedReads>();
+    MoeExpertCache cache;
+    check(cache.open(transport, 128, 1, false, false) &&
+          cache.add_source(spec("gate", 0)) && cache.add_source(spec("down", 12)),
+          "create one-slot CUDA cache");
+    auto* gate = cache.find_source("gate");
+    auto* down = cache.find_source("down");
+    check(cache.prepare_demand_slots({{gate, down}}, memory), "prepare CUDA demand slots");
+    check(gate->resident_device_views == !mapped && !cache.stats().slot_pool_bytes, "empty CUDA cache commits no slab");
+    if (mapped) {
+        registration->fail_registration = true;
+        ExpertLease failed;
+        check(!cache.borrow(gate, down, 0, failed) && !cache.stats().slot_pool_bytes,
+              "failed mapped slab registration leaves the cache empty and retryable");
+        registration->fail_registration = false;
+    }
+    void* address = nullptr;
+    for (int id : {0, 2, 1, 0}) {
+        auto queue = cache.ready_queue(gate, down, {id});
+        auto batch = queue->take(true, true);
+        if (batch.leases.size() != 1) { check(false, "take native lease"); return; }
+        auto& lease = batch.leases.front();
+        cudaPointerAttributes attributes{};
+        check(cudaPointerGetAttributes(&attributes, lease.gate_up.data) == cudaSuccess &&
+              attributes.type == (mapped ? cudaMemoryTypeHost : cudaMemoryTypeDevice), "native lease has requested placement");
+        if (!address) address = lease.gate_up.data;
+        check(lease.gate_up.data == address && !cache.evict(gate, down, id), "live lease pins recycled slot");
+        check(cache.materialize_host(lease) && bool(lease.owned_payload) == !mapped &&
+              lease.gate_up.ptr<uint8_t>()[0] == 4 * id && lease.down.ptr<uint8_t>()[0] == 12 + 4 * id,
+              "host fallback stages the same pinned expert");
+        auto owner = lease.owned_payload;
+        check(cache.materialize_host(lease) && owner == lease.owned_payload, "host view is reusable");
+        lease.finish_use();
+    }
+    ExpertLease host;
+    check(cache.borrow(gate, down, 0, host) && bool(host.owned_payload) == !mapped && host.down.ptr<uint8_t>()[0] == 12,
+          "ordinary borrow remains CPU-readable");
+    host.reset();
+    if (mapped) check(registration->registrations == 1, "one registration covers every slot reuse");
+    check(cache.stats().slot_pool_bytes == 128 && cache.stats().occupied_slots == 1 &&
+          cache.clear_resident() && !gate->resident_device_views, "CUDA slots respect capacity and teardown");
+    if (mapped) check(registration->releases == 1, "the transport releases the mapped slab before cudaFreeHost");
+}
+#endif
+
 void test_demand_slots() {
     auto transport = std::make_shared<RegisteredReads>();
     MoeExpertCache cache;
@@ -581,6 +635,10 @@ int main() {
     test_active_decode_wait();
 #if defined(__linux__)
     test_demand_slots();
+#if defined(MOLLM_CUDA)
+    test_cuda_demand_slots(ExpertCacheMemory::CudaDevice);
+    test_cuda_demand_slots(ExpertCacheMemory::CudaMappedHost);
+#endif
 #endif
     test_readiness_counters();
 #if defined(__APPLE__)

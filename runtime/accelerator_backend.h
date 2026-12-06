@@ -2,6 +2,7 @@
 
 #include "runtime/backend.h"
 #include "runtime/weight_storage.h"
+#include "runtime/expert_provider.h"
 
 #include <string>
 #include <string_view>
@@ -63,6 +64,9 @@ public:
     virtual HostVisibleWeightAllocator weight_storage_allocator(
         WeightStorageLifetime = WeightStorageLifetime::INDEPENDENT) const { return {}; }
 
+    // Called after prepare_graph for a target decode graph with demand-cached experts.
+    virtual void prepare_expert_offload_decode(const Graph&) {}
+
     // Prepare package/constant storage. Backends may wrap a unified host
     // region or upload individual constants.
     virtual bool register_weight_region(void* base, size_t size) = 0;
@@ -75,6 +79,7 @@ public:
     }
     virtual void wrap_weight_int4(Tensor& tensor,
                                   bool keep_native_experts = false) = 0;
+    virtual ExpertCacheMemory expert_cache_memory(Precision) const { return ExpertCacheMemory::Host; }
     // CPU-specific repacks are optional when a backend owns every prepared
     // linear weight. Raw package layouts remain available for the explicit
     // reference fallback, so disabling sidecars changes memory/performance,

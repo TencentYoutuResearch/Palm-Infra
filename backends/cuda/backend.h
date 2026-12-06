@@ -32,6 +32,7 @@ public:
     bool set_attention_cache_only(bool enabled) override;
     bool logical_prefill_batch_enabled() const override { return logical_prefill_batch_active_; }
     void prepare_graph(const Graph& graph) override;
+    void prepare_expert_offload_decode(const Graph& graph) override;
     void release_graph_plan(const Graph& graph) override;
     bool dispatch_moe_pair(const GraphNode& node,
         const std::vector<const Tensor*>& a, const std::vector<const Tensor*>& b,
@@ -129,6 +130,7 @@ public:
 
     bool register_weight_region(void* base, size_t size) override;
     void wrap_weight(Tensor& tensor) override;
+    ExpertCacheMemory expert_cache_memory(Precision) const override;
     void wrap_routed_expert_weight(Tensor& tensor, int rows_per_expert) override;
     size_t fp16_expert_palette_bytes() const;
     void wrap_weight_int4(Tensor& tensor,

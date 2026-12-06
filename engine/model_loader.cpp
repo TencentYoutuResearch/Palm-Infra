@@ -1080,6 +1080,9 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
         return false;
     }
     prepare_execution(exec_ctx);
+    if (&g == &graph_decode_ && cfg_.expert_cache_bytes && cfg_.mtp_draft_tokens == 0 &&
+        accelerator_backend_ && exec_ctx.backend == accelerator_backend_.get())
+        accelerator_backend_->prepare_expert_offload_decode(g);
 
     return true;
 }

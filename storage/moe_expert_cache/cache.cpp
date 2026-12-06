@@ -646,13 +646,17 @@ const MoeExpertTensorSource* MoeExpertCache::find_source(const std::string& weig
 }
 
 bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
-    const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs) {
+    const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs, ExpertCacheMemory memory) {
 #if defined(__linux__)
     std::lock_guard<std::mutex> lock(mutex_);
     if (!transport_ || !entries_.empty() || demand_slots_ || resident_arena_) return false;
-    if (transport_->direct_alignment() || lock_expert_pages_ || pairs.empty()) return true;
+    const bool cuda = memory != ExpertCacheMemory::Host;
+    const bool mapped = memory == ExpertCacheMemory::CudaMappedHost;
+    if (pairs.empty() || (!cuda && (transport_->direct_alignment() || lock_expert_pages_))) return true;
     auto pool = std::make_unique<DemandSlots>();
     size_t experts = 0;
+    unsigned group_width = mapped ? 4 : 1;
+    pool->mapped_host = mapped;
     std::unordered_set<const MoeExpertTensorSource*> seen;
     for (const auto& [gate, down] : pairs) {
         if (!valid_pair(gate, down, 0) || !seen.insert(gate).second || !seen.insert(down).second)
@@ -661,23 +665,37 @@ bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
                                            down->spec.data_bytes, down->spec.scales_bytes};
         if (experts && pool->sizes != sizes) return true;
         pool->sizes = sizes;
+        if (group_width > 1) {
+            // Component offsets are affine in expert ID. Adjacency at both
+            // endpoints guarantees it for every expert of this layer.
+            for (int id : {0, gate->spec.num_experts - 1})
+                group_width = std::min(group_width, read_group_size(gate->spec, down->spec, id));
+        }
         if (size_t(gate->spec.num_experts) > SIZE_MAX - experts) return false;
         experts += gate->spec.num_experts;
     }
     if (seen.size() != sources_.size()) return false;
-    for (size_t j = 0; j < pool->sizes.size(); ++j) {
-        pool->offsets[j] = pool->stride;
-        if (pool->sizes[j] > SIZE_MAX - 63) return false;
-        const size_t padded = (size_t(pool->sizes[j]) + 63) & ~size_t(63);
-        if (padded > SIZE_MAX - pool->stride) return false;
-        pool->stride += padded;
-    }
-    pool->component_span = pool->stride;
-    const size_t alignment = transport_->slot_file_alignment();
+    const size_t alignment = mapped ? std::max(transport_->direct_alignment(), transport_->slot_file_alignment())
+                                    : cuda ? 1 : transport_->slot_file_alignment();
     if (!alignment || (alignment & (alignment - 1)) || alignment > size_t(getpagesize())) return false;
     pool->file_alignment = alignment;
-    if (alignment > 1) {
-        // Space for the file offset's page prefix, then round the whole slot.
+    const size_t rounding = mapped ? std::max(size_t(64), alignment) : 64;
+    for (size_t first = 0; first < pool->sizes.size(); first += group_width) {
+        const size_t start = pool->stride;
+        for (size_t j = first; j < first + group_width; ++j) {
+            pool->offsets[j] = pool->stride;
+            if (pool->sizes[j] > SIZE_MAX - pool->stride) return false;
+            pool->stride += size_t(pool->sizes[j]);
+        }
+        if (pool->stride == start) continue;
+        // Independently submitted reads need disjoint aligned windows, even
+        // when the first payload byte is in the middle of a disk sector.
+        const size_t headroom = mapped ? alignment - 1 : 0;
+        if (pool->stride > SIZE_MAX - headroom - (rounding - 1)) return false;
+        pool->stride = (pool->stride + headroom + rounding - 1) & ~(rounding - 1);
+    }
+    pool->component_span = pool->stride;
+    if (!mapped && alignment > 1) {
         if (pool->stride > SIZE_MAX - 2 * (alignment - 1)) return false;
         pool->stride = (pool->stride + 2 * (alignment - 1)) & ~(alignment - 1);
     }
@@ -688,14 +706,44 @@ bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
     if (!count) return true;
     const size_t bytes = count * pool->stride;
     pool->returned.reserve(count);
-    void* base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) return false;
-    pool->mapping.base = static_cast<uint8_t*>(base);
-    pool->mapping.capacity = bytes;
-    volatile uint8_t* pages = pool->mapping.base;
-    const size_t page = static_cast<size_t>(getpagesize());
-    for (size_t offset = 0; offset < bytes; offset += page) pages[offset] = 0;
-    if (!transport_->register_destination(base, bytes, pool->registration)) return false;
+    size_t host_bytes = bytes;
+    auto* host_arena = &pool->mapping;
+    if (cuda) {
+#if defined(MOLLM_CUDA)
+        if (cudaGetDevice(&pool->device_id) != cudaSuccess) return false;
+        pool->mapping.capacity = bytes;
+        if (mapped) {
+            host_bytes = 0; // Register and pin each slab when its first slot is requested.
+        } else {
+            host_arena = &pool->staging;
+            const size_t align = std::max({size_t(getpagesize()), transport_->direct_alignment(),
+                                           transport_->slot_file_alignment()});
+            if ((align & (align - 1)) || align > size_t(getpagesize()) ||
+                pool->stride > SIZE_MAX - 2 * (align - 1)) return false;
+            pool->staging_alignment = align;
+            pool->staging_stride = (pool->stride + 2 * (align - 1)) & ~(align - 1);
+            if (size_t(io_workers_count_) > SIZE_MAX / pool->staging_stride) return false;
+            host_bytes = size_t(io_workers_count_) * pool->staging_stride;
+        }
+#else
+        return false;
+#endif
+    }
+    if (host_bytes) {
+        void* base = mmap(nullptr, host_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return false;
+        host_arena->base = static_cast<uint8_t*>(base);
+        host_arena->capacity = host_bytes;
+        volatile uint8_t* pages = host_arena->base;
+        const size_t page = static_cast<size_t>(getpagesize());
+        for (size_t offset = 0; offset < host_bytes; offset += page) pages[offset] = 0;
+        if (!transport_->register_destination(base, host_bytes, pool->registration)) return false;
+    }
+    if (cuda) {
+        for (auto& source : sources_) source.second.resident_device_views = !mapped;
+        std::fprintf(stderr, "MoE: CUDA demand slots=%zu stride=%zu budget=%zu host_io_staging=%zu bytes placement=%s\n",
+                     count, pool->stride, bytes, host_bytes, mapped ? "mapped-host" : "device");
+    }
     demand_slots_ = std::move(pool);
 #endif
     return true;
@@ -703,7 +751,7 @@ bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
 
 bool MoeExpertCache::load_resident(const std::vector<std::pair<
                               const MoeExpertTensorSource*,
-                              const MoeExpertTensorSource*>>& pairs) {
+                              const MoeExpertTensorSource*>>& pairs, bool prefer_device) {
     size_t total = 0;
     size_t arena_bytes = 0;
     std::unordered_set<const MoeExpertTensorSource*> seen;
@@ -738,7 +786,7 @@ bool MoeExpertCache::load_resident(const std::vector<std::pair<
         lock_expert_pages_ = true;
     }
     const char* arena_option = std::getenv("MOLLM_RESIDENT_EXPERT_ARENA");
-    const bool device_arena = arena_option && std::strcmp(arena_option, "cuda-device") == 0;
+    const bool device_arena = arena_option ? std::strcmp(arena_option, "cuda-device") == 0 : prefer_device;
     const char* native_option = std::getenv("MOLLM_RESIDENT_NVFP4_MMA_LAYOUT");
     const bool native_layout = native_option && std::strcmp(native_option, "1") == 0;
     // Gate-code K-major views are enabled automatically for the CUDA-device
@@ -798,7 +846,7 @@ bool MoeExpertCache::load_resident(const std::vector<std::pair<
     }
     // Gate-code resident preparation also owns the sole gate SF payload.
     const bool gate_scales_kmajor=gate_codes_kmajor;
-    if (!weight_storage_allocator_ && arena_option && (std::strcmp(arena_option, "1") == 0 || device_arena)) {
+    if (!weight_storage_allocator_ && (device_arena || (arena_option && std::strcmp(arena_option, "1") == 0))) {
         auto arena = std::make_shared<ResidentArena>();
         if (!arena->create(arena_bytes, device_arena)) {
             std::fprintf(stderr, "MoE: could not allocate %s resident arena\n",
@@ -972,6 +1020,7 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     }
     size_t& layer_resident = layer_resident_bytes_[layer];
     std::vector<Entry*>& layer_entries = layer_entries_[layer];
+    if (demand_slots_) demand_slots_->allocation_failed = false;
     std::unique_ptr<Entry> recycled;
     while (true) {
         const size_t used = global_capacity_pool_ ? resident_bytes_ : layer_resident;
@@ -1071,15 +1120,24 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     if (demand_slots_) {
 #if defined(__linux__)
         if (!entry->slot) {
-            entry->slot = demand_slots_->acquire();
+            entry->slot = demand_slots_->acquire(*transport_);
             if (!entry->slot) return nullptr;
             entry->pool = demand_slots_.get();
         }
-        const auto prefix = gate_up->spec.data_file_offset(expert) % demand_slots_->file_alignment;
-        for (int j = 0; j < 4; ++j) {
-            auto& buffer = component_buffer(*entry, j);
-            buffer.length = demand_slots_->sizes[j];
-            buffer.slice = buffer.length ? entry->slot + prefix + demand_slots_->offsets[j] : nullptr;
+        const bool mapped = demand_slots_->mapped_host;
+        const unsigned width = mapped ? read_group_size(gate_up->spec, down->spec, expert) : 1;
+        const size_t alignment = demand_slots_->file_alignment;
+        for (unsigned first = 0; first < 4; first += width) {
+            const size_t prefix = demand_slots_->sizes[first]
+                ? component_offset(*entry, mapped ? first : 0) % alignment : 0;
+            auto* payload = entry->slot + demand_slots_->offsets[first] + prefix;
+            for (unsigned j = first; j < first + width; ++j) {
+                auto& buffer = component_buffer(*entry, j);
+                buffer.length = demand_slots_->sizes[j];
+                buffer.slice = buffer.length ? payload : nullptr;
+                buffer.locked = mapped;
+                payload += buffer.length;
+            }
         }
 #endif
     }
@@ -1097,7 +1155,7 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
             !entry->down_data.resize_in_arena(down->spec.data_bytes, resident_arena_) ||
             !entry->down_scales.resize_in_arena(down->spec.scales_bytes, resident_arena_)) return nullptr;
 #if !defined(__APPLE__)
-    } else if (has_contiguous_pair(*entry)) {
+    } else if (read_group_size(gate_up->spec, down->spec, expert) == 4) {
         const size_t tail = required - gate_up->spec.data_bytes;
         entry->gate_up_data.resize(gate_up->spec.data_bytes, tail);
         entry->gate_up_scales.resize_as_view(gate_up->spec.scales_bytes);
@@ -1709,6 +1767,7 @@ bool MoeExpertCache::acquire_impl(const MoeExpertTensorSource* gate_up,
             lock.lock();
             break;
         }
+        if (demand_slots_ && demand_slots_->allocation_failed) return false;
         // All slots are loading. Let one complete, then evict it if needed
         // and submit this deferred expert.
         begin_wait();
@@ -1815,7 +1874,8 @@ MoeExpertCache::Stats MoeExpertCache::stats() const {
     result.cross_layer_rejected = cross_layer_rejected_;
     result.resident_bytes = resident_bytes_;
     if (demand_slots_) {
-        result.slot_pool_bytes = demand_slots_->mapping.capacity;
+        result.slot_pool_bytes = demand_slots_->device_id >= 0
+            ? demand_slots_->mapping.used : demand_slots_->mapping.capacity;
         result.occupied_slots = entries_.size();
     }
     result.cross_layer_rank_attempts = cross_layer_rank_attempts_;

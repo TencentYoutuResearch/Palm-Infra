@@ -417,6 +417,9 @@ CudaBackend::CudaBackend(FusionPolicy policy) : impl_(std::make_unique<Impl>()) 
     cudaDeviceProp properties{};
     if (cudaGetDeviceProperties(&properties, 0) == cudaSuccess) {
         const bool sm121 = properties.major == 12 && properties.minor == 1;
+        if (std::strcmp(properties.name, "NVIDIA GB10") == 0 &&
+            properties.canMapHostMemory && properties.unifiedAddressing)
+            impl_->expert_memory = ExpertCacheMemory::CudaMappedHost;
         impl_->policy = mollm_cuda::make_device_policy(properties.major, properties.minor);
         // Reference runs can opt out of decode-equivalent verification to
         // compare against the generic batch paths.
@@ -605,16 +608,28 @@ void CudaBackend::release_graph_plan(const Graph& graph) {
         else ++it;
     }
     auto old = impl_->hc_projection_plans.find(&graph);
-    if (old == impl_->hc_projection_plans.end()) return;
+    bool had_attention_plan = false;
+    for (auto it = impl_->offload_attention_plans.begin(); it != impl_->offload_attention_plans.end();) {
+        if (it->second.owner != &graph) {
+            ++it;
+            continue;
+        }
+        if (impl_->active_offload_attention == &it->second) impl_->active_offload_attention = nullptr;
+        if (impl_->segment_decode_node == it->first) impl_->segment_decode_node = nullptr;
+        it = impl_->offload_attention_plans.erase(it);
+        had_attention_plan = true;
+    }
+    if (!had_attention_plan && old == impl_->hc_projection_plans.end()) return;
     if (!impl_->failed) {
         if (!impl_->materialize_deferred_rms()) impl_->failed = true;
         if (!impl_->failed) finish_decode_segment(); else abandon_decode_segment();
     } else abandon_decode_segment();
-    if (!mollm_cuda::report_cuda(cudaDeviceSynchronize(), "release HC graph plan")) impl_->failed = true;
+    if (!mollm_cuda::report_cuda(cudaDeviceSynchronize(), "release CUDA graph plan")) impl_->failed = true;
     impl_->hc_deferred = {}; impl_->hc_prefill_owner = nullptr;
     for (auto& entry : impl_->decode_segments)
         if (entry.second.graph) cudaGraphExecDestroy(entry.second.graph);
     impl_->decode_segments.clear();
+    if (old == impl_->hc_projection_plans.end()) return;
     for (const auto& pair : old->second.pairs) {
         impl_->hc_projection_nodes.erase(pair.first);
         impl_->hc_projection_nodes.erase(pair.second);
@@ -628,20 +643,20 @@ void CudaBackend::release_graph_plan(const Graph& graph) {
     impl_->hc_projection_plans.erase(old);
 }
 
+void CudaBackend::prepare_expert_offload_decode(const Graph& graph) {
+    if (!available() || impl_->failed || !impl_->segment_enabled ||
+        impl_->options.disable_offload_attention_replay) return;
+    auto plan = mollm_cuda::offload_attention_plan(graph);
+    if (plan.tile) impl_->offload_attention_plans.emplace(plan.tile, std::move(plan));
+}
+
 void CudaBackend::prepare_graph(const Graph& graph) {
     if (!available()) return;
     if(!impl_->failed&&!impl_->materialize_deferred_rms())return;
     impl_->hc_deferred={};
     impl_->hc_prefill_owner = nullptr;
-    auto old = impl_->hc_projection_plans.find(&graph);
-    if (old != impl_->hc_projection_plans.end()) {
-        release_graph_plan(graph);
-        if (impl_->failed) return;
-    }
-    for (auto it = impl_->strided_reshape_targets.begin(); it != impl_->strided_reshape_targets.end();) {
-        if (it->second == &graph) it = impl_->strided_reshape_targets.erase(it);
-        else ++it;
-    }
+    release_graph_plan(graph);
+    if (impl_->failed) return;
     if (impl_->strided_reshape_views && !impl_->segment_enabled) {
         std::unordered_map<uint32_t, std::vector<std::pair<const GraphNode*, size_t>>> users;
         std::unordered_map<uint32_t, const GraphNode*> layout_nodes;
@@ -682,10 +697,6 @@ void CudaBackend::prepare_graph(const Graph& graph) {
     }
     std::unordered_map<uint32_t, const GraphNode*> producers;
     for (const auto& node : graph.nodes) producers[node.id] = &node;
-    for (auto it = impl_->qsa_projection_graphs.begin(); it != impl_->qsa_projection_graphs.end();) {
-        if (it->second == &graph) it = impl_->qsa_projection_graphs.erase(it);
-        else ++it;
-    }
     for (const auto& node : graph.nodes) {
         if (node.op_type != OpType::QSA_INDEXER || node.inputs.size() != 8) continue;
         const auto found = producers.find(node.inputs[0]);
@@ -821,6 +832,13 @@ void CudaBackend::wrap_routed_expert_weight(Tensor& tensor, int rows_per_expert)
 }
 
 size_t CudaBackend::fp16_expert_palette_bytes() const { return impl_->fp16_expert_palettes.bytes(); }
+
+ExpertCacheMemory CudaBackend::expert_cache_memory(Precision prec) const {
+    if ((prec == Precision::MXFP4 && !impl_->options.disable_mxfp4_ffn) ||
+        (prec == Precision::NVFP4 && !impl_->options.disable_nvfp4_moe))
+        return impl_->expert_memory;
+    return ExpertCacheMemory::Host;
+}
 
 void CudaBackend::wrap_weight(Tensor& tensor) {
     if (!available() || !tensor.data || tensor.shape[0] <= 0 ||
@@ -1104,6 +1122,8 @@ bool CudaBackend::copy_from_host(const void* source, Tensor& destination,
         impl_->failed = true;
         return false;
     }
+    for (auto* scalar : {&impl_->decode_position, &impl_->decode_length})
+        if (scalar->buffer == destination.device.buffer) *scalar = {};
     if(impl_->deferred_rms_overlaps(device_pointer_const<float>(destination),destination.view_span_bytes())&&
        !impl_->materialize_deferred_rms())return false;
     if(!impl_->restore_hc_compact(device_pointer_const<uint8_t>(destination),destination.view_span_bytes()))return false;
@@ -1240,6 +1260,7 @@ void CudaBackend::synchronize_for_host_read() {
 }
 
 void CudaBackend::begin_graph() {
+    impl_->active_offload_attention = nullptr;
     impl_->segment_candidate = false;
     impl_->segment_ready = false;
     impl_->segment_disabled = false;
@@ -1566,6 +1587,9 @@ void CudaBackend::upload_input(Tensor& tensor, const std::string& key,
                                const void* host_source, size_t nbytes) {
     if (!available() || key.empty() || !host_source || nbytes == 0)
         return;
+    auto* scalar = key == "position" ? &impl_->decode_position :
+                   key == "n_tokens" ? &impl_->decode_length : nullptr;
+    if (scalar) *scalar = {};
     auto& buffer = impl_->boundary_buffers[key];
     if (!impl_->reserve(buffer.data, buffer.capacity, nbytes)) {
         impl_->failed = true;
@@ -1576,6 +1600,12 @@ void CudaBackend::upload_input(Tensor& tensor, const std::string& key,
             "cudaMemcpy input")) {
         impl_->failed = true;
         return;
+    }
+    if (scalar && tensor.prec == Precision::INT32 && tensor.nelements() == 1 &&
+        nbytes == sizeof(scalar->value)) {
+        std::memcpy(&scalar->value, host_source, nbytes);
+        scalar->buffer = buffer.data;
+        scalar->tensor = &tensor;
     }
     tensor.device.buffer = buffer.data;
     tensor.device.offset = 0;

@@ -1,4 +1,5 @@
 #include "engine/engine.h"
+#include "runtime/accelerator_backend.h"
 #include "kernels/cpu/matmul/gguf_k.h"
 #include "storage/mapped_file.h"
 #include "engine/tokenizer.h"
@@ -805,8 +806,20 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                         cache->find_source(layer["gate_up"]["weight"].get<std::string>()),
                         cache->find_source(layer["down"]["weight"].get<std::string>()));
                 }
+                ExpertCacheMemory cache_memory = ExpertCacheMemory::Host;
+                if (accelerator_backend_ && !pairs.empty() && pairs.front().first) {
+                    cache_memory = accelerator_backend_->expert_cache_memory(pairs.front().first->spec.precision);
+                    for (const auto& [gate, down] : pairs) {
+                        if (!gate || !down ||
+                            accelerator_backend_->expert_cache_memory(gate->spec.precision) != cache_memory ||
+                            accelerator_backend_->expert_cache_memory(down->spec.precision) != cache_memory) {
+                            cache_memory = ExpertCacheMemory::Host;
+                            break;
+                        }
+                    }
+                }
                 if (resident_experts) {
-                    if (!cache->load_resident(pairs))
+                    if (!cache->load_resident(pairs, cache_memory != ExpertCacheMemory::Host))
                         return false;
                 } else {
                     if (!cache->set_global_capacity_pool(cfg_.expert_cache_global_pool))
@@ -836,7 +849,7 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                             cfg_.expert_cache_shallow_cache_layers)) {
                         return false;
                     }
-                    if (!cache->prepare_demand_slots(pairs)) return false;
+                    if (!cache->prepare_demand_slots(pairs, cache_memory)) return false;
                     if (cfg_.expert_cache_global_pool) {
                         std::fprintf(stderr, "Engine: Expert cache uses a shared "
                                              "global capacity pool\n");

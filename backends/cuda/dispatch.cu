@@ -345,6 +345,11 @@ bool CudaBackend::dispatch_gr_inject_rms(const GraphNode& inject, const GraphNod
 void CudaBackend::dispatch(const GraphNode& node,
                            const std::vector<const Tensor*>& inputs,
                            Tensor* output, ThreadPool* thread_pool) {
+    if (impl_->active_offload_attention) {
+        const bool eligible = impl_->active_offload_attention->contains(node);
+        if (!eligible) finish_decode_segment();
+        impl_->segment_ready = eligible && !impl_->segment_disabled;
+    }
     // Views and unknown/native/fallback consumers must see the full logical
     // FP32 owner, not packed bits. Compact-aware fusions bypass this entry.
     if(output&&!impl_->hc_compact_carries.empty()&&
@@ -444,7 +449,12 @@ void CudaBackend::dispatch(const GraphNode& node,
             impl_->segment_decode_node = &node;
             impl_->segment_decode_steps = 0;
         }
-        impl_->segment_candidate = ++impl_->segment_decode_steps > 1 && !impl_->resident_experts.empty();
+        const bool warm = ++impl_->segment_decode_steps > 1;
+        const auto plan = impl_->offload_attention_plans.find(&node);
+        if (warm && plan != impl_->offload_attention_plans.end() && !impl_->retained_verification)
+            impl_->active_offload_attention = &plan->second;
+        impl_->segment_candidate = warm && plan == impl_->offload_attention_plans.end() &&
+                                   !impl_->resident_experts.empty();
     }
     if (node.op_type == OpType::SDPA || node.op_type == OpType::SDPA_MLA ||
         node.op_type == OpType::QSA_INDEXER || node.op_type == OpType::QSA_SDPA ||

@@ -9,6 +9,7 @@
 #include "backends/cuda/device_runtime.h"
 #include "backends/cuda/kernel_policy.h"
 #include "backends/cuda/runtime_options.h"
+#include "backends/cuda/offload_attention_plan.h"
 #include "backends/cuda/fp16_expert_palette_cache.h"
 #include "backends/cuda/dense_lt_gemm.h"
 #include "runtime/cuda_host_memory_budget.h"
@@ -102,6 +103,15 @@ struct CudaBackend::Impl {
         return nullptr;
     }
 
+    // Graph inputs "position" and "n_tokens" are immutable for a forward pass.
+    // Only reuse the snapshot for the exact upload destination.
+    struct UploadedInt {
+        const void* buffer = nullptr;
+        const Tensor* tensor = nullptr;
+        int32_t value = 0;
+    };
+    UploadedInt decode_position, decode_length;
+
     struct BoundaryBuffer {
         void* data = nullptr;
         size_t capacity = 0;
@@ -133,6 +143,7 @@ struct CudaBackend::Impl {
     size_t strided_reshape_calls = 0;
     std::unordered_map<const Tensor*, const Graph*> strided_reshape_targets;
     bool coherent_host_weights = false;
+    ExpertCacheMemory expert_memory = ExpertCacheMemory::CudaDevice;
     bool supports_sdpa_head_lane_pair = false;
     bool supports_extended_nvfp4_prefill_sort = false;
     cublasHandle_t cublas = nullptr;
@@ -543,6 +554,9 @@ struct CudaBackend::Impl {
     bool segment_candidate = false, segment_ready = false, segment_disabled = false;
     uint64_t segment_decode_steps = 0, segment_builds = 0, segment_hits = 0, segment_invalidations = 0;
     const GraphNode* segment_decode_node = nullptr;
+    // Indexed by the decode graph's TILE. Other executions can share this backend.
+    std::unordered_map<const GraphNode*, mollm_cuda::OffloadAttentionPlan> offload_attention_plans;
+    const mollm_cuda::OffloadAttentionPlan* active_offload_attention = nullptr;
     bool segment_enabled =
 #ifdef MOLLM_CUDA_DECODE_SEGMENTS
         !options.disable_decode_segments;

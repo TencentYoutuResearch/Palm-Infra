@@ -38,9 +38,16 @@ struct MoeExpertCache::ResidentArena {
     size_t capacity = 0, used = 0;
     bool locked = false;
     bool device_only = false;
+    bool mapped_host = false;
+    std::unique_ptr<mollm::DestinationRegistration> registration;
     int device_id = -1;
     ~ResidentArena() {
+        registration.reset();
 #if defined(MOLLM_CUDA)
+        if (mapped_host) {
+            if (base) cudaFreeHost(base);
+            return;
+        }
         if (device_only) {
             MoeCudaDeviceScope scope(device_id);
             if (base && scope.ok) cudaFree(base);
@@ -50,12 +57,28 @@ struct MoeExpertCache::ResidentArena {
         if (locked) munlock(base, capacity);
         if (base) munmap(base, capacity);
     }
+#if defined(MOLLM_CUDA)
+    bool create_mapped(size_t bytes, size_t alignment, mollm::RangeTransport& transport) {
+        if (!mollm_memory::cuda_host_allocation_allowed(bytes, "mapped expert slots")) return false;
+        void* host = nullptr;
+        if (cudaHostAlloc(&host, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+        base = static_cast<uint8_t*>(host);
+        mapped_host = true;
+        capacity = bytes;
+        // Our native and CPU leases share one address on the GB10 UVA path.
+        void* gpu = nullptr;
+        return reinterpret_cast<uintptr_t>(host) % alignment == 0 &&
+               cudaHostGetDevicePointer(&gpu, host, 0) == cudaSuccess && gpu == host &&
+               transport.register_destination(base, bytes, registration);
+    }
+#endif
     bool create(size_t bytes, bool use_device = false) {
         constexpr size_t huge = 2 * 1024 * 1024;
         if (bytes > std::numeric_limits<size_t>::max() - 2 * huge) return false;
         capacity = (bytes + huge - 1) & ~(huge - 1);
         if (use_device) {
 #if defined(MOLLM_CUDA)
+            capacity = bytes;
             void* allocation = nullptr;
             if (!mollm_memory::cuda_host_allocation_allowed(capacity, "resident expert arena")) return false;
             if (cudaGetDevice(&device_id) != cudaSuccess ||
@@ -392,7 +415,7 @@ struct MoeExpertCache::ByteBuffer {
     }
     void unlock() {
         if (locked) {
-            if (!arena && !is_view) munlock(storage.get(), allocated);
+            if (storage && !arena && !is_view) munlock(storage.get(), allocated);
             locked = false;
         }
     }
@@ -411,18 +434,58 @@ struct MoeExpertCache::ByteBuffer {
 
 // Entry lifetime and slot allocation are serialized by the cache mutex.
 struct MoeExpertCache::DemandSlots {
-    ResidentArena mapping;
+    ResidentArena mapping; // Host arena, or logical capacity of device slabs.
+    ResidentArena staging;
     std::unique_ptr<mollm::DestinationRegistration> registration;
+    int device_id = -1;
+    bool mapped_host = false;
+    bool allocation_failed = false;
+    size_t staging_stride = 0, staging_alignment = 1;
+    std::vector<std::unique_ptr<ResidentArena>> slabs;
+    uint8_t* staging_slot(size_t i) { return staging.base + i * staging_stride; }
+    uint8_t* payload(size_t i, uint64_t offset) {
+        return staging_slot(i) + offset % staging_alignment;
+    }
+    struct ReadWindow { uint64_t offset; uint8_t* data; size_t bytes; };
+    static ReadWindow read_window(uint64_t offset, uint8_t* data, size_t bytes, size_t alignment) {
+        if (!alignment) return {offset, data, bytes};
+        const size_t prefix = offset % alignment;
+        return {offset - prefix, data - prefix, (prefix + bytes + alignment - 1) & ~(alignment - 1)};
+    }
     size_t stride = 0, component_span = 0, file_alignment = 1;
     std::array<uint64_t, 4> sizes{};
     std::array<size_t, 4> offsets{};
     std::vector<uint8_t*> returned;
 
-    uint8_t* acquire() {
-        if (returned.empty()) return mapping.allocate(stride);
-        auto* slot = returned.back();
-        returned.pop_back();
-        return slot;
+    uint8_t* acquire(mollm::RangeTransport& transport) {
+        if (!returned.empty()) {
+            auto* slot = returned.back();
+            returned.pop_back();
+            return slot;
+        }
+        if (device_id < 0) return mapping.allocate(stride);
+#if defined(MOLLM_CUDA)
+        if (!slabs.empty()) {
+            if (auto* slot = slabs.back()->allocate(stride)) return slot;
+        }
+        // Commit whole slots as demand grows, up to the configured budget.
+        const size_t left = (mapping.capacity - mapping.used) / stride;
+        const size_t count = std::min(left, std::max(size_t(1), (size_t(64) << 20) / stride));
+        auto slab = std::make_unique<ResidentArena>();
+        MoeCudaDeviceScope scope(device_id);
+        if (!count) return nullptr;
+        if (!scope.ok || !(mapped_host ? slab->create_mapped(count * stride, file_alignment, transport)
+                                      : slab->create(count * stride, true))) {
+            allocation_failed = true;
+            std::fprintf(stderr, "MoE: CUDA demand allocation failed (%zu bytes)\n", count * stride);
+            return nullptr;
+        }
+        mapping.used += slab->capacity;
+        slabs.push_back(std::move(slab));
+        return slabs.back()->allocate(stride);
+#else
+        return nullptr;
+#endif
     }
 };
 
@@ -495,6 +558,12 @@ struct MoeExpertCache::Entry {
     ByteBuffer gate_up_scales;
     ByteBuffer down_data;
     ByteBuffer down_scales;
+
+    int device_only_id() const {
+        if (pool) return pool->mapped_host ? -1 : pool->device_id;
+        const auto& arena = gate_up_data.arena;
+        return arena && arena->device_only ? arena->device_id : -1;
+    }
 
     size_t bytes() const {
         return gate_up_data.size() + gate_up_scales.size() +

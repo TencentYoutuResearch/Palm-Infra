@@ -213,11 +213,13 @@ public:
     // eagerly read and lock all pairs, and fail if any page cannot be locked.
     // Reuses the same per-expert layouts/scales as demand-paged execution.
     bool load_resident(const std::vector<std::pair<
-                       const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs);
+                       const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs, bool prefer_device = false);
     // After registering all pairs and configuring budgets, prepare uniform
-    // Linux host slots where supported. Other layouts retain dynamic buffers.
+    // Linux host or CUDA slots. CUDA slabs grow on demand. Mapped host
+    // slabs are directly writable by the transport; device slabs use staging.
     bool prepare_demand_slots(const std::vector<std::pair<
-                              const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs);
+                              const MoeExpertTensorSource*, const MoeExpertTensorSource*>>& pairs,
+                              ExpertCacheMemory memory = ExpertCacheMemory::Host);
     // Switch from isolated per-layer quotas to one shared capacity pool.
     // Call before any expert I/O.
     bool set_global_capacity_pool(bool enabled);
@@ -419,11 +421,11 @@ private:
                                      const Entry* current, VictimKey current_key) const;
     static ByteBuffer& component_buffer(Entry& entry, uint8_t component);
     static const ByteBuffer& component_buffer(const Entry& entry, uint8_t component);
-    static bool has_contiguous_pair(const Entry& entry);
+    static unsigned read_group_size(const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down, int expert);
     static uint64_t component_offset(const Entry& entry, uint8_t component);
     void enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
                                     bool low_priority = false);
-    bool read_job(const IoJob& job);
+    bool read_job(const IoJob& job, size_t staging_slot);
     bool read_exact(uint64_t offset, void* dst, size_t bytes) const;
     bool read_buffer(ByteBuffer& dst, uint64_t offset);
     void lock_read_buffer(ByteBuffer& buffer);
