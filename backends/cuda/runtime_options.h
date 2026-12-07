@@ -37,6 +37,9 @@ struct RuntimeOptions {
 
     // Opt-ins (exactly "1").
     bool dense_prefill_fp32_reference = false; // MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE
+    bool v41_decode_graph = false;             // MOLLM_CUDA_V41_DECODE_GRAPH
+    bool v41_pack_expert_scales = false;       // MOLLM_CUDA_V41_PACK_EXPERT_SCALES
+    bool v41_pack_attention_fp8 = false;       // MOLLM_CUDA_V41_PACK_ATTENTION_FP8
     bool q4_small_batch = false;               // MOLLM_CUDA_Q4_SMALL_BATCH
     bool nvfp4_batch_pipeline = false;         // MOLLM_CUDA_NVFP4_BATCH_PIPELINE
     bool nvfp4_mma_prepare_singles = false;    // MOLLM_CUDA_NVFP4_MMA_PREPARE_SINGLES
@@ -117,6 +120,9 @@ inline RuntimeOptions read_runtime_options() {
     options.disable_moe_demand_wait = set("MOLLM_CUDA_DISABLE_MOE_DEMAND_WAIT");
 
     options.dense_prefill_fp32_reference = one("MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE");
+    options.v41_decode_graph = one("MOLLM_CUDA_V41_DECODE_GRAPH");
+    options.v41_pack_expert_scales = one("MOLLM_CUDA_V41_PACK_EXPERT_SCALES");
+    options.v41_pack_attention_fp8 = one("MOLLM_CUDA_V41_PACK_ATTENTION_FP8");
     options.q4_small_batch = one("MOLLM_CUDA_Q4_SMALL_BATCH");
     options.nvfp4_batch_pipeline = one("MOLLM_CUDA_NVFP4_BATCH_PIPELINE");
     options.nvfp4_mma_prepare_singles = one("MOLLM_CUDA_NVFP4_MMA_PREPARE_SINGLES");

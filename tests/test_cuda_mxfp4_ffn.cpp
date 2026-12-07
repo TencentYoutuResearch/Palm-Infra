@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <fstream>
 #include <vector>
@@ -101,6 +102,52 @@ bool check(int hidden, int intermediate, int count, float limit, bool zeros, boo
     }
     return output.data[expected.size()] == -9271;
 }
+bool check_v41_compact() {
+    using namespace mollm_cuda;
+    constexpr int hidden = 5120, intermediate = 2304;
+    constexpr size_t elements = size_t(hidden) * intermediate;
+    constexpr size_t gate_scale_count = 2 * elements / 32;
+    constexpr size_t scale_count = 3 * elements / 32;
+    constexpr auto scale = Mxfp4ActivationScale::Group32;
+    const auto stream = cudaStreamPerThread;
+    Managed<uint8_t> codes(3 * elements / 2), scales(scale_count), unaligned_scales(scale_count + 1);
+    Managed<uint32_t> compact(mxfp4_v41_gate_scale_words + mxfp4_v41_down_scale_words);
+    Managed<uint32_t> compact_from_unaligned(mxfp4_v41_gate_scale_words + mxfp4_v41_down_scale_words);
+    Managed<uint8_t> scratch(mxfp4_ffn_scratch_bytes(hidden, intermediate, 1, false, scale));
+    Managed<float> input(hidden), raw_output(hidden), compact_output(hidden);
+    std::mt19937 rng(9271);
+    for (size_t i = 0; i < 3 * elements / 2; ++i) codes.data[i] = uint8_t(rng());
+    for (size_t i = 0; i < scale_count; ++i) scales.data[i] = 120 + (rng() & 1u);
+    for (int i = 0; i < hidden; ++i) input.data[i] = float(int(rng() % 1025) - 512) / 1024.f;
+    // Force raw scale fallback in both matrices, including the last down group's partial warp.
+    scales.data[hidden / 32 - 1] = 119;
+    scales.data[scale_count - 1] = 122;
+    std::memcpy(unaligned_scales.data + 1, scales.data, scale_count);
+    Mxfp4Jobs jobs{{{{codes.data, scales.data}, {codes.data + elements, scales.data + gate_scale_count}, .31f}}};
+    check_cuda(launch_mxfp4_ffn(jobs, 1, input.data, hidden, intermediate, 10.f,
+                                scratch.data, raw_output.data, stream, false, scale));
+    Mxfp4ScalePackJobs pack{{{jobs.experts[0].gate_up.scales, jobs.experts[0].down.scales, compact.data}}};
+    check_cuda(pack_mxfp4_v41_scales(pack, 1, stream));
+    pack.experts[0] = {unaligned_scales.data + 1, unaligned_scales.data + 1 + gate_scale_count,
+                       compact_from_unaligned.data};
+    check_cuda(pack_mxfp4_v41_scales(pack, 1, stream));
+    jobs.experts[0].gate_up.compact_scales = compact.data;
+    jobs.experts[0].down.compact_scales = compact.data + mxfp4_v41_gate_scale_words;
+    check_cuda(launch_mxfp4_ffn(jobs, 1, input.data, hidden, intermediate, 10.f,
+                                scratch.data, compact_output.data, stream, false, scale));
+    check_cuda(cudaStreamSynchronize(stream));
+    constexpr size_t compact_bytes = (mxfp4_v41_gate_scale_words + mxfp4_v41_down_scale_words) * sizeof(uint32_t);
+    if (std::memcmp(compact.data, compact_from_unaligned.data, compact_bytes) != 0) {
+        std::fprintf(stderr, "V4.1 compact scales differ between aligned and unaligned inputs\n");
+        return false;
+    }
+    if (std::memcmp(raw_output.data, compact_output.data, hidden * sizeof(float)) != 0) {
+        std::fprintf(stderr, "V4.1 compact scales changed the Group32 FFN result\n");
+        return false;
+    }
+    return true;
+}
+
 // Optional real-weight fixture produced by bench/deepseek_v41/reference.py.
 bool check_v41(const char* path) {
     using namespace mollm_cuda;
@@ -152,5 +199,6 @@ int main(int argc, char** argv) {
     if (mxfp4_ffn_scratch_bytes(33, 32, 1) || mxfp4_ffn_scratch_bytes(32, 32, 9))
         return 1;
     return check(96, 160, 5, 3.0f, false, true) && check(96, 160, 3, 0, false) && check(128, 32, 8, 10, true) &&
-           check(4224, 96, 1, 2.5f, false) && check(4096, 2048, 2, 10, false) ? 0 : 1;
+           check(4224, 96, 1, 2.5f, false) && check(4096, 2048, 2, 10, false) &&
+           check_v41_compact() ? 0 : 1;
 }

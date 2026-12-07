@@ -4,6 +4,7 @@
 #include "kernels/cuda/bf16.cuh"
 #include "kernels/cuda/elementwise.h"
 #include "kernels/cuda/reduction.cuh"
+#include "kernels/cuda/rms_norm_reference.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -480,7 +481,7 @@ __global__ void argmax_stage2_cuda(
 
 __global__ void rms_norm_cuda(const float* input, const float* weight,
                               float* output, int width, int rows,
-                              float epsilon, size_t input_stride) {
+                              float epsilon, size_t input_stride, bool round_output) {
     const int row = blockIdx.x;
     if (row >= rows)
         return;
@@ -494,53 +495,17 @@ __global__ void rms_norm_cuda(const float* input, const float* weight,
     const float block_sum =
         mollm_cuda::detail::block_reduce_sum<256>(sum, reduction);
     const float inverse = rsqrtf(block_sum / width + epsilon);
-    for (int column = threadIdx.x; column < width; column += blockDim.x)
-        output[static_cast<size_t>(row) * width + column] =
-            source[column] * inverse * weight[column];
+    for (int column = threadIdx.x; column < width; column += blockDim.x) {
+        const float value = source[column] * inverse * weight[column];
+        output[static_cast<size_t>(row) * width + column] = round_output ? round_bf16(value) : value;
+    }
 }
 
-// RMSNorm in the arithmetic order of PyTorch's CUDA reduction, which the
-// DeepSeek V4.1 reference uses: x.square().mean(-1), then rsqrt, then two
-// separate multiplies. Verified against PyTorch 2.12 for widths 128..5120 and
-// 1..2048 rows.
-//   - One block of `blockDim.x` threads per row. PyTorch picks that width from
-//     the row count (see rms_norm_reference_threads).
-//   - Elements are read as 4-float vectors. Vector v goes to thread v mod
-//     threads, element i of it to that thread's accumulator i. The four are
-//     combined as ((a0 + a1) + a2) + a3.
-//   - Threads are combined pairwise, the upper half onto the lower, down to
-//     one warp through shared memory and then by shuffles.
-//   - The mean is the sum times 1/width, not a division.
-// Nothing here may be contracted into a fused multiply-add.
 __global__ void rms_norm_reference_cuda(const float* input, const float* weight,
                                         float* output, int width, float epsilon,
-                                        size_t input_stride) {
-    const int threads = blockDim.x, id = threadIdx.x;
-    const float* source = input + size_t(blockIdx.x) * input_stride;
-    float sums[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int vector = id; vector * 4 + 3 < width; vector += threads)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float value = source[vector * 4 + i];
-            sums[i] = __fadd_rn(sums[i], __fmul_rn(value, value));
-        }
-    float value = __fadd_rn(__fadd_rn(__fadd_rn(sums[0], sums[1]), sums[2]), sums[3]);
-    __shared__ float partial[512];
-    for (int offset = threads / 2; offset >= 32; offset /= 2) {
-        partial[id] = value;
-        __syncthreads();
-        if (id < offset) value = __fadd_rn(value, partial[id + offset]);
-        __syncthreads();
-    }
-    for (int offset = 16; offset > 0; offset /= 2)
-        value = __fadd_rn(value, __shfl_down_sync(0xffffffffu, value, offset));
-    if (id == 0) partial[0] = value;
-    __syncthreads();
-    const float mean = __fmul_rn(partial[0], 1.0f / float(width));
-    const float inverse = rsqrtf(__fadd_rn(mean, epsilon));
-    for (int column = id; column < width; column += threads)
-        output[size_t(blockIdx.x) * width + column] =
-            __fmul_rn(weight[column], __fmul_rn(source[column], inverse));
+                                        size_t input_stride, bool round_output) {
+    mollm_cuda::detail::rms_norm_reference_row(input + size_t(blockIdx.x) * input_stride,
+        weight, output + size_t(blockIdx.x) * width, width, epsilon, round_output);
 }
 
 template <int Threads>
@@ -797,7 +762,8 @@ bool rms_norm_reference_host(float* values, const float* weight, int rows, int w
     if (cudaMemcpyAsync(input, values, elements * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         cudaMemcpyAsync(device_weight, weight, size_t(width) * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
         return false;
-    rms_norm_reference_cuda<<<rows, threads, 0, stream>>>(input, device_weight, output, width, epsilon, size_t(width));
+    rms_norm_reference_cuda<<<rows, threads, 0, stream>>>(
+        input, device_weight, output, width, epsilon, size_t(width), false);
     if (cudaGetLastError() != cudaSuccess) return false;
     // Copy to a scratch first: a failed copy must leave the caller's values intact.
     std::vector<float> result(elements);
@@ -810,15 +776,15 @@ bool rms_norm_reference_host(float* values, const float* weight, int rows, int w
 
 void launch_rms_norm(const float* input, const float* weight, float* output,
                      int width, int rows, float epsilon, size_t input_stride,
-                     bool reference_order) {
+                     bool reference_order, bool round_output) {
     if (const int reference_threads = reference_order ? rms_norm_reference_threads(width, rows) : 0) {
         rms_norm_reference_cuda<<<rows, reference_threads>>>(
-            input, weight, output, width, epsilon, input_stride ? input_stride : size_t(width));
+            input, weight, output, width, epsilon, input_stride ? input_stride : size_t(width), round_output);
         return;
     }
     constexpr int threads = 256;
     rms_norm_cuda<<<rows, threads>>>(
-        input, weight, output, width, rows, epsilon, input_stride ? input_stride : size_t(width));
+        input, weight, output, width, rows, epsilon, input_stride ? input_stride : size_t(width), round_output);
 }
 
 void launch_group_rms_norm(const float* input, const float* weight,

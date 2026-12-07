@@ -289,7 +289,7 @@ def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024):
     import tempfile
     from deepseek_v4 import _add_engine_boundary_weights, _ref
     from safetensors_stream import fp32_streamed_weight
-    from transpile import Precision, save_package
+    from transpile import save_package
 
     if prefill_seq_len < 2 or n_ctx < prefill_seq_len or n_ctx < 128:
         raise ValueError("invalid text model context or prefill sequence length")
@@ -300,12 +300,14 @@ def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024):
     decode, decoded = build_text_graph(checkpoint, metadata, 1, n_ctx)
     streamed.update(decoded)
     _add_engine_boundary_weights((prefill, decode), streamed, checkpoint.index, cfg)
-    # The official language-model head multiplies its BF16 source in FP32.
+    # Store both BF16 boundary weights bit for bit. The head still accumulates in FP32.
+    head = (dense_streamed_weight(checkpoint.index, "head.weight", bf16_bits=True)
+            if checkpoint.index.tensor("head.weight").dtype == "BF16"
+            else fp32_streamed_weight(checkpoint.index, "head.weight"))
+    streamed[_ref("lm_head")] = head
     for graph in (prefill, decode):
         node = next(node for node in graph._nodes if node.weight_path == _ref("lm_head"))
-        node.out_prec = Precision.FP32
-    streamed[_ref("lm_head")] = fp32_streamed_weight(checkpoint.index, "head.weight")
-    # The embedding table is BF16 in the checkpoint and stays bit for bit.
+        node.out_prec = head.precision
     streamed[_ref("embed_tokens")] = dense_streamed_weight(
         checkpoint.index, "embed.weight", bf16_bits=True)
     layers = []

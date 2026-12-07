@@ -3,7 +3,12 @@
 #include <cstdint>
 #include <vector>
 
+struct Tensor;
+class ThreadPool;
+
 namespace mollm::detail {
+
+void project_moe_router(const Tensor& input, const Tensor& weight, Tensor& logits, ThreadPool*);
 
 struct MoeRoutingParams {
     int num_experts = 0;

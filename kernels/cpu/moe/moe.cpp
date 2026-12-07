@@ -659,6 +659,11 @@ bool kernel_moe_shared_expert(const Tensor& hidden,
     return true;
 }
 
+void mollm::detail::project_moe_router(const Tensor& input, const Tensor& weight,
+                                      Tensor& logits, ThreadPool* thread_pool) {
+    kernel_matmul_fp32(input, weight, logits, thread_pool);
+}
+
 bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                       Tensor& output,
                       ThreadPool* thread_pool,
@@ -774,7 +779,7 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
                                    thread_pool, Activation::NONE, 0, -1, true);
             }
         } else {
-            kernel_matmul_fp32(hidden, router_b, router_out, thread_pool);
+            mollm::detail::project_moe_router(hidden, router_b, router_out, thread_pool);
         }
     }
     if (profile) moe_profile_add(MoeProfileStage::Router, stage_start);

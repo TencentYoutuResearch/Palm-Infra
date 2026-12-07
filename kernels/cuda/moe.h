@@ -230,9 +230,11 @@ cudaError_t launch_nvfp4_activation_prepare(const Nvfp4Projection* jobs,
     bool gate_input_bf16 = false);
 // gate_input_bf16: inner640/subgroup modes2,3 only; gate_up references tightly
 // packed uint16 gate/up codes using the same existing BF16 input boundary.
+// A null shared_gate means the shared contribution is already final.
 void launch_moe_combine(const float* routed, const float* shared,
                          const float* shared_gate, float* output,
-                         int rows, int hidden, int top_k, cudaStream_t stream = nullptr);
+                         int rows, int hidden, int top_k, cudaStream_t stream = nullptr,
+                         bool round_output = false);
 cudaError_t launch_moe_combine_bf16(const uint16_t* routed,const float* shared,
     const float* shared_gate,float* output,int rows,int hidden,int top_k,
     cudaStream_t stream=nullptr);

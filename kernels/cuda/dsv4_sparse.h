@@ -19,10 +19,15 @@ struct SparseDecode512 {
     bool full_kv = false;
     int leading_slots = 0, window_slots = 0;
 };
+struct SparsePackedKvWorkspace {
+    uint16_t* values = nullptr;
+    unsigned* inexact = nullptr;
+};
 cudaError_t launch_dsv4_sparse512(const SparseDecode512&, const float* query, const float* kv,
                                   const float* sink, float* window, const float* compressed,
                                   const int32_t* selected, int* key_rows, float* out,
-                                  cudaStream_t stream, float* score_workspace = nullptr);
+                                  cudaStream_t stream, float* score_workspace = nullptr,
+                                  SparsePackedKvWorkspace packed_kv = {});
 // Replaces each value with the device's expf, in place. The buffer is host
 // memory. Returns false when the device could not serve the call.
 bool dsv4_reference_exp_device(float* values, size_t count);

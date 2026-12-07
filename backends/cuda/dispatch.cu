@@ -372,11 +372,7 @@ void CudaBackend::dispatch(const GraphNode& node,
         operator_timer.start = std::chrono::steady_clock::now();
         operator_timer.impl = impl_.get();
     }
-    if (impl_->active_offload_attention) {
-        const bool eligible = impl_->active_offload_attention->contains(node);
-        if (!eligible) finish_decode_segment();
-        impl_->segment_ready = eligible && !impl_->segment_disabled;
-    }
+    update_decode_segment_scope(node);
     // Views and unknown/native/fallback consumers must see the full logical
     // FP32 owner, not packed bits. Compact-aware fusions bypass this entry.
     if(output&&!impl_->hc_compact_carries.empty()&&
@@ -478,7 +474,8 @@ void CudaBackend::dispatch(const GraphNode& node,
         }
         const bool warm = ++impl_->segment_decode_steps > 1;
         const auto plan = impl_->offload_attention_plans.find(&node);
-        if (warm && plan != impl_->offload_attention_plans.end() && !impl_->retained_verification)
+        if (warm && plan != impl_->offload_attention_plans.end() && !impl_->retained_verification &&
+            (!plan->second.v41 || (impl_->reference_arithmetic && !impl_->options.profile)))
             impl_->active_offload_attention = &plan->second;
         impl_->segment_candidate = warm && plan == impl_->offload_attention_plans.end() &&
                                    !impl_->resident_experts.empty();
@@ -1375,6 +1372,8 @@ void CudaBackend::dispatch(const GraphNode& node,
         ((node.op_type == OpType::HC_PRE || node.op_type == OpType::HC_POST || node.op_type == OpType::HC_HEAD) && try_hc_decode(node, inputs, output)) ||
         (node.op_type == OpType::ENGRAM_RESIDUAL && try_engram_inject(node, inputs, output)) ||
         (node.op_type == OpType::DSV4_INDEXER && try_indexer_decode(node, inputs, output)) ||
+        (node.op_type == OpType::DSV41_INDEX && try_v41_index_decode(node, inputs, output)) ||
+        (node.op_type == OpType::DSV41_COMPRESS_KV && try_v41_compressor_decode(node, inputs, output)) ||
         (node.op_type == OpType::DSV4_COMPRESSOR && try_compressor_decode(node, inputs, output)) ||
         (node.op_type == OpType::DSV4_SPARSE_ATTN && try_dsv4_sparse_decode(node, inputs, output))) {
         if (!impl_->failed) record_native();
@@ -2002,15 +2001,18 @@ void CudaBackend::dispatch(const GraphNode& node,
             (src <= dst ? dst - src >= inputs[0]->view_span_bytes()
                         : src - dst >= output->view_span_bytes());
         if (source && weight && destination && rows > 0 && independent) {
+            const bool round_output = (impl_->segment_mode == Impl::SegmentMode::NONE || impl_->v41_decode_graph()) &&
+                impl_->bf16_output_request == output;
             mollm_cuda::launch_rms_norm(
                 source, weight, destination, width, rows,
                 graph_params::get_f32(node.params, 0, 1e-6f),
                 inputs[0]->shape[1] > 1 ? inputs[0]->stride[1] / sizeof(float) : width,
-                impl_->reference_arithmetic);
+                impl_->reference_arithmetic, round_output);
             if (!mollm_cuda::report_cuda(cudaGetLastError(), "rms_norm_cuda")) {
                 impl_->failed = true;
                 return;
             }
+            if (round_output) impl_->bf16_output_done = true;
             record_native();
             return;
         }
@@ -2208,7 +2210,11 @@ void CudaBackend::dispatch(const GraphNode& node,
     finish_decode_segment();
     if (impl_->retained_verification && node.op_type != OpType::PLE_LOOKUP)
         ++impl_->verify_fallbacks;
-    if (node.op_type != OpType::PLE_LOOKUP) impl_->segment_disabled = true;
+    // V4.1 deliberately leaves host-routed MoE and Engram lookup between
+    // replayable ranges. Only a fallback inside a planned range disables it.
+    if (node.op_type != OpType::PLE_LOOKUP &&
+        (!impl_->v41_decode_graph() || impl_->active_offload_attention->contains(node)))
+        impl_->segment_disabled = true;
     impl_->segment_ready = false;
     if (impl_->operator_fallback ==
         OperatorFallbackPolicy::REQUIRE_NATIVE) {
@@ -2220,6 +2226,12 @@ void CudaBackend::dispatch(const GraphNode& node,
         return;
     }
 
+    if (node.op_type == OpType::MOE && !logical_prefill_batch_active_ &&
+        try_mxfp4_decode_moe(node, inputs, output, thread_pool)) {
+        if (!impl_->failed)
+            ++impl_->fallback_ops[static_cast<uint32_t>(node.op_type)];
+        return;
+    }
     synchronize_for_host_read();
     if (impl_->failed)
         return;
@@ -2234,11 +2246,40 @@ void CudaBackend::dispatch(const GraphNode& node,
         graph_params::get_i32(node.params, 7, 1) && !graph_params::get_i32(node.params, 10, 1) &&
         inputs[4] && inputs[5] && inputs[6] &&
         impl_->can_run_shared_fp8(*inputs[0], *inputs[4], *inputs[5], *inputs[6]);
+    // These CPU fallbacks write only their explicit state inputs. Read-only
+    // tensors need no writeback; uploaded scalars already have host values.
+    const auto writes_input = [&](size_t index) {
+        switch (node.op_type) {
+        case OpType::ENGRAM_LOOKUP:
+            return index == 1; // n-gram history
+        case OpType::DSV41_COMPRESS_KV:
+            return index == 4 || (index == 3 && graph_params::get_i32(node.params, 0, 0) == 2);
+        case OpType::DSV41_INDEX:
+            return (index == 3 && graph_params::get_i32(node.params, 3, 0) != 0) ||
+                   (index == 4 && graph_params::get_i32(node.params, 4, 0) == 1);
+        default:
+            return true;
+        }
+    };
+    const bool compressor = node.op_type == OpType::DSV41_COMPRESS_KV;
+    const bool indexer = node.op_type == OpType::DSV41_INDEX;
+    const int ratio = graph_params::get_i32(node.params, 0, 0);
+    int32_t position = 0, token_count = 0;
+    const bool known_state_range = (compressor || indexer) && (ratio == 1 || ratio == 2) &&
+        inputs.size() >= 7 && inputs[5] && inputs[6] &&
+        impl_->read_uploaded_int(*inputs[5], position) &&
+        impl_->read_uploaded_int(*inputs[6], token_count) &&
+        position >= 0 && token_count > 0 && token_count <= INT32_MAX - position;
+    struct StagedWrite {
+        int storage = -1;
+        size_t offset = 0;
+        size_t bytes = 0;
+    };
     size_t fp8_staged = 0;
     std::vector<Tensor> host_tensors;
     std::vector<const Tensor*> host_inputs;
     std::vector<std::vector<uint64_t>> host_storage;
-    std::vector<int> staged_storage(inputs.size(), -1);
+    std::vector<StagedWrite> staged_writes(inputs.size());
     host_tensors.reserve(inputs.size());
     host_inputs.reserve(inputs.size());
     host_storage.reserve(inputs.size());
@@ -2256,12 +2297,39 @@ void CudaBackend::dispatch(const GraphNode& node,
         const bool device_weight = impl_->find_weight(*input) != nullptr;
         if (input->device.buffer && !device_weight) {
             const size_t bytes = input->view_span_bytes();
+            const bool writable = writes_input(input_index);
+            size_t read_bytes = bytes;
+            size_t allocation_bytes = bytes;
+            size_t write_offset = 0;
+            size_t write_bytes = writable ? bytes : 0;
+            const bool cache_input = (compressor && input_index == 4) ||
+                                     (indexer && input_index == 3);
+            if (known_state_range && cache_input && input->prec == Precision::FP32 &&
+                input->shape[0] > 0 && input->shape[2] == 1 && input->shape[3] == 1 &&
+                input->is_contiguous()) {
+                const int first_row = position / ratio;
+                const int end_row = (position + token_count) / ratio;
+                if (end_row <= input->shape[1]) {
+                    const size_t row_bytes = size_t(input->shape[0]) * sizeof(float);
+                    // The compressor only appends rows. The indexer scores the
+                    // visible prefix and, when it owns keys, fills newly visible rows.
+                    allocation_bytes = std::max(row_bytes, size_t(end_row) * row_bytes);
+                    read_bytes = compressor ? 0 : size_t(writable ? first_row : end_row) * row_bytes;
+                    write_offset = size_t(first_row) * row_bytes;
+                    write_bytes = writable ? size_t(end_row - first_row) * row_bytes : 0;
+                }
+            }
             host_storage.emplace_back(
-                (bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-            staged_storage[input_index] =
-                static_cast<int>(host_storage.size() - 1);
+                (allocation_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+            if (write_bytes)
+                staged_writes[input_index] = {
+                    static_cast<int>(host_storage.size() - 1), write_offset, write_bytes};
             void* destination = host_storage.back().data();
-            if (!copy_to_host(*input, destination, bytes)) {
+            int32_t uploaded_value;
+            if (!writable && bytes == sizeof(uploaded_value) &&
+                impl_->read_uploaded_int(*input, uploaded_value)) {
+                std::memcpy(destination, &uploaded_value, sizeof(uploaded_value));
+            } else if (read_bytes && !copy_to_host(*input, destination, read_bytes)) {
                 impl_->failed = true;
                 return;
             }
@@ -2357,19 +2425,16 @@ void CudaBackend::dispatch(const GraphNode& node,
         impl_->failed = true;
         return;
     }
-    // Reference kernels may mutate cache or recurrent-state inputs. Copy every
-    // staged input back; this is intentionally centralized so new fallback
-    // operators cannot silently lose in-place updates.
+    // Preserve in-place updates. Unclassified fallbacks still write back
+    // every staged input, so new stateful operators keep working.
     for (size_t input_index = 0; input_index < inputs.size(); ++input_index) {
-        const int storage_index = staged_storage[input_index];
+        const auto& write = staged_writes[input_index];
         // The paged MXFP4 executor only writes host_output and provider metadata.
-        if (mxfp4_offload || storage_index < 0)
+        if (mxfp4_offload || write.storage < 0)
             continue;
         Tensor& input = *const_cast<Tensor*>(inputs[input_index]);
-        const size_t bytes = input.view_span_bytes();
-        if (!copy_from_host(
-                host_storage[static_cast<size_t>(storage_index)].data(),
-                input, bytes)) {
+        const auto* data = reinterpret_cast<const uint8_t*>(host_storage[write.storage].data());
+        if (!copy_from_host(data + write.offset, input, write.bytes, write.offset)) {
             impl_->failed = true;
             return;
         }

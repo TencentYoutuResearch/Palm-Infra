@@ -101,10 +101,36 @@ __device__ int coefficients(unsigned nibbles) {
     return __vsub4(magnitude ^ sign, sign);
 }
 
-template <bool Down, typename Block>
+__device__ __forceinline__ float exact_block_dot(uint4 group, const ExactActivationBlock& a) {
+    const unsigned words[] = {group.x, group.y, group.z, group.w};
+    int primary = 0, residual = 0, high = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int w = coefficients(words[i / 2] >> (16 * (i % 2)));
+        int q, r, upper;
+        memcpy(&q, a.low + 4 * i, sizeof(q));
+        memcpy(&r, a.middle + 4 * i, sizeof(r));
+        memcpy(&upper, a.high + 4 * i, sizeof(upper));
+        primary = __dp4a(w, q, primary);
+        residual = __dp4a(w, r, residual);
+        high = __dp4a(w, upper, high);
+    }
+    // Match the checkpoint dot: truncate the integer sum toward zero to 24 bits.
+    const int total = primary + residual * 128 + high * 16384;
+    unsigned magnitude = total < 0 ? unsigned(-total) : unsigned(total);
+    const int excess = 8 - __clz(magnitude);
+    if (excess > 0) magnitude = (magnitude >> excess) << excess;
+    return (total < 0 ? -float(magnitude) : float(magnitude)) * a.scale;
+}
+
+template <bool Down, typename Block, bool CompactScales = false>
 __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, float* output, bool separate_inputs) {
     constexpr bool exact = std::is_same_v<Block, ExactActivationBlock>;
     constexpr int tile = 128;
+    if constexpr (CompactScales) {
+        k = Down ? 2304 : 5120;
+        rows = Down ? 5120 : 4608;
+    }
     __shared__ float values[4][tile];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int row = blockIdx.x * (blockDim.x / 32) + warp, job = blockIdx.y, groups = k / 32;
@@ -124,6 +150,9 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
     const auto matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
     const auto* codes = matrix.codes + size_t(row) * (k / 2);
     const auto* scales = matrix.scales + size_t(row) * groups;
+    const auto* compact = CompactScales
+        ? matrix.compact_scales + size_t(row) * (1 + (groups + 31) / 32) : nullptr;
+    const bool use_raw = !CompactScales || compact[0];
     float sum = 0;
     for (int start = 0; start < groups; start += tile) {
         int size = min(tile, groups - start);
@@ -131,11 +160,11 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
         // current one, so each lane keeps a load in flight.
         auto load = [&](int index, uint4& group, unsigned& scale) {
             const uint8_t* packed = codes + index * 16;
-            if ((reinterpret_cast<uintptr_t>(packed) & 15u) == 0)
+            if (CompactScales || (reinterpret_cast<uintptr_t>(packed) & 15u) == 0)
                 group = *reinterpret_cast<const uint4*>(packed);
             else
                 memcpy(&group, packed, sizeof(group));
-            scale = scales[index];
+            scale = use_raw ? scales[index] : 120u + ((compact[1 + index / 32] >> lane) & 1u);
         };
         uint4 next_group{};
         unsigned next_scale = 0;
@@ -143,43 +172,26 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
         for (int g = lane; g < size; g += 32) {
             int index = start + g;
             const auto& a = input[index];
-            int primary = 0, residual = 0, high = 0;
             const uint4 group = next_group;
             const unsigned group_scale = next_scale;
             if (g + 32 < size) load(index + 32, next_group, next_scale);
-            unsigned words[] = {group.x, group.y, group.z, group.w};
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                int w = coefficients(words[i / 2] >> (16 * (i % 2)));
-                int q, r;
-                if constexpr (exact) {
-                    int upper;
-                    memcpy(&q, a.low + 4 * i, sizeof(q));
-                    memcpy(&r, a.middle + 4 * i, sizeof(r));
-                    memcpy(&upper, a.high + 4 * i, sizeof(upper));
-                    high = __dp4a(w, upper, high);
-                } else {
-                    memcpy(&q, a.primary + 4 * i, sizeof(q));
-                    memcpy(&r, a.residual + 4 * i, sizeof(r));
-                }
-                primary = __dp4a(w, q, primary);
-                residual = __dp4a(w, r, residual);
-            }
             float dot;
             if constexpr (exact) {
-                // The checkpoint's FP4 GEMM issues one tensor-core
-                // instruction per group, which truncates the exact sum
-                // toward zero to 24 bits. No single product is cut: the
-                // largest operand exponents here sum to 20, below the 25
-                // the instruction keeps.
-                const int total = primary + residual * 128 + high * 16384;
-                unsigned magnitude = total < 0 ? unsigned(-total) : unsigned(total);
-                const int excess = 8 - __clz(magnitude);
-                if (excess > 0) magnitude = (magnitude >> excess) << excess;
-                dot = (total < 0 ? -float(magnitude) : float(magnitude)) * a.scale;
-            }
-            else
+                dot = exact_block_dot(group, a);
+            } else {
+                const unsigned words[] = {group.x, group.y, group.z, group.w};
+                int primary = 0, residual = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int w = coefficients(words[i / 2] >> (16 * (i % 2)));
+                    int q, r;
+                    memcpy(&q, a.primary + 4 * i, sizeof(q));
+                    memcpy(&r, a.residual + 4 * i, sizeof(r));
+                    primary = __dp4a(w, q, primary);
+                    residual = __dp4a(w, r, residual);
+                }
                 dot = fmaf(float(residual), a.residual_scale, float(primary) * a.scale);
+            }
             const float scaled = dot * (0.5f * detail::e8m0(group_scale));
             // The 32-wide variant adds each lane's blocks in the lane and
             // combines the lanes at the end. Summing all blocks in order on
@@ -201,6 +213,125 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
             sum += __shfl_down_sync(0xffffffffu, sum, offset);
     }
     if (!lane) output[size_t(job) * rows + row] = detail::round_bf16(sum);
+}
+
+// The fixed V4.1 shapes use two outstanding weight reads per lane.
+template <bool Down>
+__global__ __launch_bounds__(Down ? 512 : 1024)
+void project_compact_v41(Mxfp4Jobs jobs, const ExactActivationBlock* input, float* output) {
+    constexpr int rows = Down ? 5120 : 4608;
+    constexpr int groups = Down ? 72 : 160;
+    constexpr int warps = Down ? 16 : 32;
+    constexpr int steps = (groups + 31) / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * warps + threadIdx.x / 32;
+    const int job = blockIdx.y;
+    extern __shared__ uint4 staged[];
+    const auto* source = reinterpret_cast<const uint4*>(input + (Down ? job * groups : 0));
+    constexpr int words = groups * (sizeof(ExactActivationBlock) / sizeof(uint4));
+    for (int i = threadIdx.x; i < words; i += blockDim.x) staged[i] = source[i];
+    __syncthreads();
+    const auto* activation = reinterpret_cast<const ExactActivationBlock*>(staged);
+
+    const auto matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
+    const auto* codes = reinterpret_cast<const uint4*>(matrix.codes) + size_t(row) * groups;
+    const auto* scales = matrix.scales + size_t(row) * groups;
+    const auto* compact = matrix.compact_scales + size_t(row) * (1 + steps);
+    const bool use_raw = compact[0];
+    uint4 prefetched[2];
+    unsigned prefetched_scale[2];
+    auto load = [&](int index, int slot) {
+        prefetched[slot] = codes[index];
+        prefetched_scale[slot] = use_raw ? scales[index] : 120u + ((compact[1 + index / 32] >> lane) & 1u);
+    };
+    load(lane, 0);
+    load(lane + 32, 1);
+
+    float sum = 0;
+#pragma unroll
+    for (int step = 0; step < steps; ++step) {
+        const int index = step * 32 + lane;
+        if (index >= groups) break;
+        const int slot = step % 2;
+        const uint4 group = prefetched[slot];
+        const unsigned scale = prefetched_scale[slot];
+        if (index + 64 < groups) load(index + 64, slot);
+        const float dot = exact_block_dot(group, activation[index]);
+        const float scaled = dot * (0.5f * detail::e8m0(scale));
+        sum += scaled;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (!lane) output[size_t(job) * rows + row] = detail::round_bf16(sum);
+}
+
+__device__ void pack_scale_row(const uint8_t* source, uint32_t* destination, int groups, int lane) {
+    bool raw = false;
+    for (int start = 0; start < groups; start += 32) {
+        const int column = start + lane;
+        const uint8_t scale = column < groups ? source[column] : 120;
+        raw |= __any_sync(0xffffffffu, scale != 120 && scale != 121);
+        const uint32_t mask = __ballot_sync(0xffffffffu, scale == 121);
+        if (!lane) destination[1 + start / 32] = mask;
+    }
+    if (!lane) destination[0] = raw;
+}
+
+__global__ void pack_v41_scales(Mxfp4ScalePackJobs jobs) {
+    const auto& job = jobs.experts[blockIdx.y];
+    if (!job.compact) return;
+    const bool down = blockIdx.z != 0;
+    const int groups = down ? 72 : 160;
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= (down ? 5120 : 4608)) return;
+    const auto* raw = down ? job.down_scales : job.gate_scales;
+    auto* packed = job.compact + (down ? mxfp4_v41_gate_scale_words : 0);
+    pack_scale_row(raw + size_t(row) * groups,
+                   packed + size_t(row) * (1 + (groups + 31) / 32), groups, threadIdx.x % 32);
+}
+
+__device__ __forceinline__ unsigned scale_bits4(unsigned word) {
+    const unsigned equal = __vcmpeq4(word, 0x79797979u);
+    return (equal & 1u) | ((equal >> 7) & 2u) | ((equal >> 14) & 4u) | ((equal >> 21) & 8u);
+}
+
+template<bool Down>
+__device__ __forceinline__ void pack_v41_scale_vectors(const Mxfp4ScalePackJob& job) {
+    constexpr int groups = Down ? 72 : 160;
+    constexpr int words = (groups + 31) / 32;
+    // Eight lanes per row. Each active lane produces a complete 32-bit scale mask.
+    const int lane = threadIdx.x % 8;
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
+    if (row >= (Down ? 5120 : 4608)) return;
+    const auto* raw = (Down ? job.down_scales : job.gate_scales) + size_t(row) * groups;
+    auto* packed = job.compact + (Down ? mxfp4_v41_gate_scale_words : 0) + size_t(row) * (words + 1);
+    bool unusual = false;
+    if (lane < words) {
+        const auto* input = reinterpret_cast<const uint2*>(raw) + lane * 4;
+        unsigned mask = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (!Down || lane < words - 1 || i == 0) {
+                const auto values = input[i];
+                constexpr unsigned common = 0x78787878u;
+                constexpr unsigned upper = 0xfefefefeu;
+                unusual |= (((values.x | values.y) & upper) != common ||
+                            ((values.x & values.y) & upper) != common);
+                mask |= (scale_bits4(values.x) | (scale_bits4(values.y) << 4)) << (8 * i);
+            }
+        }
+        packed[1 + lane] = mask;
+    }
+    const unsigned row_mask = 0xffu << (threadIdx.x % 32 / 8 * 8);
+    const unsigned unusual_lanes = __ballot_sync(0xffffffffu, unusual);
+    if (!lane) packed[0] = (unusual_lanes & row_mask) != 0;
+}
+
+__global__ void pack_v41_scales_aligned(Mxfp4ScalePackJobs jobs) {
+    const auto& job = jobs.experts[blockIdx.y];
+    if (!job.compact) return;
+    if (blockIdx.z == 0) pack_v41_scale_vectors<false>(job);
+    else pack_v41_scale_vectors<true>(job);
 }
 
 // ---- Tensor-core projection ----
@@ -282,7 +413,7 @@ bool valid_shape(int hidden, int intermediate, int jobs) {
            intermediate <= INT_MAX / 2 && jobs > 0 && jobs <= Mxfp4Jobs::capacity;
 }
 
-template <typename Block>
+template <typename Block, bool CompactScales = false>
 cudaError_t launch_projections(const Mxfp4Jobs& jobs, int count, const float* input, int hidden,
                                int intermediate, float limit, void* scratch, float* output,
                                cudaStream_t stream, bool separate_inputs) {
@@ -301,14 +432,24 @@ cudaError_t launch_projections(const Mxfp4Jobs& jobs, int count, const float* in
             jobs, activation, intermediate, hidden, output, true);
         return cudaGetLastError();
     } else if constexpr (std::is_same_v<Block, ExactActivationBlock>) {
-        // 32 rows per block, with the activation staged in shared memory.
+        // Stage the activation in shared memory for all rows in the block.
         static_assert(sizeof(ExactActivationBlock) % sizeof(uint4) == 0);
         auto shared = [](int k) { return size_t(k / 32) * sizeof(ExactActivationBlock); };
-        project<false><<<dim3(1 + (2 * intermediate - 1) / 32, count), 1024, shared(hidden), stream>>>(
-            jobs, x, hidden, 2 * intermediate, gate_up, separate_inputs);
-        quantize_input<true><<<dim3(1 + (intermediate - 1) / 128, count), 128, 0, stream>>>(jobs, gate_up, intermediate, limit, activation);
-        project<true><<<dim3(1 + (hidden - 1) / 32, count), 1024, shared(intermediate), stream>>>(
-            jobs, activation, intermediate, hidden, output, true);
+        const bool fixed_decode = CompactScales && !separate_inputs;
+        if (fixed_decode)
+            project_compact_v41<false><<<dim3(2 * intermediate / 32, count), 1024, shared(hidden), stream>>>(
+                jobs, x, gate_up);
+        else
+            project<false, Block, CompactScales><<<dim3(1 + (2 * intermediate - 1) / 32, count), 1024, shared(hidden), stream>>>(
+                jobs, x, hidden, 2 * intermediate, gate_up, separate_inputs);
+        quantize_input<true><<<dim3(1 + (intermediate - 1) / 128, count), 128, 0, stream>>>(
+            jobs, gate_up, intermediate, limit, activation);
+        if (fixed_decode)
+            project_compact_v41<true><<<dim3(hidden / 16, count), 512, shared(intermediate), stream>>>(
+                jobs, activation, output);
+        else
+            project<true, Block, CompactScales><<<dim3(1 + (hidden - 1) / 32, count), 1024, shared(intermediate), stream>>>(
+                jobs, activation, intermediate, hidden, output, true);
         return cudaGetLastError();
     } else {
         project<false><<<dim3((2 * intermediate) / 4, count), 128, 0, stream>>>(jobs, x, hidden, 2 * intermediate, gate_up, separate_inputs);
@@ -318,6 +459,21 @@ cudaError_t launch_projections(const Mxfp4Jobs& jobs, int count, const float* in
     }
 }
 } // namespace
+
+cudaError_t pack_mxfp4_v41_scales(const Mxfp4ScalePackJobs& jobs, int count, cudaStream_t stream) {
+    if (count <= 0 || count > Mxfp4Jobs::capacity) return cudaErrorInvalidValue;
+    const bool aligned = std::all_of(jobs.experts, jobs.experts + count, [](const Mxfp4ScalePackJob& job) {
+        return !job.compact || !((reinterpret_cast<uintptr_t>(job.gate_scales) |
+                                  reinterpret_cast<uintptr_t>(job.down_scales)) & (alignof(uint2) - 1));
+    });
+    if (aligned) {
+        constexpr int threads = 256;
+        pack_v41_scales_aligned<<<dim3(5120 / (threads / 8), count, 2), threads, 0, stream>>>(jobs);
+    } else {
+        pack_v41_scales<<<dim3(5120 / 8, count, 2), 256, 0, stream>>>(jobs);
+    }
+    return cudaGetLastError();
+}
 
 size_t mxfp4_ffn_scratch_bytes(int hidden, int intermediate, int jobs, bool separate_inputs,
                               Mxfp4ActivationScale scale) {
@@ -350,6 +506,14 @@ cudaError_t launch_mxfp4_ffn(const Mxfp4Jobs& jobs, int count, const float* inpu
         if (tensor_core)
             return launch_projections<CodeActivationBlock>(jobs, count, input, hidden, intermediate,
                                                            limit, scratch, output, stream, separate_inputs);
+        if (hidden == 5120 && intermediate == 2304 &&
+            std::all_of(jobs.experts, jobs.experts + count, [](const Mxfp4Expert& job) {
+                return job.gate_up.compact_scales && job.down.compact_scales &&
+                       !((reinterpret_cast<uintptr_t>(job.gate_up.codes) |
+                          reinterpret_cast<uintptr_t>(job.down.codes)) & 15u);
+            }))
+            return launch_projections<ExactActivationBlock, true>(jobs, count, input, hidden, intermediate,
+                                                                  limit, scratch, output, stream, separate_inputs);
         return launch_projections<ExactActivationBlock>(jobs, count, input, hidden, intermediate,
                                                         limit, scratch, output, stream, separate_inputs);
     }

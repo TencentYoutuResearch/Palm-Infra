@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime_api.h>
+#include <cstdint>
 
 namespace mollm_cuda {
 // V4.1 Flash Engram injection for four 5120-column residual streams.
@@ -11,15 +12,25 @@ cudaError_t launch_engram_inject(const float* residual, const float* projection,
 // One partial per partition for 24 projections and the residual sum of squares.
 constexpr int hc_partitions = 8;
 constexpr int hc_pre_scratch_floats = 25 * hc_partitions;
+struct HcBranchNorm {
+    const float* weight;
+    float* output;
+    float epsilon;
+    bool done = false;
+};
 cudaError_t launch_hc_pre4(const float* x, const float* weight, const float* scale, const float* bias,
                            int hidden, int iters, float rms_eps, float sink_eps, float* scratch,
                            float* out, cudaStream_t stream, int tokens = 1,
-                           bool carry_pre_mix = false, const float* previous = nullptr);
+                           bool carry_pre_mix = false, const float* previous = nullptr,
+                           HcBranchNorm* branch_norm = nullptr);
 cudaError_t launch_hc_head4(const float* x, const float* weight, const float* scale, const float* bias,
                             int hidden, float rms_eps, float hc_eps, float* scratch, float* out,
                             cudaStream_t stream, int tokens = 1);
 cudaError_t launch_hc_post4(const float* branch, const float* residual, const float* packed, int hidden,
                             float* out, cudaStream_t stream, int tokens = 1, bool carry_pre_mix = false);
+cudaError_t launch_hc_post4_moe(const float* routed, const float* shared, int top_k, float* branch,
+                                const float* residual, const float* packed, int hidden,
+                                float* out, cudaStream_t stream);
 cudaError_t launch_hc_collapse4(const float* x, const float* packed, int hidden, float* out,
                                 cudaStream_t stream, int tokens = 1);
 struct CompressorDecode {
@@ -43,5 +54,28 @@ cudaError_t launch_indexer128(const CompressorDecode& query_rope, float* query, 
                               const void* head_weight, const float* keys, int heads, int available,
                               int top_k, float* head_scores, float* scores, int* indices,
                               cudaStream_t stream, void* ordering = nullptr, size_t ordering_bytes = 0);
+
+constexpr int v41_index_width = 128;
+constexpr int v41_index_max_visible = 1024;
+struct V41IndexDecode {
+    int heads, visible, rotary, top_k;
+    int candidate_mode, candidate_width, block_size, keep_blocks;
+    float head_scale;
+    float query_cos[32], query_sin[32], key_cos[32], key_sin[32];
+};
+// new_key is null on steps that do not append a compressed key.
+// Scratch holds heads * v41_index_width + visible floats.
+cudaError_t launch_v41_index_decode(const V41IndexDecode&, const float* query, const float* weights,
+    const float* new_key, float* key_cache, uint8_t* candidates, int32_t* indices,
+    float* scratch, cudaStream_t stream);
+
+struct V41CompressorDecode {
+    int width, position, ratio, rotary;
+    float epsilon;
+    float cosine[32], sine[32];
+};
+cudaError_t launch_v41_compressor_decode(const V41CompressorDecode&, const float* projected,
+    const float* gates, const float* norm, float* partial, float* cache, float* latent,
+    cudaStream_t stream);
 
 } // namespace mollm_cuda

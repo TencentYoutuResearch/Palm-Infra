@@ -172,6 +172,15 @@ public:
     // Prefix execution may defer a producer only when its consumer is inside
     // the executed prefix. Opt-in keeps existing backends unchanged.
     virtual bool supports_prefix_fusion(OpType) const { return false; }
+    virtual bool supports_hc_pre_norm_fusion() const { return false; }
+    // Outputs are independently allocated by the executor. A completed fusion
+    // writes the packed HC output and the branch's BF16-rounded RMSNorm.
+    virtual bool dispatch_hc_pre_norm(const GraphNode&, const GraphNode&,
+        const std::vector<const Tensor*>&, const Tensor&, Tensor&, Tensor&) { return false; }
+    virtual bool supports_moe_hc_post_fusion() const { return false; }
+    virtual bool dispatch_moe_hc_post(const GraphNode&, const GraphNode&,
+        const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
+        Tensor&, Tensor&, ThreadPool*) { return false; }
     // Optional adjacent MUL -> SiLU/Sigmoid, with an unexposed single-use
     // intermediate. Inputs are the original MUL operands. False is untouched.
     // Optional extension through a constant scalar MUL. False leaves output untouched.
@@ -350,6 +359,14 @@ public:
             std::memcpy(&values[i], &bits, sizeof(values[i]));
         }
         return true;
+    }
+
+    /// Execute an operator with a BF16-rounded FP32 output. Device kernels
+    /// can apply the boundary when storing their result.
+    virtual bool dispatch_bf16(const GraphNode& node, const std::vector<const Tensor*>& inputs,
+                               Tensor& output, ThreadPool* pool) {
+        dispatch(node, inputs, &output, pool);
+        return !dispatch_failed() && round_to_bf16(output);
     }
 
     /// Select the physical precision for persistent KV storage. Graph files

@@ -1,5 +1,6 @@
 #include "kernels/cuda/bf16.cuh"
 #include "kernels/cuda/moe.h"
+#include "kernels/cuda/moe_reduce.cuh"
 #include "core/quant_layouts.h"
 
 #include <cuda_runtime.h>
@@ -1037,21 +1038,22 @@ __global__ void nvfp4_activation_prepare_subgroup_cuda(
 template<bool RoutedBf16=false>
 __global__ void moe_combine_cuda(
     const float* routed, const float* shared, const float* shared_gate,
-    float* output, size_t count, int hidden, int top_k) {
+    float* output, size_t count, int hidden, int top_k, bool round_output) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const size_t row = i / hidden;
-    float sum = 0.0f;
-    for (int route = 0; route < top_k; ++route) {
-        const size_t source=(row*top_k+route)*hidden+i%hidden;
-        if constexpr(RoutedBf16)sum+=__uint_as_float(
-            uint32_t(reinterpret_cast<const uint16_t*>(routed)[source])<<16);
-        else sum+=round_bf16(routed[source]);
+    const float sum = mollm_cuda::detail::moe_routed_sum<RoutedBf16>(
+        routed, row * top_k * hidden + i % hidden, hidden, top_k);
+    if (!shared_gate) {
+        const float value = __fadd_rn(sum, shared[i]);
+        output[i] = round_output ? round_bf16(value) : value;
+        return;
     }
     const float multiplier = 1.0f / (1.0f + expf(-round_bf16(shared_gate[row])));
     // Preserve the separate FP32 multiplication/addition used by the CPU
     // reference after rounding the shared down-projection to BF16.
-    output[i] = __fadd_rn(sum, __fmul_rn(round_bf16(shared[i]), multiplier));
+    const float value = __fadd_rn(sum, __fmul_rn(round_bf16(shared[i]), multiplier));
+    output[i] = round_output ? round_bf16(value) : value;
 }
 
 [[maybe_unused]] __device__ float e2m1_value(unsigned code) {
@@ -2445,10 +2447,10 @@ cudaError_t launch_nvfp4_activation_prepare(const Nvfp4Projection* jobs,
 
 void launch_moe_combine(const float* routed, const float* shared,
                          const float* shared_gate, float* output,
-                         int rows, int hidden, int top_k, cudaStream_t stream) {
+                         int rows, int hidden, int top_k, cudaStream_t stream, bool round_output) {
     const size_t count = static_cast<size_t>(rows) * hidden;
     moe_combine_cuda<false><<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-        routed, shared, shared_gate, output, count, hidden, top_k);
+        routed, shared, shared_gate, output, count, hidden, top_k, round_output);
 }
 
 cudaError_t launch_moe_combine_bf16(const uint16_t* routed,const float* shared,
@@ -2465,7 +2467,7 @@ cudaError_t launch_moe_combine_bf16(const uint16_t* routed,const float* shared,
     for(auto input:inputs){const uintptr_t p=reinterpret_cast<uintptr_t>(input.pointer);
         if(p>UINTPTR_MAX-input.bytes||(out<p+input.bytes&&p<out+count*4))return cudaErrorInvalidValue;}
     moe_combine_cuda<true><<<(count+255)/256,256,0,stream>>>(
-        reinterpret_cast<const float*>(routed),shared,shared_gate,output,count,hidden,top_k);
+        reinterpret_cast<const float*>(routed),shared,shared_gate,output,count,hidden,top_k,false);
     return cudaGetLastError();
 }
 

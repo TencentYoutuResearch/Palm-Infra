@@ -26,17 +26,44 @@ struct Fp8Block32Matrix {
     const uint8_t* codes;
     const uint8_t* scales;
 };
+struct PackedFp8Block32Matrix {
+    const uint32_t* codes;
+    const uint32_t* directory;
+    const uint32_t* exceptions;
+    const uint8_t* scales;
+};
+// Exact E4M3 with six bits per weight and sparse corrections for two
+// exponent bits. Offsets start a group of up to 32 weight blocks in each row.
+struct Fp8ExponentPlaneMatrix {
+    const uint32_t* codes;
+    const uint8_t* tags;
+    const uint32_t* offsets;
+    const uint32_t* corrections;
+    const uint8_t* scales;
+};
+cudaError_t launch_fp8_exponent_plane_projection(const float* x, Fp8ExponentPlaneMatrix weight,
+    float* y, int rows, int inner, void* scratch, cudaStream_t stream, int tokens,
+    int groups, bool round_output);
+cudaError_t launch_packed_fp8_block32_projection(const float* x, PackedFp8Block32Matrix weight,
+    float* y, int rows, int inner, void* scratch, cudaStream_t stream, int tokens,
+    int groups, bool round_output);
 // With groups > 1 the input row is groups * inner wide and each group of
 // rows / groups output rows reads its own slice (the grouped output projection).
 size_t fp8_block32_scratch(int inner, int tokens, int groups = 1);
 cudaError_t launch_fp8_block32_projection(const float* x, Fp8Block32Matrix weight, float* y, int rows,
                                           int inner, void* scratch, cudaStream_t stream, int tokens = 1,
-                                          int groups = 1);
+                                          int groups = 1, bool round_output = false, bool tune_decode = false);
 size_t fp8_block32_shared_scratch(int hidden, int intermediate, int tokens);
+// Optional single-token write of the original FP32 input to mapped host memory.
+// The CPU may consume it once ready completes.
+struct Fp8RouterStage {
+    float* mapped_input = nullptr;
+    cudaEvent_t ready = nullptr;
+};
 cudaError_t launch_fp8_block32_shared_ffn(const float* x, Fp8Block32Matrix gate, Fp8Block32Matrix up,
                                           Fp8Block32Matrix down, float* output, int hidden,
                                           int intermediate, float limit, void* scratch,
-                                          cudaStream_t stream, int tokens = 1);
+                                          cudaStream_t stream, int tokens = 1, Fp8RouterStage router = {});
 // Materialize the CPU grouped-linear eight-row FP16 layout on reference fallback.
 cudaError_t unpack_grouped_fp8_half(const uint8_t* codes, const uint8_t* scales, int rows,
                                     int inner, void* packed, cudaStream_t stream);

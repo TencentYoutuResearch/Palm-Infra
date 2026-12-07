@@ -16,6 +16,11 @@ struct DevicePolicy {
     bool qualified_verification = false;
     int verification_rows_limit = 5; // Wider admission is qualified on SM121.
     bool supports_native_nvfp4_mma = false;
+    bool tune_fp8_block32_decode = false;
+    bool prefer_fp8_exponent_planes = false;
+    bool fuse_fp8_router_staging = false;
+    bool pack_bf16_head = false;
+    bool fuse_hc_pre_norm = false;
     bool prefer_fp16_expert_palette = false;
     bool prefer_screened_heads = false; // Q4 screen and compact draft heads.
     bool prefer_q4_narrow_row_cache = false; // Exact narrow projection views.
@@ -39,6 +44,11 @@ inline DevicePolicy make_device_policy(int major, int minor) {
     const bool sm121 = major == 12 && minor == 1;
     policy.qualified_verification = major >= 8;
     policy.verification_rows_limit = sm121 ? 8 : 5;
+    policy.tune_fp8_block32_decode = sm121;
+    policy.prefer_fp8_exponent_planes = sm121;
+    policy.fuse_fp8_router_staging = sm121;
+    policy.pack_bf16_head = sm121;
+    policy.fuse_hc_pre_norm = sm121;
     policy.supports_native_nvfp4_mma = major == 12 && minor <= 1;
     policy.prefer_fp16_expert_palette = sm121;
     policy.prefer_screened_heads = sm121;

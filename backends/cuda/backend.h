@@ -4,6 +4,8 @@
 
 #include <memory>
 
+namespace mollm_cuda { struct HcBranchNorm; }
+
 // CUDA graph backend with device-resident graph storage. CUDA owns prepared linear
 // weights and cudaMalloc-backed intermediate/persistent buffers. KV metadata
 // may retain a small coherent host prefix. Operators not yet implemented
@@ -41,6 +43,13 @@ public:
     uint64_t independent_stateful_mutable_inputs(const GraphNode& node) const override;
     bool supports_sigmoid_gr_reduce_fusion() const override;
     bool supports_hc_up_reduce_fusion() const override;
+    bool supports_hc_pre_norm_fusion() const override;
+    bool dispatch_hc_pre_norm(const GraphNode&, const GraphNode&,
+        const std::vector<const Tensor*>&, const Tensor&, Tensor&, Tensor&) override;
+    bool supports_moe_hc_post_fusion() const override;
+    bool dispatch_moe_hc_post(const GraphNode&, const GraphNode&,
+        const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
+        Tensor&, Tensor&, ThreadPool*) override;
     int hc_up_reduce_max_rows() const override;
     bool dispatch_hc_up_reduce(const GraphNode& up,const GraphNode& reduce,
         const std::vector<const Tensor*>& inputs,Tensor* output,ThreadPool*) override;
@@ -116,6 +125,7 @@ public:
     bool zero_tensor(Tensor& tensor, size_t nbytes,
                      size_t destination_offset = 0) override;
     bool round_to_bf16(Tensor& tensor) override;
+    bool dispatch_bf16(const GraphNode&, const std::vector<const Tensor*>&, Tensor&, ThreadPool*) override;
     void synchronize_for_host_read() override;
     void begin_graph() override;
     void end_graph() override;
@@ -130,6 +140,7 @@ public:
 
     bool register_weight_region(void* base, size_t size) override;
     void wrap_weight(Tensor& tensor) override;
+    void wrap_lm_head_weight(Tensor& tensor) override;
     ExpertCacheMemory expert_cache_memory(Precision) const override;
     bool prepare_fp8_weight(const Tensor&, bool grouped, bool& handled) override;
     void wrap_routed_expert_weight(Tensor& tensor, int rows_per_expert) override;
@@ -175,13 +186,18 @@ private:
         const void* fusion_cache = nullptr);
     void finish_decode_segment();
     void abandon_decode_segment();
+    void update_decode_segment_scope(const GraphNode&);
     bool try_indexer_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_v41_index_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_v41_compressor_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool read_decode_scalars(const Tensor& position, const Tensor& length, int& pos, int& valid);
     bool try_fp8_decode_projection(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_engram_inject(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
-    bool try_hc_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_hc_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*,
+                       mollm_cuda::HcBranchNorm* = nullptr);
     bool try_compressor_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
     bool try_dsv4_sparse_decode(const GraphNode&, const std::vector<const Tensor*>&, Tensor*);
+    bool try_mxfp4_decode_moe(const GraphNode&, const std::vector<const Tensor*>&, Tensor*, ThreadPool*);
     bool try_nvfp4_moe(const GraphNode& node,
                        const std::vector<const Tensor*>& inputs, Tensor* output);
     bool try_dense_moe(const GraphNode& node,

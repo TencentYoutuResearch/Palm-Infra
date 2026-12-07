@@ -653,6 +653,8 @@ void CudaBackend::prepare_expert_offload_decode(const Graph& graph) {
     if (!available() || impl_->failed || !impl_->segment_enabled ||
         impl_->options.disable_offload_attention_replay) return;
     auto plan = mollm_cuda::offload_attention_plan(graph);
+    if (!plan.tile && impl_->options.v41_decode_graph)
+        plan = mollm_cuda::v41_decode_plan(graph);
     if (plan.tile) impl_->offload_attention_plans.emplace(plan.tile, std::move(plan));
 }
 
@@ -877,6 +879,33 @@ void CudaBackend::wrap_weight(Tensor& tensor) {
                 n, k, group_size, groups_per_row);
         }
     }
+}
+
+void CudaBackend::wrap_lm_head_weight(Tensor& tensor) {
+    constexpr int rows = mollm_cuda::v41_bf16_head_rows, inner = mollm_cuda::v41_bf16_head_inner;
+    const bool native_bf16 = tensor.prec == Precision::FP16 && tensor.bf16_values;
+    const size_t bytes = size_t(rows) * inner * (native_bf16 ? sizeof(uint16_t) : sizeof(float));
+    const auto type = native_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+    if (available() && impl_->policy.pack_bf16_head && impl_->coherent_host_weights &&
+        (native_bf16 || tensor.prec == Precision::FP32) && tensor.is_contiguous() &&
+        (!native_bf16 || reinterpret_cast<uintptr_t>(tensor.data) % 16 == 0) &&
+        tensor.shape[0] == rows && tensor.shape[1] == inner && tensor.shape[2] == 1 && tensor.shape[3] == 1) {
+        // Use the canonical host mapping both for lossless packing and for
+        // dense fallback. The packed GEMV copy owns the device allocation.
+        const bool first = impl_->weights.count(tensor.data) == 0;
+        if (impl_->register_host_weight(
+                tensor, tensor.data, bytes, type, rows, inner, Impl::WeightLayout::Dense)) {
+            if (first)
+                std::fprintf(stderr, "CudaBackend: mapped BF16 LM head source, %zu bytes\n", bytes);
+            return;
+        }
+    }
+    if (available() && native_bf16 && tensor.is_contiguous() &&
+        tensor.shape[0] == rows && tensor.shape[1] == inner && tensor.shape[2] == 1 && tensor.shape[3] == 1) {
+        impl_->upload_weight(tensor, tensor.data, tensor.data, bytes, type, rows, inner);
+        return;
+    }
+    wrap_weight(tensor);
 }
 
 void CudaBackend::wrap_weight_int4(Tensor& tensor,
@@ -1186,6 +1215,7 @@ bool CudaBackend::copy_from_host(const void* source, Tensor& destination,
 
 bool CudaBackend::zero_tensor(Tensor& tensor, size_t nbytes,
                               size_t destination_offset) {
+    if (impl_->v41_decode_graph()) finish_decode_segment();
     if (destination_offset > tensor.view_span_bytes() ||
         nbytes > tensor.view_span_bytes() - destination_offset) {
         impl_->failed = true;
@@ -1238,6 +1268,18 @@ bool CudaBackend::zero_tensor(Tensor& tensor, size_t nbytes,
     return true;
 }
 
+bool CudaBackend::dispatch_bf16(const GraphNode& node, const std::vector<const Tensor*>& inputs,
+                               Tensor& output, ThreadPool* pool) {
+    impl_->bf16_output_request = &output;
+    impl_->bf16_output_done = false;
+    dispatch(node, inputs, &output, pool);
+    if (impl_->bf16_output_done && impl_->segment_mode == Impl::SegmentMode::CAPTURE &&
+        impl_->active_segment->records.back().node == &node)
+        impl_->active_segment->records.back().native_bf16 = true;
+    impl_->bf16_output_request = nullptr;
+    return !impl_->failed && (impl_->bf16_output_done || round_to_bf16(output));
+}
+
 bool CudaBackend::round_to_bf16(Tensor& tensor) {
     float* values = device_pointer<float>(tensor);
     if (!values || tensor.prec != Precision::FP32 ||
@@ -1264,8 +1306,11 @@ bool CudaBackend::round_to_bf16(Tensor& tensor) {
 void CudaBackend::synchronize_for_host_read() {
     finish_decode_segment();
     if (!mollm_cuda::report_cuda(
-            cudaDeviceSynchronize(), "cudaDeviceSynchronize"))
+            cudaDeviceSynchronize(), "cudaDeviceSynchronize")) {
         impl_->failed = true;
+        return;
+    }
+    impl_->mxfp4_pending_leases.clear();
 }
 
 void CudaBackend::begin_graph() {
@@ -1273,6 +1318,13 @@ void CudaBackend::begin_graph() {
     impl_->segment_candidate = false;
     impl_->segment_ready = false;
     impl_->segment_disabled = false;
+}
+
+void CudaBackend::update_decode_segment_scope(const GraphNode& node) {
+    if (!impl_->active_offload_attention) return;
+    const bool eligible = impl_->active_offload_attention->contains(node);
+    if (!eligible) finish_decode_segment();
+    impl_->segment_ready = eligible && !impl_->segment_disabled;
 }
 
 void CudaBackend::abandon_decode_segment() {
@@ -1311,6 +1363,17 @@ void CudaBackend::abandon_decode_segment() {
                 impl_->failed = true;
                 break;
             }
+        } else if (record.dispatch_kind == Impl::SegmentDispatch::HcPreNorm) {
+            if (!dispatch_hc_pre_norm(*record.node, *record.branch_norm, record.inputs,
+                                      *record.branch_weight, *record.output, *record.branch_output))
+                impl_->failed = true;
+        } else if (record.native_bf16) {
+            auto* request = impl_->bf16_output_request;
+            const bool done = impl_->bf16_output_done;
+            if (!dispatch_bf16(*record.node, record.inputs, *record.output, record.thread_pool))
+                impl_->failed = true;
+            impl_->bf16_output_request = request;
+            impl_->bf16_output_done = done;
         } else {
             dispatch(*record.node, record.inputs, record.output, record.thread_pool);
         }
@@ -1408,6 +1471,10 @@ bool CudaBackend::try_decode_segment(const GraphNode& node,
              impl_->recurrent_scratch, impl_->activation_fp16,
              impl_->quantized_weight_scratch, impl_->attention_scores})
             emit(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(scratch)));
+        if (impl_->v41_decode_graph()) {
+            emit(reinterpret_cast<uint64_t>(impl_->activation));
+            emit(impl_->bf16_output_request == output);
+        }
         if (fusion_tag) {
             emit(fusion_tag);
             emit(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fusion_weight)));
@@ -1440,6 +1507,7 @@ bool CudaBackend::try_decode_segment(const GraphNode& node,
             }
             entry->captured = true;
         }
+        if (segment.records[index].native_bf16) impl_->bf16_output_done = true;
         ++impl_->segment_cursor;
         return true;
     }

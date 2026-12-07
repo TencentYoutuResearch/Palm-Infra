@@ -21,7 +21,9 @@
 #include "kernels/cuda/elementwise.h"
 #include "kernels/cuda/matmul.h"
 #include "kernels/cuda/moe.h"
+#include "kernels/cuda/mxfp4.h"
 #include "runtime/host_moe_ffn.h"
+#include "runtime/trace.h"
 
 #include <algorithm>
 #include <array>
@@ -44,17 +46,48 @@ struct CudaBackend::Impl : HostMoeFfn {
                                   float limit, const float* down_input_weights,
                                   float* output, ThreadPool*) override;
     uint64_t mxfp4_ffn_batches = 0, mxfp4_ffn_experts = 0;
+    const Tensor* bf16_output_request = nullptr;
+    bool bf16_output_done = false;
+    uint64_t mxfp4_decode_moe_calls = 0;
+    cudaEvent_t mxfp4_router_input_ready = nullptr;
+    cudaEvent_t mxfp4_leases_ready = nullptr;
+    std::vector<ExpertLease> mxfp4_pending_leases;
+    struct Mxfp4ScaleSlot {
+        uint32_t* packed = nullptr;
+        const ExpertSource* gate = nullptr;
+        const ExpertSource* down = nullptr;
+        int expert = -1;
+    };
+    std::unordered_map<const uint8_t*, Mxfp4ScaleSlot> mxfp4_scale_slots;
+    uint32_t* mxfp4_scale_spare = nullptr;
+    size_t mxfp4_scale_spare_count = 0;
+    bool mxfp4_scale_growth_failed = false;
+    uint64_t mxfp4_scale_packs = 0;
+    void prepare_mxfp4_decode_scales(mollm_cuda::Mxfp4Jobs&, const ExpertSource*, const ExpertSource*,
+                                     const std::vector<int>& experts, cudaStream_t);
+    void* mxfp4_router_input = nullptr;
+    float* mxfp4_router_input_device = nullptr;
+    size_t mxfp4_router_input_bytes = 0;
+    struct Mxfp4HcPost {
+        const Tensor* branch;
+        const float* residual;
+        const float* coefficients;
+        float* output;
+        bool done = false;
+    };
+    Mxfp4HcPost* mxfp4_hc_post = nullptr;
     bool mxfp4_group32_activations = false;
     // Set when the package carries DeepSeek V4.1's 32-wide FP8 blocks. The
     // reference for that model is compared element for element, so shared
     // operators follow its arithmetic order.
     bool reference_arithmetic = false;
-    // DeepSeek V4.1's language-model head is a BF16 checkpoint tensor stored
-    // as FP32. A single-token product with such a weight reads a BF16 device
-    // copy instead, half the bytes for the same values. The map remembers
-    // each FP32 weight it checked; a null copy means the values were not all
-    // BF16 values and the FP32 path stays in use.
-    std::unordered_map<const void*, void*> bf16_weight_copies;
+    // Single-token reference products can cache an exact BF16 representation
+    // of FP32 checkpoint weights. Empty entries remember ineligible weights.
+    struct Bf16WeightCopy {
+        void* plain = nullptr;
+        mollm_cuda::PackedBf16GemvWeight packed;
+    };
+    std::unordered_map<const void*, Bf16WeightCopy> bf16_weight_copies;
     struct Fp8Weight {
         const uint8_t* source_scales;
         int rows, inner;
@@ -63,6 +96,10 @@ struct CudaBackend::Impl : HostMoeFfn {
         size_t code_bytes, scale_bytes;
         // V4.1: raw E4M3 codes with 32x32 E8M0 tiles instead of a Q8 sidecar.
         bool block32 = false;
+        size_t compact_fp8_directory_offset = 0;
+        size_t compact_fp8_exceptions_offset = 0;
+        bool fp8_exponent_planes = false;
+        bool compact_fp8() const { return compact_fp8_directory_offset != 0; }
         uint8_t* scales() const { return data + code_bytes; }
     };
     std::unordered_multimap<const void*, Fp8Weight> fp8_weights;
@@ -71,6 +108,7 @@ struct CudaBackend::Impl : HostMoeFfn {
     bool can_run_shared_fp8(const Tensor&, const Tensor&, const Tensor&, const Tensor&) const;
     std::vector<std::vector<uint64_t>> fp8_host_staging;
     size_t fp8_q8_bytes = 0, fp8_grouped_bytes = 0, fp8_host_stage_peak = 0;
+    size_t fp8_attention_packed_weights = 0, fp8_attention_packed_saved = 0;
     // Declared first: member initializers below read it.
     const mollm_cuda::RuntimeOptions options = mollm_cuda::read_runtime_options();
     enum class WeightLayout : uint8_t {
@@ -149,6 +187,17 @@ struct CudaBackend::Impl : HostMoeFfn {
         int32_t value = 0;
     };
     UploadedInt decode_position, decode_length;
+
+    bool read_uploaded_int(const Tensor& tensor, int32_t& value) const {
+        for (const auto* scalar : {&decode_position, &decode_length}) {
+            if (scalar->tensor == &tensor && scalar->buffer == tensor.device.buffer &&
+                tensor.device.offset == 0) {
+                value = scalar->value;
+                return true;
+            }
+        }
+        return false;
+    }
 
     struct BoundaryBuffer {
         void* data = nullptr;
@@ -551,7 +600,8 @@ struct CudaBackend::Impl : HostMoeFfn {
     // Preserve the fused dispatch semantics for replay and invalidation recovery.
     static constexpr uint64_t sigmoid_gr_segment_tag=0x5349474752ULL;
     size_t sigmoid_gr_segment_replays=0,sigmoid_gr_segment_recoveries=0;
-    enum class SegmentDispatch { Ordinary, SigmoidGrReduce };
+    static constexpr uint64_t hc_pre_norm_segment_tag = 0x48434e4f524d0000ULL;
+    enum class SegmentDispatch { Ordinary, SigmoidGrReduce, HcPreNorm };
     struct SegmentRecord {
         const GraphNode* node = nullptr;
         std::vector<const Tensor*> inputs;
@@ -561,6 +611,11 @@ struct CudaBackend::Impl : HostMoeFfn {
         bool rounded = false;
         std::vector<void*> prefix_writes;
         SegmentDispatch dispatch_kind=SegmentDispatch::Ordinary;
+        const GraphNode* branch_norm = nullptr;
+        const Tensor* branch_weight = nullptr;
+        Tensor* branch_output = nullptr;
+        // The producer already applied BF16 rounding in its captured kernel.
+        bool native_bf16 = false;
     };
     struct DecodeSegment {
         cudaGraphExec_t graph = nullptr;
@@ -597,6 +652,9 @@ struct CudaBackend::Impl : HostMoeFfn {
     // Indexed by the decode graph's TILE. Other executions can share this backend.
     std::unordered_map<const GraphNode*, mollm_cuda::OffloadAttentionPlan> offload_attention_plans;
     const mollm_cuda::OffloadAttentionPlan* active_offload_attention = nullptr;
+    bool v41_decode_graph() const {
+        return active_offload_attention && active_offload_attention->v41 && !segment_disabled;
+    }
     bool segment_enabled =
 #ifdef MOLLM_CUDA_DECODE_SEGMENTS
         !options.disable_decode_segments;
@@ -608,6 +666,25 @@ struct CudaBackend::Impl : HostMoeFfn {
     const bool segment_requested = segment_enabled;
 
     ~Impl() {
+        if (fp8_attention_packed_weights)
+            std::fprintf(stderr, "CudaBackend: compact FP8 attention matrices=%zu saved_bytes=%zu\n",
+                         fp8_attention_packed_weights, fp8_attention_packed_saved);
+        if (mxfp4_decode_moe_calls)
+            std::fprintf(stderr, "CudaBackend: MXFP4 device decode FFN layers=%llu\n",
+                         static_cast<unsigned long long>(mxfp4_decode_moe_calls));
+        if (mxfp4_scale_packs)
+            std::fprintf(stderr, "CudaBackend: MXFP4 compact scales slots=%zu packs=%llu\n",
+                         mxfp4_scale_slots.size(), static_cast<unsigned long long>(mxfp4_scale_packs));
+        if (mxfp4_router_input_ready)
+            cudaEventDestroy(mxfp4_router_input_ready);
+        if (mxfp4_leases_ready) {
+            if (!mxfp4_pending_leases.empty())
+                cudaEventSynchronize(mxfp4_leases_ready);
+            mxfp4_pending_leases.clear();
+            cudaEventDestroy(mxfp4_leases_ready);
+        }
+        if (mxfp4_router_input)
+            cudaFreeHost(mxfp4_router_input);
         if (fp16_expert_palettes.size())
             std::fprintf(stderr, "CudaBackend: FP16 expert palettes weights=%zu bytes=%zu\n",
                          fp16_expert_palettes.size(), fp16_expert_palettes.bytes());
@@ -1252,34 +1329,70 @@ struct CudaBackend::Impl : HostMoeFfn {
         if (!prepared || prepared->n != n || prepared->k != k || !device_a ||
             !device_c || ldc != n)
             return false;
-        if (reference_arithmetic && m == 1 && prepared->type == CUDA_R_32F &&
+        const bool native_bf16 = prepared->type == CUDA_R_16BF;
+        if ((native_bf16 || (reference_arithmetic && m == 1 && prepared->type == CUDA_R_32F)) &&
+            m > 0 && (m == 1 || lda % 4 == 0) &&
             prepared->layout == WeightLayout::Dense && activation_kind == Activation::NONE &&
             k % 8 == 0 && k <= mollm_cuda::bf16_gemv_max_inner() &&
             reinterpret_cast<uintptr_t>(device_a) % 16 == 0) {
             const cudaStream_t s = stream ? stream : cudaStreamPerThread;
             auto found = bf16_weight_copies.find(prepared->data);
             if (found == bf16_weight_copies.end()) {
-                const size_t elements = size_t(n) * k;
-                void* copy = nullptr;
-                int* exact = nullptr;
-                int host_exact = 0;
-                bool ok = mollm_cuda::malloc_device(&copy, elements * sizeof(uint16_t), "BF16 weight copy") &&
-                          mollm_cuda::malloc_device(reinterpret_cast<void**>(&exact), sizeof(int), "BF16 check") &&
-                          mollm_cuda::report_cuda(mollm_cuda::convert_fp32_to_bf16_checked(
-                              static_cast<const float*>(prepared->data), copy, elements, exact, s), "BF16 weight copy") &&
-                          mollm_cuda::report_cuda(cudaMemcpyAsync(&host_exact, exact, sizeof(int),
-                              cudaMemcpyDeviceToHost, s), "BF16 check") &&
-                          mollm_cuda::report_cuda(cudaStreamSynchronize(s), "BF16 weight copy");
-                if (exact) cudaFree(exact);
-                if (!ok) { if (copy) cudaFree(copy); return false; }
-                if (!host_exact) { cudaFree(copy); copy = nullptr; }
-                else device_allocations.push_back(copy);
-                found = bf16_weight_copies.emplace(prepared->data, copy).first;
+                Bf16WeightCopy weight_copy;
+                if (policy.pack_bf16_head && n == mollm_cuda::v41_bf16_head_rows &&
+                    k == mollm_cuda::v41_bf16_head_inner) {
+                    mollm_trace::ScopedEvent trace("compute", "lm_head.pack_bf16");
+                    const auto status = native_bf16
+                        ? mollm_cuda::pack_native_bf16_gemv_weight(
+                            static_cast<const uint16_t*>(prepared->data), n, k, weight_copy.packed, s)
+                        : mollm_cuda::pack_bf16_gemv_weight(
+                            static_cast<const float*>(prepared->data), n, k, weight_copy.packed, s);
+                    if (status == cudaErrorMemoryAllocation) {
+                        cudaGetLastError();
+                    } else if (!mollm_cuda::report_cuda(status, "pack BF16 head")) {
+                        return false;
+                    }
+                }
+                if (weight_copy.packed.payload) {
+                    device_allocations.push_back(weight_copy.packed.payload);
+                    device_allocations.push_back(weight_copy.packed.groups);
+                    std::fprintf(stderr, "CudaBackend: packed BF16 LM head, %zu bytes\n", weight_copy.packed.bytes);
+                } else if (native_bf16) {
+                    weight_copy.plain = prepared->data;
+                } else {
+                    const size_t elements = size_t(n) * k;
+                    void* copy = nullptr;
+                    int* exact = nullptr;
+                    int host_exact = 0;
+                    bool ok = mollm_cuda::malloc_device(&copy, elements * sizeof(uint16_t), "BF16 weight copy") &&
+                              mollm_cuda::malloc_device(reinterpret_cast<void**>(&exact), sizeof(int), "BF16 check") &&
+                              mollm_cuda::report_cuda(mollm_cuda::convert_fp32_to_bf16_checked(
+                                  static_cast<const float*>(prepared->data), copy, elements, exact, s), "BF16 weight copy") &&
+                              mollm_cuda::report_cuda(cudaMemcpyAsync(&host_exact, exact, sizeof(int),
+                                  cudaMemcpyDeviceToHost, s), "BF16 check") &&
+                              mollm_cuda::report_cuda(cudaStreamSynchronize(s), "BF16 weight copy");
+                    if (exact) cudaFree(exact);
+                    if (!ok) { if (copy) cudaFree(copy); return false; }
+                    if (!host_exact) { cudaFree(copy); copy = nullptr; }
+                    else device_allocations.push_back(copy);
+                    weight_copy.plain = copy;
+                }
+                found = bf16_weight_copies.emplace(prepared->data, weight_copy).first;
             }
-            if (found->second)
-                return mollm_cuda::report_cuda(mollm_cuda::launch_bf16_gemv(
-                    device_a, found->second, device_c, n, k, s), "BF16 GEMV");
+            const auto& copy = found->second;
+            if (copy.packed.payload || copy.plain) {
+                for (int row = 0; row < m; ++row) {
+                    const auto* x = device_a + size_t(row) * lda;
+                    auto* y = device_c + size_t(row) * ldc;
+                    const auto status = copy.packed.payload ?
+                        mollm_cuda::launch_packed_bf16_gemv(x, copy.packed, y, n, k, s) :
+                        mollm_cuda::launch_bf16_gemv(x, copy.plain, y, n, k, s);
+                    if (!mollm_cuda::report_cuda(status, "BF16 GEMV")) return false;
+                }
+                return true;
+            }
         }
+        if (native_bf16) return false;
 
         using mollm_cuda::MatmulPath;
         using mollm_cuda::MatmulWeight;

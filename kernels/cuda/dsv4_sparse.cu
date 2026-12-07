@@ -15,9 +15,11 @@ __device__ float rotate(const float* input, int col, const SparseDecode512& p, b
     return detail::rotate_pair(input, dim, col, p.rotary, p.cosine, p.sine, inverse);
 }
 __global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t* selected,
-                               float* window, int* key_rows) {
+                               float* window, int* key_rows, unsigned* packed_inexact) {
     __shared__ float warp_maxima[16];
+    __shared__ int warp_last_key[16];
     const int j = threadIdx.x;
+    if (!j && packed_inexact) *packed_inexact = 0;
     float v = detail::round_bf16(rotate(kv, j, p, false));
     float m = detail::warp_reduce_max(fabsf(v));
     if (j % 32 == 0) warp_maxima[j / 32] = m;
@@ -44,11 +46,28 @@ __global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t
             const int slot = i - p.leading_slots;
             key_rows[1 + i] = slot >= 0 && slot < visible ? (first + slot) % p.window : -1;
         }
+        int last_key = -1;
         for (int i = j; i < compressed_count; i += blockDim.x) {
             const int idx = selected ? selected[i] : i;
-            key_rows[1 + window_count + i] = idx >= 0 && idx < p.capacity ? p.window + idx : -1;
+            const bool valid = idx >= 0 && idx < p.capacity;
+            key_rows[1 + window_count + i] = valid ? p.window + idx : -1;
+            if (valid) last_key = i;
         }
-        if (!j) key_rows[0] = window_count + compressed_count;
+        if (selected && compressed_count) {
+            for (int offset = 16; offset; offset /= 2)
+                last_key = max(last_key, __shfl_down_sync(0xffffffffu, last_key, offset));
+            if (j % 32 == 0) warp_last_key[j / 32] = last_key;
+            __syncthreads();
+            if (!j) {
+                for (int warp = 1; warp < dim / 32; ++warp)
+                    last_key = max(last_key, warp_last_key[warp]);
+                // Keep holes and the original tile boundaries before the
+                // last key. Fully masked trailing tiles have zero weight.
+                key_rows[0] = window_count + last_key + 1;
+            }
+        } else if (!j) {
+            key_rows[0] = window_count + compressed_count;
+        }
         return;
     }
     if (!j) {
@@ -71,6 +90,37 @@ __device__ const float* key(int index, const float* window, const float* compres
     return index < size ? window + size_t(index) * dim : compressed + size_t(index - size) * dim;
 }
 
+// Gather the selected rows once, so every head can read the same BF16
+// workspace. The original FP32 states remain available for fallback.
+template <bool Vectorized>
+__global__ void pack_visible_kv(int window_size, const float* window, const float* compressed,
+                                const int* keys, uint16_t* values, unsigned* inexact) {
+    const int count = keys[0];
+    unsigned low_bits = 0;
+    for (int j = blockIdx.x; j < count; j += gridDim.x) {
+        const int row = keys[1 + j];
+        if (row < 0) continue;
+        const float* source = key(row, window, compressed, window_size);
+        const size_t result = size_t(j) * dim;
+        if constexpr (Vectorized) {
+            // The 128-thread launch gives each thread four consecutive values.
+            const auto v = reinterpret_cast<const uint4*>(source)[threadIdx.x];
+            auto* target = reinterpret_cast<unsigned*>(values + result) + 2 * threadIdx.x;
+            target[0] = __byte_perm(v.x, v.y, 0x7632);
+            target[1] = __byte_perm(v.z, v.w, 0x7632);
+            low_bits |= (v.x | v.y | v.z | v.w) & 0xffffu;
+        } else {
+            for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+                const unsigned bits = __float_as_uint(source[d]);
+                values[result + d] = bits >> 16;
+                low_bits |= bits & 0xffffu;
+            }
+        }
+    }
+    if (__any_sync(0xffffffffu, low_bits != 0) && threadIdx.x % 32 == 0)
+        atomicExch(inexact, 1u);
+}
+
 // DeepSeek V4.1 sparse attention for one head, all steps in parallel.
 //   - Scores: eight lanes per key, each 64 dimensions with stride 8, reduced
 //     by the same three shuffles as the shared V4 kernel. Position 17 of the
@@ -81,33 +131,54 @@ __device__ const float* key(int index, const float* window, const float* compres
 //     reference: tile t weighs its keys by bf16(exp(s - M_t)), and both the
 //     denominator and the partial output are rescaled by exp(M_(t-1) - M_t)
 //     when the next tile raises the maximum.
-//   - Values: each thread owns two of the 512 output dimensions and walks the
-//     tiles in order, rescaling its partial sum between them.
-constexpr int v41_threads = 256;
+//   - Values: threads own one or two output dimensions and walk the tiles
+//     in order, rescaling each partial sum between tiles.
+constexpr int v41_threads = dim;
+enum class V41ValueLoop { Scalar, DenseWindow, Paired, ShortWindow };
+template <bool PackedKV, V41ValueLoop Values = V41ValueLoop::Scalar>
 __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
         SparseDecode512 p, const float* query, const float* sink, const float* window,
-        const float* compressed, const int* keys, float* out, float* workspace) {
-    __shared__ float q[dim], temp[dim], reduction[v41_threads];
+        const float* compressed, const int* keys, float* out, float* workspace, SparsePackedKvWorkspace packed) {
+    __shared__ float q[dim], temp[dim];
     __shared__ float tile_max[64], correction[64], tile_sum[64], denominator;
     extern __shared__ float local_scores[];
     float* scores = workspace ? workspace + size_t(blockIdx.x) * p.max_keys : local_scores;
     const int t = threadIdx.x, head = blockIdx.x, count = keys[0], warp = t / 32, lane = t % 32;
     const int tiles = (count + 63) / 64;
+    const bool use_packed_kv = PackedKV && !*packed.inexact;
+    // Leading padding contributes neither to the maximum nor to either sum.
+    // Keep the absolute tile number so the first populated tile retains its
+    // original slot and reduction order.
+    const int first_tile = p.leading_slots / 64;
     query += size_t(head) * dim;
-    for (int i = t; i < dim; i += v41_threads) temp[i] = query[i];
+    q[t] = detail::round_bf16(rotate(query, t, p, false));
     __syncthreads();
-    for (int i = t; i < dim; i += v41_threads) q[i] = detail::round_bf16(rotate(temp, i, p, false));
-    __syncthreads();
+    // A block scores one 64-slot tile at a time, with eight lanes per key.
     const int key_lane = t % 8;
-    for (int j = t / 8; j < count; j += v41_threads / 8) {
-        const int row = keys[1 + j];
+    for (int j = 64 * first_tile + t / 8; j < count; j += v41_threads / 8) {
+        int row;
+        if constexpr (Values == V41ValueLoop::ShortWindow) {
+            // Before the ring wraps, the valid window slots map to consecutive rows.
+            row = j < p.window ? (j >= p.leading_slots ? j - p.leading_slots : -1) : keys[1 + j];
+        } else {
+            row = keys[1 + j];
+        }
         if (row < 0) {
             if (!key_lane) scores[j] = -CUDART_INF_F;
             continue;
         }
-        const float* k = key(row, window, compressed, p.window);
         float dot = 0.f;
-        for (int d = key_lane; d < dim; d += 8) dot = fmaf(q[d], k[d], dot);
+        if (use_packed_kv) {
+            const uint16_t* k = packed.values + size_t(j) * dim;
+#pragma unroll 16
+            for (int d = key_lane; d < dim; d += 8)
+                dot = fmaf(q[d], __uint_as_float(unsigned(k[d]) << 16), dot);
+        } else {
+            const float* k = key(row, window, compressed, p.window);
+#pragma unroll 16
+            for (int d = key_lane; d < dim; d += 8)
+                dot = fmaf(q[d], k[d], dot);
+        }
         const unsigned mask = __activemask();
         dot += __shfl_down_sync(mask, dot, 4, 8);
         dot += __shfl_down_sync(mask, dot, 1, 8);
@@ -115,7 +186,7 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
         if (!key_lane) scores[j] = dot * p.scale;
     }
     __syncthreads();
-    for (int tile = warp; tile < tiles; tile += v41_threads / 32) {
+    for (int tile = first_tile + warp; tile < tiles; tile += v41_threads / 32) {
         float m = -CUDART_INF_F;
         for (int j = tile * 64 + lane; j < min(count, tile * 64 + 64); j += 32) m = fmaxf(m, scores[j]);
         m = detail::warp_reduce_max(m);
@@ -124,7 +195,7 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
     __syncthreads();
     if (!t) {
         float running = -1e30f;
-        for (int tile = 0; tile < tiles; ++tile) {
+        for (int tile = first_tile; tile < tiles; ++tile) {
             const float next = fmaxf(running, tile_max[tile]);
             correction[tile] = expf(running - next);
             tile_max[tile] = next;
@@ -133,7 +204,7 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
     }
     __syncthreads();
     // Each tile's probabilities, relative to the maximum up to that tile.
-    for (int tile = warp; tile < tiles; tile += v41_threads / 32) {
+    for (int tile = first_tile + warp; tile < tiles; tile += v41_threads / 32) {
         const int end = min(count, tile * 64 + 64);
         float total = 0.f;
         for (int j = tile * 64 + lane; j < end; j += 32) {
@@ -147,25 +218,92 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
     __syncthreads();
     if (!t) {
         float sum = 0.f;
-        for (int tile = 0; tile < tiles; ++tile) sum = fmaf(sum, correction[tile], tile_sum[tile]);
+        for (int tile = first_tile; tile < tiles; ++tile) sum = fmaf(sum, correction[tile], tile_sum[tile]);
         denominator = sum + expf(sink[head] - tile_max[tiles - 1]);
     }
     __syncthreads();
-    for (int d = t; d < dim; d += v41_threads) {
+    if constexpr (Values == V41ValueLoop::Paired || Values == V41ValueLoop::ShortWindow) {
+        if (t < dim / 2) {
+            const int column = 2 * t;
+            float low = 0.f, high = 0.f;
+            for (int tile = first_tile; tile < tiles; ++tile) {
+                low *= correction[tile];
+                high *= correction[tile];
+                int begin = max(tile * 64, p.leading_slots);
+                const int end = min(count, tile * 64 + 64);
+                if constexpr (Values == V41ValueLoop::ShortWindow) {
+                    const int dense_end = min(end, p.window);
+#pragma unroll 4
+                    for (int j = begin; j < dense_end; ++j) {
+                        const auto* address = window + size_t(j - p.leading_slots) * dim + column;
+                        const float2 value = *reinterpret_cast<const float2*>(address);
+                        const float score = scores[j];
+                        low = fmaf(score, value.x, low);
+                        high = fmaf(score, value.y, high);
+                    }
+                    begin = max(begin, p.window);
+                }
+#pragma unroll 4
+                for (int j = begin; j < end; ++j) {
+                    const int row = keys[1 + j];
+                    if (row < 0) continue;
+                    const float score = scores[j];
+                    if (use_packed_kv) {
+                        const auto* values = packed.values + size_t(j) * dim + column;
+                        const unsigned pair = *reinterpret_cast<const unsigned*>(values);
+                        low = fmaf(score, __uint_as_float(pair << 16), low);
+                        high = fmaf(score, __uint_as_float(pair & 0xffff0000u), high);
+                    } else if constexpr (Values == V41ValueLoop::ShortWindow) {
+                        const auto* address = compressed + size_t(row - p.window) * dim + column;
+                        const float2 value = *reinterpret_cast<const float2*>(address);
+                        low = fmaf(score, value.x, low);
+                        high = fmaf(score, value.y, high);
+                    } else {
+                        const float* value = key(row, window, compressed, p.window) + column;
+                        low = fmaf(score, value[0], low);
+                        high = fmaf(score, value[1], high);
+                    }
+                }
+            }
+            temp[column] = detail::round_bf16(low / denominator);
+            temp[column + 1] = detail::round_bf16(high / denominator);
+        }
+    } else {
         float sum = 0.f;
-        for (int tile = 0; tile < tiles; ++tile) {
+        for (int tile = first_tile; tile < tiles; ++tile) {
             sum *= correction[tile];
+            const int begin = max(tile * 64, p.leading_slots);
             const int end = min(count, tile * 64 + 64);
-            for (int j = tile * 64; j < end; ++j) {
+            if constexpr (Values == V41ValueLoop::DenseWindow) {
+                if (use_packed_kv && end <= p.window) {
+#pragma unroll 8
+                    for (int j = begin; j < end; ++j) {
+                        const auto value = __uint_as_float(unsigned(packed.values[size_t(j) * dim + t]) << 16);
+                        sum = fmaf(scores[j], value, sum);
+                    }
+                    continue;
+                }
+            }
+            const auto add_value = [&](int j) {
                 const int row = keys[1 + j];
-                if (row >= 0) sum = fmaf(scores[j], key(row, window, compressed, p.window)[d], sum);
+                if (row >= 0) {
+                    const float value = use_packed_kv
+                        ? __uint_as_float(unsigned(packed.values[size_t(j) * dim + t]) << 16)
+                        : key(row, window, compressed, p.window)[t];
+                    sum = fmaf(scores[j], value, sum);
+                }
+            };
+            if constexpr (Values == V41ValueLoop::DenseWindow) {
+#pragma unroll 4
+                for (int j = begin; j < end; ++j) add_value(j);
+            } else {
+                for (int j = begin; j < end; ++j) add_value(j);
             }
         }
-        temp[d] = detail::round_bf16(sum / denominator);
+        temp[t] = detail::round_bf16(sum / denominator);
     }
     __syncthreads();
-    for (int i = t; i < dim; i += v41_threads)
-        out[size_t(head) * dim + i] = detail::round_bf16(rotate(temp, i, p, true));
+    out[size_t(head) * dim + t] = detail::round_bf16(rotate(temp, t, p, true));
 }
 __global__ void sparse_heads(SparseDecode512 p, const float* query, const float* sink,
                              const float* window, const float* compressed, const int* keys, float* out, float* workspace) {
@@ -295,16 +433,51 @@ bool dsv4_reference_exp_device(float* values, size_t count) {
 cudaError_t launch_dsv4_sparse512(const SparseDecode512& p, const float* query, const float* kv,
                                   const float* sink, float* window, const float* compressed,
                                   const int32_t* indices, int* key_rows, float* out,
-                                  cudaStream_t stream, float* workspace) {
+                                  cudaStream_t stream, float* workspace, SparsePackedKvWorkspace packed) {
     if (p.position == 0) {
         auto err = cudaMemsetAsync(window, 0, size_t(p.window) * dim * sizeof(float), stream);
         if (err != cudaSuccess) return err;
     }
-    prepare_window<<<1, dim, 0, stream>>>(p, kv, indices, window, key_rows);
-    if (p.full_kv)
-        sparse_heads_v41<<<p.heads, v41_threads, workspace ? 0 : size_t(p.max_keys) * sizeof(float), stream>>>(
-            p, query, sink, window, compressed, key_rows, out, workspace);
-    else
+    const bool pack_kv = p.full_kv && packed.values && packed.inexact;
+    prepare_window<<<1, dim, 0, stream>>>(p, kv, indices, window, key_rows, pack_kv ? packed.inexact : nullptr);
+    if (pack_kv) {
+        auto err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+        const bool full_window = p.position >= p.window && p.leading_slots == 0;
+        const bool paired = full_window && (reinterpret_cast<uintptr_t>(packed.values) % alignof(unsigned) == 0);
+        const bool vector_sources = !((reinterpret_cast<uintptr_t>(window) |
+                                      reinterpret_cast<uintptr_t>(compressed)) & (alignof(uint4) - 1));
+        if (paired && vector_sources)
+            pack_visible_kv<true><<<64, 128, 0, stream>>>(p.window, window, compressed, key_rows,
+                                                        packed.values, packed.inexact);
+        else
+            pack_visible_kv<false><<<64, 128, 0, stream>>>(p.window, window, compressed, key_rows,
+                                                         packed.values, packed.inexact);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return err;
+        const size_t shared = workspace ? 0 : size_t(p.max_keys) * sizeof(float);
+        if (full_window && !p.ratio)
+            sparse_heads_v41<true, V41ValueLoop::DenseWindow><<<p.heads, v41_threads, shared, stream>>>(
+                p, query, sink, window, compressed, key_rows, out, workspace, packed);
+        else if (paired)
+            sparse_heads_v41<true, V41ValueLoop::Paired><<<p.heads, v41_threads, shared, stream>>>(
+                p, query, sink, window, compressed, key_rows, out, workspace, packed);
+        else
+            sparse_heads_v41<true><<<p.heads, v41_threads, shared, stream>>>(
+                p, query, sink, window, compressed, key_rows, out, workspace, packed);
+    } else if (p.full_kv) {
+        const size_t shared = workspace ? 0 : size_t(p.max_keys) * sizeof(float);
+        const bool short_window = p.position > 0 && p.position < p.window &&
+            p.leading_slots == p.window - p.position - 1 && p.window_slots == 0 &&
+            !((reinterpret_cast<uintptr_t>(window) | reinterpret_cast<uintptr_t>(compressed)) &
+              (alignof(float2) - 1));
+        if (short_window)
+            sparse_heads_v41<false, V41ValueLoop::ShortWindow><<<p.heads, v41_threads, shared, stream>>>(
+                p, query, sink, window, compressed, key_rows, out, workspace, {});
+        else
+            sparse_heads_v41<false><<<p.heads, v41_threads, shared, stream>>>(
+                p, query, sink, window, compressed, key_rows, out, workspace, {});
+    } else
         sparse_heads<<<p.heads, 128, workspace ? 0 : size_t(p.max_keys) * sizeof(float), stream>>>(
             p, query, sink, window, compressed, key_rows, out, workspace);
     return cudaGetLastError();

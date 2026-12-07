@@ -673,6 +673,9 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
     }
 
     const auto routed_expert_rows = mollm::routed_fp16_expert_rows(g);
+    const auto model_variant = package_metadata_.find("model_variant");
+    const bool v41_package = model_variant != package_metadata_.end() &&
+                             model_variant->second == "deepseek-v4.1";
     const bool build_cpu_weight_sidecars =
         !(already_loaded && &g == &graph_mtp_ && cfg_.device == Device::CUDA) &&
         (!accelerator_backend_ ||
@@ -688,6 +691,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
             continue;
 
         std::string wref = node.params.str[0];
+        const bool v41_lm_head = v41_package && (wref == "./lm_head.weights" || wref == "lm_head.weights");
         std::string wpath = wref;
         if (wpath[0] != '/' && (wpath.size() < 2 || wpath[1] != ':')) {
             wpath = graph_dir + wpath;
@@ -742,6 +746,8 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 const auto expert = routed_expert_rows.find(node.id);
                 if (t.prec == Precision::FP16 && expert != routed_expert_rows.end())
                     accelerator_backend_->wrap_routed_expert_weight(t, expert->second);
+                else if (v41_lm_head)
+                    accelerator_backend_->wrap_lm_head_weight(t);
                 else
                     accelerator_backend_->wrap_weight(t);
             }
@@ -973,7 +979,15 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     (weight_header.flags & MappedFile::FLAG_FP16_BF16_BITS) != 0;
                 weight_header.flags &= ~MappedFile::FLAG_FP16_BF16_BITS;
                 Precision loaded_precision = precision;
-                if (bf16_bits && wref.find("embed_tokens") == std::string::npos) {
+                const bool native_cuda_head = v41_lm_head && cfg_.device == Device::CUDA &&
+                    accelerator_backend_ && exec_ctx.backend == accelerator_backend_.get() &&
+                    node.out_shape[0] == 129280 && node.out_shape[1] == 5120;
+                if (bf16_bits && native_cuda_head &&
+                    weight_header.data_size != size_t(node.out_shape[0]) * node.out_shape[1] * sizeof(uint16_t)) {
+                    std::fprintf(stderr, "Engine: BF16 LM head has an invalid payload size\n");
+                    return false;
+                }
+                if (bf16_bits && !native_cuda_head && wref.find("embed_tokens") == std::string::npos) {
                     // A linear layer: widen to FP32, which holds every BF16
                     // value, and keep the mark for backends that reproduce
                     // the reference's BF16 matmul.
@@ -989,6 +1003,8 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     weight_header.data_size = elements * sizeof(float);
                 }
                 setup_weight(data, loaded_precision, bf16_bits);
+                if (bf16_bits && native_cuda_head && !t.device.buffer)
+                    return false;
                 if (!mollm::detail::configure_weight_metadata(
                         t, weight_header, scales, wref.c_str())) {
                     return false;
@@ -1004,7 +1020,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 // Resident accelerators consume package-native weights or
                 // their own prepared layouts. Avoid duplicating CPU sidecars
                 // unless the selected backend still needs reference fallback.
-                if (!prepare_layouts(wref, data, lookup_table)) return false;
+                if (!(bf16_bits && native_cuda_head) && !prepare_layouts(wref, data, lookup_table)) return false;
                 // Sidecar-backed weights no longer need their original pages.
                 // Native GGUF expert blocks stay pageable. The optional dense
                 // pinning mode keeps only the always-used GGUF blocks resident.

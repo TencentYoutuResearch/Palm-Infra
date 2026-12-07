@@ -71,6 +71,7 @@ public:
     // region or upload individual constants.
     virtual bool register_weight_region(void* base, size_t size) = 0;
     virtual void wrap_weight(Tensor& tensor) = 0;
+    virtual void wrap_lm_head_weight(Tensor& tensor) { wrap_weight(tensor); }
     // Optional preparation for immutable FP16 constants whose consumers are
     // exclusively routed MoE projections. Preserve existing backend dispatch
     // by default; this hint does not change the tensor's serialized format.

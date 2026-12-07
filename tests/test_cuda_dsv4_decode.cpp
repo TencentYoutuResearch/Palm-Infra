@@ -6,6 +6,8 @@
 #include "kernels/cpu/matmul/matmul.h"
 #include "kernels/cpu/matmul/matmul_internal.h"
 #include "kernels/cpu/models/deepseek_v4_attention.h"
+#include "kernels/cpu/models/deepseek_v41.h"
+#include "kernels/cuda/bf16_gemv.h"
 #include "kernels/cuda/dsv4_mix.h"
 #include "kernels/cuda/dsv4_sparse.h"
 #include "kernels/cuda/fp8_decode.h"
@@ -14,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -58,6 +61,99 @@ void fill(Array<float>& a, float scale = 1) {
 Tensor mat(float* f, int n, int k = 1) {
     return Tensor::create(Precision::FP32, MemoryType::EXTERNAL, n, k, 1, 1, f);
 }
+
+void check_packed_bf16_gemv() {
+    constexpr int rows = 11, inner = 768, groups = rows * inner / 256;
+    Array<float> x(inner), weight(rows * inner), plain(rows), packed_out(rows);
+    Array<uint16_t> raw(rows * inner);
+    fill(x);
+    const auto set_value = [&](int i, unsigned sign, unsigned exponent, unsigned fraction) {
+        raw.data[i] = (sign << 15) | (exponent << 7) | fraction;
+        const uint32_t bits = unsigned(raw.data[i]) << 16;
+        std::memcpy(weight.data + i, &bits, sizeof(bits));
+    };
+    for (int group = 0; group < groups; ++group) {
+        for (int i = 0; i < 256; ++i) {
+            // The first row reaches all three cases: subnormals and signed
+            // zeros, a 15-exponent range, and an uncompressed group.
+            const unsigned exponent = group == 0 ? 0 : group == 2 ? 100 + i % 17 : 118 + i % 15;
+            set_value(group * 256 + i, i % 2, exponent, i % 128);
+        }
+    }
+    mollm_cuda::PackedBf16GemvWeight packed;
+    const auto stream = cudaStreamPerThread;
+    cuda_check(mollm_cuda::pack_bf16_gemv_weight(weight.data, rows, inner, packed, stream));
+    check(packed.payload && packed.groups && packed.bytes < size_t(rows) * inner * 2,
+          "lossless BF16 packing");
+    cuda_check(mollm_cuda::launch_bf16_gemv(x.data, raw.data, plain.data, rows, inner, stream));
+    cuda_check(mollm_cuda::launch_packed_bf16_gemv(x.data, packed, packed_out.data, rows, inner, stream));
+    cuda_check(cudaStreamSynchronize(stream));
+    check(std::memcmp(plain.data, packed_out.data, rows * sizeof(float)) == 0, "packed BF16 GEMV exact");
+    cuda_check(cudaFree(packed.payload));
+    cuda_check(cudaFree(packed.groups));
+    packed = {};
+
+    cuda_check(mollm_cuda::pack_native_bf16_gemv_weight(raw.data, rows, inner, packed, stream));
+    check(packed.payload && packed.groups, "pack native BF16 weights");
+    cuda_check(mollm_cuda::launch_packed_bf16_gemv(x.data, packed, packed_out.data, rows, inner, stream));
+    cuda_check(cudaStreamSynchronize(stream));
+    check(std::memcmp(plain.data, packed_out.data, rows * sizeof(float)) == 0,
+          "native BF16 packing preserves output bits");
+    cuda_check(cudaFree(packed.payload));
+    cuda_check(cudaFree(packed.groups));
+    packed = {};
+
+    weight.data[inner + 1] = std::nextafter(weight.data[inner + 1], 1.0f);
+    cuda_check(mollm_cuda::pack_bf16_gemv_weight(weight.data, rows, inner, packed, stream));
+    check(!packed.payload && !packed.groups, "reject non-BF16 weights");
+    for (int i = 0; i < rows * inner; ++i) set_value(i, i % 2, 100 + i % 17, 0);
+    cuda_check(mollm_cuda::pack_bf16_gemv_weight(weight.data, rows, inner, packed, stream));
+    check(!packed.payload && !packed.groups, "reject unprofitable BF16 packing");
+}
+
+void check_lossless_fp8_gemv() {
+    constexpr int rows = 64, inner = 128, groups = 2, tokens = 2;
+    constexpr int count = rows * inner;
+    Array<float> x(tokens * groups * inner), scratch(x.size), plain(tokens * rows), packed_out(tokens * rows);
+    Array<uint8_t> raw(count), scales(count / 1024);
+    Array<uint32_t> packed(count / 32 * 7), directory(count / 1024 * 2), exceptions(count / 32);
+    fill(x);
+    unsigned next_exception = 0;
+    for (int block = 0; block < count / 32; ++block) {
+        auto* tile = directory.data + block / 32 * 2;
+        if (block % 32 == 0) tile[1] = next_exception;
+        uint32_t mask = 0;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int i = block * 32 + lane;
+            const uint32_t magnitude = (i * 17u) % 63u;
+            const bool low_exponent = block % 3 == 1 && lane % 5 == 1;
+            const uint32_t value = ((i & 1u) << 7) | (low_exponent ? magnitude : magnitude | 64u);
+            raw.data[i] = value;
+            if (low_exponent) mask |= 1u << lane;
+            const uint32_t code = (value & 63u) | ((value >> 1) & 64u);
+            const int bit = 7 * i;
+            packed.data[bit / 32] |= code << (bit % 32);
+            if (bit % 32 > 25) packed.data[bit / 32 + 1] |= code >> (32 - bit % 32);
+        }
+        if (mask) {
+            tile[0] |= 1u << (block % 32);
+            exceptions.data[next_exception++] = mask;
+        }
+    }
+    for (int i = 0; i < scales.size; ++i) scales.data[i] = 120 + i % 3;
+    for (bool round : {false, true}) {
+        const auto stream = cudaStreamPerThread;
+        cuda_check(mollm_cuda::launch_fp8_block32_projection(x.data, {raw.data, scales.data},
+            plain.data, rows, inner, scratch.data, stream, tokens, groups, round));
+        cuda_check(mollm_cuda::launch_packed_fp8_block32_projection(x.data,
+            {packed.data, directory.data, exceptions.data, scales.data}, packed_out.data, rows, inner,
+            scratch.data, stream, tokens, groups, round));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(plain.data, packed_out.data, plain.size * sizeof(float)) == 0,
+              "lossless packed FP8 GEMV matches regular GEMV");
+    }
+}
+
 void check_q8() {
     constexpr int n = 17, k = 160, g = k / 32, tokens = 3;
     Array<float> x(tokens * k), scales(n * g), y(tokens * n);
@@ -86,6 +182,42 @@ void check_q8() {
                                                 scratch.data, nullptr, tokens));
     cuda_check(cudaDeviceSynchronize());
     close("FP8 Q8 projection", y.data, expected.data(), tokens * n, 0);
+}
+
+void check_shared_router_stage() {
+    int can_map = 0;
+    cuda_check(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0));
+    if (!can_map) return;
+    constexpr int hidden = 96, intermediate = 64;
+    constexpr int matrix_size = hidden * intermediate;
+    Array<float> input(hidden), baseline(hidden), staged(hidden);
+    Array<uint8_t> codes(3 * matrix_size), scales(3 * matrix_size / 1024);
+    Array<uint8_t> scratch(mollm_cuda::fp8_block32_shared_scratch(hidden, intermediate, 1));
+    fill(input);
+    input.data[1] = -0.f;
+    for (int i = 0; i < codes.size; ++i) codes.data[i] = (i & 128) | (i * 17 % 127);
+    for (int i = 0; i < scales.size; ++i) scales.data[i] = 120 + i % 3;
+    const auto matrix = [&](int index) {
+        return mollm_cuda::Fp8Block32Matrix{codes.data + index * matrix_size,
+                                           scales.data + index * (matrix_size / 1024)};
+    };
+    void* host = nullptr;
+    void* mapped = nullptr;
+    cudaEvent_t ready = nullptr;
+    cuda_check(cudaHostAlloc(&host, hidden * sizeof(float), cudaHostAllocMapped));
+    cuda_check(cudaHostGetDevicePointer(&mapped, host, 0));
+    cuda_check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    const auto stream = cudaStreamPerThread;
+    cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
+        baseline.data, hidden, intermediate, 8.f, scratch.data, stream));
+    cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
+        staged.data, hidden, intermediate, 8.f, scratch.data, stream, 1, {static_cast<float*>(mapped), ready}));
+    cuda_check(cudaEventSynchronize(ready));
+    check(std::memcmp(input.data, host, hidden * sizeof(float)) == 0, "mapped router input is exact");
+    cuda_check(cudaStreamSynchronize(stream));
+    check(std::memcmp(baseline.data, staged.data, hidden * sizeof(float)) == 0, "shared FFN output is exact");
+    cuda_check(cudaEventDestroy(ready));
+    cuda_check(cudaFreeHost(host));
 }
 
 void check_grouped() {
@@ -332,6 +464,192 @@ void check_sparse(bool indexed, int ratio, int rotary) {
     }
 }
 
+void check_v41_sparse_tail() {
+    constexpr int heads = 2, width = 512, window = 128, capacity = 512;
+    Array<float> query(heads * width), kv(width), sink(heads), ring(window * width),
+        cache(capacity * width), padded(heads * width), trimmed(heads * width);
+    Array<int> indices(capacity), rows(1 + window + capacity);
+    fill(query);
+    fill(kv);
+    fill(sink);
+    fill(ring);
+    fill(cache);
+    for (int prefix : {0, 25, 65, 512}) {
+        std::fill_n(indices.data, capacity, -1);
+        if (prefix > 0) indices.data[prefix - 1] = 3;
+        if (prefix > 1) indices.data[1] = 1;
+        mollm_cuda::SparseDecode512 p{heads, window, 2, capacity, capacity, 129, 64,
+                                      window + capacity, 1.f / std::sqrt(float(width)), 1e-6f};
+        p.full_kv = true;
+        dsv4_rope_angles(p.position, Dsv4RopeConfig{}, p.cosine, p.sine);
+        cuda_check(mollm_cuda::launch_dsv4_sparse512(p, query.data, kv.data, sink.data, ring.data,
+                    cache.data, indices.data, rows.data, padded.data, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        check(rows.data[0] == window + prefix, "V4.1 sparse tail length");
+        if (prefix > 1)
+            check(rows.data[window + 1] == -1 && rows.data[window + 2] == window + 1,
+                  "V4.1 sparse keeps internal slots");
+        p.selected = prefix;
+        // No selected slots, or the same slots with their original offsets.
+        if (!prefix) p.ratio = 0;
+        cuda_check(mollm_cuda::launch_dsv4_sparse512(p, query.data, kv.data, sink.data, ring.data,
+                    cache.data, indices.data, rows.data, trimmed.data, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        close("V4.1 sparse tail preserves output", padded.data, trimmed.data, padded.size, 0);
+    }
+
+    for (int position : {17, 63, 74, 127}) {
+        mollm_cuda::SparseDecode512 p{heads, window, 2, capacity, capacity, position, 64,
+                                      window + capacity, 1.f / std::sqrt(float(width)), 1e-6f};
+        p.full_kv = true;
+        p.leading_slots = window - position - 1;
+        dsv4_rope_angles(position, Dsv4RopeConfig{}, p.cosine, p.sine);
+        std::fill_n(indices.data, capacity, -1);
+        indices.data[1] = 3;
+        indices.data[64] = 1;
+        for (const int ratio : {0, 2}) {
+            p.ratio = ratio;
+            const auto* compressed = ratio ? cache.data : nullptr;
+            const auto* selected = ratio ? indices.data : nullptr;
+            p.window_slots = 0;
+            cuda_check(mollm_cuda::launch_dsv4_sparse512(p, query.data, kv.data, sink.data, ring.data,
+                        compressed, selected, rows.data, trimmed.data, nullptr));
+            // Explicit padding to the existing slot count selects the generic path with identical keys.
+            p.window_slots = window;
+            cuda_check(mollm_cuda::launch_dsv4_sparse512(p, query.data, kv.data, sink.data, ring.data,
+                        compressed, selected, rows.data, padded.data, nullptr));
+            cuda_check(cudaDeviceSynchronize());
+            check(std::memcmp(padded.data, trimmed.data, size_t(padded.size) * sizeof(float)) == 0,
+                  "V4.1 short window preserves output bits");
+        }
+    }
+
+    Array<uint16_t> packed((window + capacity) * width + 1);
+    Array<unsigned> inexact(1);
+    mollm_round_to_bf16(ring.data, ring.size);
+    mollm_round_to_bf16(cache.data, cache.size);
+    std::fill_n(indices.data, capacity, -1);
+    indices.data[1] = 3;
+    mollm_cuda::SparseDecode512 p{heads, window, 2, capacity, capacity, 129, 64,
+                                  window + capacity, 1.f / std::sqrt(float(width)), 1e-6f};
+    p.full_kv = true;
+    dsv4_rope_angles(p.position, Dsv4RopeConfig{}, p.cosine, p.sine);
+    for (bool compressed : {false, true}) {
+        p.ratio = compressed ? 2 : 0;
+        const auto* compressed_cache = compressed ? cache.data : nullptr;
+        const auto* selection = compressed ? indices.data : nullptr;
+        for (bool needs_fallback : {true, false}) {
+            // Change one visible value without changing the new token's ring slot.
+            auto& value = compressed ? cache.data[3 * width] : ring.data[5 * width];
+            value = needs_fallback ? 1.00001f : 1.f;
+            cuda_check(mollm_cuda::launch_dsv4_sparse512(p, query.data, kv.data, sink.data, ring.data,
+                        compressed_cache, selection, rows.data, padded.data, nullptr));
+            for (int offset : {0, 1}) {
+                cuda_check(mollm_cuda::launch_dsv4_sparse512(p, query.data, kv.data, sink.data, ring.data,
+                            compressed_cache, selection, rows.data, trimmed.data, nullptr, nullptr,
+                            {packed.data + offset, inexact.data}));
+                cuda_check(cudaDeviceSynchronize());
+                check(*inexact.data == unsigned(needs_fallback), "V4.1 sparse packed KV precision check");
+                check(std::memcmp(padded.data, trimmed.data, size_t(padded.size) * sizeof(float)) == 0,
+                      "V4.1 sparse packed KV preserves output bits");
+            }
+        }
+    }
+}
+
+void check_v41_index(int visible, int top_k, int mode, bool append, bool ties = false) {
+    constexpr int heads = 32, width = mollm_cuda::v41_index_width, capacity = 1024;
+    const int ratio = 2;
+    const int position = visible * ratio - int(append);
+    Dsv4RopeConfig rope;
+    rope.rope_dim = 64;
+    Array<float> q(heads * width), weights(heads), next(width), cache(width * capacity),
+        scratch(heads * width + visible);
+    Array<uint8_t> mask(capacity);
+    Array<int32_t> output(top_k);
+    fill(q);
+    fill(weights);
+    fill(next);
+    fill(cache);
+    if (ties) std::fill_n(weights.data, heads, 0.f);
+    for (int i = 0; i < capacity; ++i) mask.data[i] = i % 3 != 0;
+    std::vector<float> cache_ref(cache.data, cache.data + cache.size);
+    std::vector<uint8_t> mask_ref(mask.data, mask.data + mask.size);
+    std::vector<int32_t> output_ref(top_k);
+    auto ref_cache = mat(cache_ref.data(), width, capacity);
+    auto ref_mask = Tensor::create(Precision::RAW_U8, MemoryType::EXTERNAL, capacity, 1, 1, 1, mask_ref.data());
+    auto ref_ids = Tensor::create(Precision::INT32, MemoryType::EXTERNAL, top_k, 1, 1, 1, output_ref.data());
+    const auto next_key = mat(next.data, width);
+    constexpr int block_size = 8, keep_blocks = 23;
+    check(mollm::v41_index(mat(q.data, q.size), mat(weights.data, heads), append ? &next_key : nullptr,
+              ref_cache, mode ? &ref_mask : nullptr, ref_ids, position, 1, ratio, heads, width,
+              mode, block_size, keep_blocks, rope), "CPU V4.1 index");
+    mollm_cuda::V41IndexDecode p{};
+    p.heads = heads;
+    p.visible = visible;
+    p.rotary = rope.rope_dim;
+    p.top_k = top_k;
+    p.candidate_mode = mode;
+    p.candidate_width = capacity;
+    p.block_size = block_size;
+    p.keep_blocks = keep_blocks;
+    p.head_scale = (1.f / std::sqrt(float(heads))) * (1.f / std::sqrt(float(width)));
+    dsv4_rope_angles(position, rope, p.query_cos, p.query_sin);
+    if (append) dsv4_rope_angles(position + 1 - ratio, rope, p.key_cos, p.key_sin);
+    cuda_check(mollm_cuda::launch_v41_index_decode(p, q.data, weights.data, append ? next.data : nullptr,
+        cache.data, mode ? mask.data : nullptr, output.data, scratch.data, nullptr));
+    cuda_check(cudaDeviceSynchronize());
+    check(std::equal(output_ref.begin(), output_ref.end(), output.data), "V4.1 index ordering and padding");
+    if (mode) check(std::equal(mask_ref.begin(), mask_ref.end(), mask.data), "V4.1 index candidate mask");
+    close("V4.1 index key cache", cache.data, cache_ref.data(), cache.size, 0);
+    if (visible) {
+        std::vector<float> rotated(q.data, q.data + q.size), scores(visible);
+        for (int h = 0; h < heads; ++h) {
+            auto* head = rotated.data() + h * width;
+            mollm_round_to_bf16(head, width);
+            dsv4_apply_rope(head, width, position, rope);
+            mollm_round_to_bf16(head, width);
+            dsv4_fp4_simulate_inplace(head, width);
+            mollm_round_to_bf16(head, width);
+        }
+        check(mollm::v41_index_scores(rotated.data(), cache_ref.data(), weights.data,
+                  heads, width, visible, scores.data()), "CPU V4.1 index scores");
+        close("V4.1 index scores", scratch.data + heads * width, scores.data(), visible, 0);
+    }
+}
+
+void check_v41_compressor(int ratio) {
+    constexpr int width = 512, capacity = 16;
+    constexpr float epsilon = 1e-6f;
+    Dsv4RopeConfig rope;
+    Array<float> projected(width), gate(width), norm(width), partial(2 * width),
+        cache(width * capacity), latent(width);
+    fill(norm);
+    fill(partial);
+    fill(cache);
+    std::vector<float> partial_ref(partial.data, partial.data + partial.size);
+    std::vector<float> cache_ref(cache.data, cache.data + cache.size), latent_ref(width);
+    auto p_ref = mat(partial_ref.data(), width, 2);
+    auto c_ref = mat(cache_ref.data(), width, capacity);
+    auto y_ref = mat(latent_ref.data(), width);
+    for (int position = 0; position < capacity; ++position) {
+        fill(projected);
+        fill(gate);
+        check(mollm::v41_compress_kv(mat(projected.data, width), mat(gate.data, width),
+                  mat(norm.data, width), p_ref, c_ref, y_ref, position, 1, ratio, epsilon, rope),
+              "CPU V4.1 compressor");
+        mollm_cuda::V41CompressorDecode p{width, position, ratio, rope.rope_dim, epsilon, {}, {}};
+        if ((position + 1) % ratio == 0)
+            dsv4_rope_angles(position + 1 - ratio, rope, p.cosine, p.sine);
+        cuda_check(mollm_cuda::launch_v41_compressor_decode(p, projected.data, gate.data, norm.data,
+                    partial.data, cache.data, latent.data, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        close("V4.1 KV partial state", partial.data, partial_ref.data(), partial.size, 0);
+        close("V4.1 KV entries", cache.data, cache_ref.data(), cache.size, 0);
+        close("V4.1 KV latent", latent.data, latent_ref.data(), latent.size, 0);
+    }
+}
+
 void check_compressor(int dim, bool overlap, bool rotate) {
     constexpr int h = 40, ratio = 4, cap = 4;
     const int copies = overlap ? 2 : 1, n = dim * copies, rows = copies * ratio;
@@ -434,6 +752,9 @@ void check_indexer(int count, bool cutoff_tie = false) {
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    check_packed_bf16_gemv();
+    check_lossless_fp8_gemv();
+    check_shared_router_stage();
 #if HAS_NEON && defined(__ARM_FEATURE_DOTPROD)
     check_shared_ffn();
 #endif
@@ -447,6 +768,14 @@ int main() {
     check_sparse(false, 0, 0);
     check_sparse(false, 4, 64);
     check_sparse(true, 4, 64);
+    check_v41_sparse_tail();
+    check_v41_index(0, 512, 1, false);
+    check_v41_index(25, 512, 0, true);
+    check_v41_index(537, 512, 1, true);
+    check_v41_index(537, 32, -1, false, true);
+    check_v41_index(1024, 512, 1, true, true);
+    check_v41_compressor(1);
+    check_v41_compressor(2);
     check_compressor(128, true, true);
     check_compressor(512, false, false);
     check_hc(128, 5);

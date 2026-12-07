@@ -57,4 +57,26 @@ int main() {
     graph.nodes[sdpa].op_type = OpType::SDPA;
     graph.nodes[last_carry].inputs.clear();
     require(!mollm_cuda::offload_attention_plan(graph).tile, "missing residual link");
+
+    graph.nodes.clear();
+    graph.metadata.clear();
+    const auto input = add(OpType::INPUT);
+    const auto tile = add(OpType::TILE, {input});
+    const auto hc = add(OpType::HC_PRE, {tile});
+    const auto q = add(OpType::MATMUL, {hc});
+    const auto kv = add(OpType::DSV41_COMPRESS_KV, {hc});
+    const auto candidate = add(OpType::DSV41_CANDIDATE_BUFFER);
+    const auto index = add(OpType::DSV41_INDEX, {q, kv, candidate});
+    const auto attention = add(OpType::DSV4_SPARSE_ATTN, {q, kv, index});
+    const auto projection = add(OpType::DSV4_GROUPED_LINEAR, {attention});
+    const auto ffn = add(OpType::MOE, {projection});
+    const auto post = add(OpType::HC_POST, {ffn});
+    const auto v41 = mollm_cuda::v41_decode_plan(graph);
+    require(v41.v41 && v41.tile == &graph.nodes[tile], "recognize V4.1 decode");
+    for (auto id : {hc, q, projection, post})
+        require(v41.contains(graph.nodes[id]), "V4.1 static math can replay");
+    for (auto id : {tile, kv, candidate, index, attention, ffn})
+        require(!v41.contains(graph.nodes[id]), "V4.1 state or routing splits replay");
+    graph.nodes[index].op_type = OpType::DSV4_INDEXER;
+    require(!mollm_cuda::v41_decode_plan(graph).tile, "V4 indexer does not activate V4.1 replay");
 }

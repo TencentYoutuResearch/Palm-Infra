@@ -661,6 +661,12 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         ctx.backend->supports_moe_gr_inject_rms_fusion()&&
         ctx.moe_gr_inject_rms_consumers.size()==nodes.size();
     int32_t pending_moe=-1;
+    const bool hc_pre_norm_enabled = fusion_range && !segmented && ctx.emulate_bf16_activations &&
+        !ctx.profile_enabled && !getenv("MOLLM_DUMP_NODES") && ctx.backend->supports_hc_pre_norm_fusion();
+    const bool moe_hc_post_enabled = fusion_range && !segmented && ctx.emulate_bf16_activations &&
+        !ctx.moe_backend && !ctx.profile_enabled && !getenv("MOLLM_DUMP_NODES") &&
+        ctx.backend->supports_moe_hc_post_fusion();
+    size_t fused_branch_op = nodes.size();
     const bool same_shape_workspace =
         ctx.reuse_same_shape_workspace &&
         ctx.workspace_shape_valid &&
@@ -1031,15 +1037,72 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         // (matmul, attention, MoE, norm, ...) without recording allocator and
         // liveness bookkeeping as fake compute work.
         const uint64_t trace_start = mollm_trace::now_ns();
+        bool round_output = false;
+        if (ctx.emulate_bf16_activations) {
+            round_output = node.op_type == OpType::RMS_NORM || node.op_type == OpType::MOE ||
+                node.op_type == OpType::HC_POST || node.op_type == OpType::HC_HEAD ||
+                node.op_type == OpType::DSV4_SPARSE_ATTN || node.op_type == OpType::DSV4_GROUPED_LINEAR;
+            if (node.op_type == OpType::MATMUL && inputs.size() >= 2 && inputs[1])
+                round_output = inputs[1]->prec == Precision::FP8_E4M3 ||
+                               inputs[1]->prec == Precision::MXFP4;
+        }
+        if (i == fused_branch_op) round_output = false;
+        bool round_ok = true;
         if (node.op_type == OpType::DSV41_CANDIDATE_BUFFER) {
             if (out.prec != Precision::RAW_U8 || !out.data ||
                 !ctx.backend->zero_tensor(out, out.nbytes())) {
                 ctx.execution_failed = true;
                 return;
             }
-        } else if (static_cast<int>(i) != materialized_moe &&
+        } else if (static_cast<int>(i) != materialized_moe && i != fused_branch_op &&
             !(matmul_pair_enabled && paired_done[i]) && !inline_zero_copy_view && !defer_sigmoid && !defer_up && !defer_mul && !defer_mul_activation && !defer_inject && !defer_moe) {
             bool delegated = false;
+            if (hc_pre_norm_enabled && node.op_type == OpType::HC_PRE && out.shape[1] == 1 &&
+                graph_params::get_i32(node.params, 3, 0) && i + 2 < nodes.size()) {
+                const auto& slice = nodes[i + 1];
+                const auto& norm = nodes[i + 2];
+                // The immediately following feature view exposes exactly the
+                // reduced prefix. Its other consumers still see those values.
+                if (slice.op_type == OpType::SLICE && slice.inputs.size() == 1 && slice.inputs[0] == node.id &&
+                    graph_params::get_i32(slice.params, 0, -1) == 0 &&
+                    graph_params::get_i32(slice.params, 1, -1) == 0 &&
+                    graph_params::get_i32(slice.params, 2, -1) == graph_params::get_i32(node.params, 0, 0) &&
+                    norm.op_type == OpType::RMS_NORM && norm.inputs.size() == 2 && norm.inputs[0] == slice.id &&
+                    norm.inputs[1] != node.id && norm.inputs[1] != slice.id) {
+                    auto& normalized = tensors[norm.id];
+                    for (int d = 0; d < 4; ++d)
+                        normalized.shape[d] = eval_dim(norm.dim_expr[d], norm.out_shape[d], seq_val, ctx.runtime_batch);
+                    normalized.prec = norm.out_prec;
+                    normalized.compute_strides();
+                    const auto* weight = ctx.resolved_inputs[i + 2][1];
+                    if (weight && (normalized.data || (normalized.nbytes() > 0 &&
+                                       ctx.backend->alloc_output(normalized, normalized.nbytes(), pool)))) {
+                        delegated = ctx.backend->dispatch_hc_pre_norm(node, norm, inputs, *weight, out, normalized);
+                        if (delegated) fused_branch_op = i + 2;
+                    }
+                }
+            }
+            if (moe_hc_post_enabled && node.op_type == OpType::MOE && out.shape[1] == 1 &&
+                i + 1 < nodes.size()) {
+                const auto& post = nodes[i + 1];
+                if (post.op_type == OpType::HC_POST && post.inputs.size() == 3 && post.inputs[0] == node.id &&
+                    post.inputs[1] != node.id && post.inputs[2] != node.id &&
+                    graph_params::get_i32(post.params, 2, 0)) {
+                    auto& next = tensors[post.id];
+                    for (int d = 0; d < 4; ++d)
+                        next.shape[d] = eval_dim(post.dim_expr[d], post.out_shape[d], seq_val, ctx.runtime_batch);
+                    next.prec = post.out_prec;
+                    next.compute_strides();
+                    if (next.data || (next.nbytes() > 0 && ctx.backend->alloc_output(next, next.nbytes(), pool))) {
+                        delegated = ctx.backend->dispatch_moe_hc_post(node, post, inputs,
+                            ctx.resolved_inputs[i + 1], out, next, ctx.thread_pool);
+                        if (delegated) {
+                            fused_branch_op = i + 1;
+                            round_output = false;
+                        }
+                    }
+                }
+            }
             const int32_t partner=matmul_pair_enabled?ctx.matmul_pair_consumers[i]:-1;
             if(partner>=0 && within_segment(partner) && inputs.size()==2 && inputs[0] &&
                ctx.backend->supports_matmul_pair_rows(inputs[0]->shape[1]) &&
@@ -1160,8 +1223,14 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
                 }
                 delegated = result == HostMatmulResult::Completed;
             }
-            if (!delegated && !ctx.backend->dispatch_failed())
-                ctx.backend->dispatch(node, inputs, &out, ctx.thread_pool);
+            if (!delegated && !ctx.backend->dispatch_failed()) {
+                if (round_output) {
+                    round_ok = ctx.backend->dispatch_bf16(node, inputs, out, ctx.thread_pool);
+                    round_output = false;
+                } else {
+                    ctx.backend->dispatch(node, inputs, &out, ctx.thread_pool);
+                }
+            }
         }
         if (ctx.backend->dispatch_failed()) {
             std::fprintf(
@@ -1170,28 +1239,11 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
             ctx.execution_failed = true;
             return;
         }
-        if (ctx.emulate_bf16_activations) {
-            bool round_output =
-                node.op_type == OpType::RMS_NORM ||
-                node.op_type == OpType::MOE ||
-                node.op_type == OpType::HC_POST ||
-                node.op_type == OpType::HC_HEAD ||
-                node.op_type == OpType::DSV4_SPARSE_ATTN ||
-                node.op_type == OpType::DSV4_GROUPED_LINEAR;
-            if (node.op_type == OpType::MATMUL && inputs.size() >= 2 &&
-                inputs[1]) {
-                round_output =
-                    inputs[1]->prec == Precision::FP8_E4M3 ||
-                    inputs[1]->prec == Precision::MXFP4;
-            }
-            if (round_output && !ctx.backend->round_to_bf16(out)) {
-                std::fprintf(
-                    stderr, "execute: backend failed BF16 boundary for "
-                    "node %u (%s)\n",
-                    node.id, op_type_name(node.op_type));
-                ctx.execution_failed = true;
-                return;
-            }
+        if (!round_ok || (round_output && !ctx.backend->round_to_bf16(out))) {
+            std::fprintf(stderr, "execute: backend failed BF16 boundary for node %u (%s)\n",
+                         node.id, op_type_name(node.op_type));
+            ctx.execution_failed = true;
+            return;
         }
         if (trace_start != 0) {
             const std::string args =

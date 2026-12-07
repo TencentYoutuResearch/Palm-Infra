@@ -4,6 +4,7 @@
 #include "kernels/cuda/dsv4_mix.h"
 #include "kernels/cuda/fp8_decode.h"
 #include "kernels/cpu/matmul/matmul_config.h"
+#include "kernels/cpu/tensor_core.h"
 #include "runtime/host_compute.h"
 #include <cmath>
 #include <climits>
@@ -12,6 +13,89 @@ using mollm::cuda_backend_detail::device_pointer;
 using mollm::cuda_backend_detail::device_pointer_const;
 
 namespace {
+// FP8 E4M3 bit 6 is the high exponent bit. Store the other seven inline
+// and use a mask only for blocks where bit 6 is zero for any weight.
+struct PackedAttentionFp8 {
+    std::vector<uint32_t> codes_and_directory;
+    std::vector<uint32_t> exceptions;
+    size_t directory_offset;
+
+    PackedAttentionFp8(const uint8_t* values, size_t count)
+        : codes_and_directory(count / 32 * 7 + count / 1024 * 2),
+          directory_offset(count / 32 * 7 * sizeof(uint32_t)) {
+        auto* directory = codes_and_directory.data() + directory_offset / sizeof(uint32_t);
+        for (size_t b = 0; b < count / 32; ++b) {
+            auto* words = codes_and_directory.data() + b * 7;
+            auto* tile = directory + b / 32 * 2;
+            if (b % 32 == 0) tile[1] = uint32_t(exceptions.size());
+            uint32_t mask = 0;
+            for (int i = 0; i < 32; ++i) {
+                const uint32_t value = values[b * 32 + i];
+                if (!(value & 64u)) mask |= 1u << i;
+                const uint32_t code = (value & 63u) | ((value >> 1) & 64u);
+                const int bit = i * 7;
+                words[bit / 32] |= code << (bit % 32);
+                if (bit % 32 > 25) words[bit / 32 + 1] |= code >> (32 - bit % 32);
+            }
+            if (!mask) continue;
+            tile[0] |= 1u << (b % 32);
+            exceptions.push_back(mask);
+        }
+    }
+};
+
+// Retain the sign, mantissa and low two exponent bits. The upper exponent
+// bits have a fixed predictor. Store only the nonzero bytes of its two
+// correction masks, in the order described by each 32-weight block's tag.
+struct PackedAttentionFp8Planes {
+    std::vector<uint32_t> codes, offsets, corrections;
+    std::vector<uint8_t> tags;
+
+    PackedAttentionFp8Planes(const uint8_t* values, int rows, int inner)
+        : codes(size_t(rows) * (inner / 32) * 6),
+          offsets(size_t(rows) * ((inner / 32 + 31) / 32)),
+          tags(size_t(rows) * (inner / 32)) {
+        const int groups = inner / 32, bands = (groups + 31) / 32;
+        size_t correction_bytes = 0;
+        for (int row = 0; row < rows; ++row) {
+            for (int g = 0; g < groups; ++g) {
+                if (g % 32 == 0) offsets[size_t(row) * bands + g / 32] = correction_bytes;
+                const size_t block = size_t(row) * groups + g;
+                uint32_t words[6]{};
+                unsigned low = 0, high = 0;
+                for (int i = 0; i < 32; ++i) {
+                    const unsigned value = values[block * 32 + i];
+                    const unsigned code = (value & 31u) | ((value >> 2) & 32u);
+                    const int bit = i * 6;
+                    words[bit / 32] |= code << (bit % 32);
+                    if (bit % 32 > 26) words[bit / 32 + 1] |= code >> (32 - bit % 32);
+                    low |= (((value >> 5) & 1u) ^ unsigned((value & 24u) != 24u)) << i;
+                    high |= (((value >> 6) & 1u) ^ 1u) << i;
+                }
+                // Lay out a four-word vector and a two-word vector for each
+                // block. Grouping 32 blocks keeps both vector loads aligned.
+                auto* tile = codes.data() + (block / 32) * 32 * 6;
+                const size_t lane = block % 32;
+                std::copy_n(words, 4, tile + lane * 4);
+                std::copy_n(words + 4, 2, tile + 32 * 4 + lane * 2);
+                const unsigned masks[2] = {low, high};
+                for (int plane = 0; plane < 2; ++plane) {
+                    for (int byte = 0; byte < 4; ++byte) {
+                        const unsigned value = (masks[plane] >> (byte * 8)) & 255u;
+                        if (!value) continue;
+                        tags[block] |= 1u << (plane * 4 + byte);
+                        if (correction_bytes % 4 == 0) corrections.push_back(0);
+                        corrections.back() |= value << ((correction_bytes % 4) * 8);
+                        ++correction_bytes;
+                    }
+                }
+            }
+        }
+        // Unaligned 32-bit reads use two aligned words, including at the tail.
+        corrections.resize(corrections.size() + 2);
+    }
+};
+
 bool matrix(const Tensor* t, Precision prec, int64_t n, int64_t m) {
     return t && t->prec == prec && t->shape[0] == n && t->shape[1] == m && t->shape[2] == 1 &&
            t->shape[3] == 1 && t->is_contiguous() && t->device.buffer;
@@ -21,6 +105,13 @@ int token_rows(const Tensor* t) {
 }
 bool scalar(const Tensor* t) {
     return t && t->prec == Precision::INT32 && t->nelements() == 1 && (t->device.buffer || t->data);
+}
+Dsv4RopeConfig v41_rope(const OpParams& p) {
+    return {
+        graph_params::get_i32(p, 1, 64), graph_params::get_f32(p, 0, 160000.f),
+        graph_params::get_i32(p, 2, 65536), graph_params::get_f32(p, 1, 16.f),
+        graph_params::get_f32(p, 2, 32.f), graph_params::get_f32(p, 3, 1.f)
+    };
 }
 } // namespace
 // Key by the immutable source, so prefill, decode and host-scheduled MoE all
@@ -56,6 +147,77 @@ bool CudaBackend::prepare_fp8_weight(const Tensor& t, bool grouped, bool& handle
         // one E8M0 scale per 32x32 tile. Leave shapes it cannot take to the host.
         if (k % 32 || !mollm_cuda::fp8_block32_scratch(k, 1)) return true;
         const size_t code_bytes = size_t(n) * k, scale_bytes = size_t((n + 31) / 32) * (k / 32);
+        const bool attention_shape = grouped ? (n == 8192 && k == 4096)
+            : ((n == 32768 && k == 1280) || (n == 5120 && k == 8192));
+        if (attention_shape && impl_->options.v41_pack_attention_fp8) {
+            if (impl_->policy.prefer_fp8_exponent_planes) {
+                const PackedAttentionFp8Planes planes(t.ptr<uint8_t>(), n, k);
+                const size_t tags = planes.codes.size() * sizeof(uint32_t);
+                const size_t offsets = tags + planes.tags.size();
+                const size_t corrections = offsets + planes.offsets.size() * sizeof(uint32_t);
+                const size_t packed_bytes = corrections + planes.corrections.size() * sizeof(uint32_t);
+                if (packed_bytes < code_bytes) {
+                    void* allocation = nullptr;
+                    if (!mollm_cuda::malloc_device(&allocation, packed_bytes + scale_bytes, "FP8 exponent planes"))
+                        return false;
+                    auto* device = static_cast<uint8_t*>(allocation);
+                    const auto upload = [&](size_t offset, const void* src, size_t bytes) {
+                        return mollm_cuda::copy_memory(device + offset, src, bytes,
+                            cudaMemcpyHostToDevice, "FP8 exponent plane upload");
+                    };
+                    if (!upload(0, planes.codes.data(), tags) ||
+                        !upload(tags, planes.tags.data(), offsets - tags) ||
+                        !upload(offsets, planes.offsets.data(), corrections - offsets) ||
+                        !upload(corrections, planes.corrections.data(), packed_bytes - corrections) ||
+                        !upload(packed_bytes, t.e8m0_scales, scale_bytes)) {
+                        cudaFree(allocation);
+                        return false;
+                    }
+                    impl_->device_allocations.push_back(allocation);
+                    Impl::Fp8Weight weight{t.e8m0_scales, n, k, grouped, false, device, packed_bytes, scale_bytes};
+                    weight.block32 = true;
+                    weight.fp8_exponent_planes = true;
+                    weight.compact_fp8_directory_offset = tags;
+                    weight.compact_fp8_exceptions_offset = offsets;
+                    impl_->fp8_weights.emplace(t.data, weight);
+                    impl_->fp8_q8_bytes += packed_bytes + scale_bytes;
+                    ++impl_->fp8_attention_packed_weights;
+                    impl_->fp8_attention_packed_saved += code_bytes - packed_bytes;
+                    handled = true;
+                    return true;
+                }
+            }
+            const PackedAttentionFp8 packed(t.ptr<uint8_t>(), code_bytes);
+            const size_t sidecar = packed.codes_and_directory.size() * sizeof(uint32_t);
+            const size_t exceptions = packed.exceptions.size() * sizeof(uint32_t);
+            const size_t packed_bytes = sidecar + exceptions;
+            if (packed_bytes < code_bytes) {
+                void* allocation = nullptr;
+                if (!mollm_cuda::malloc_device(&allocation, packed_bytes + scale_bytes, "packed FP8 block-32 weight"))
+                    return false;
+                auto* device = static_cast<uint8_t*>(allocation);
+                if (!mollm_cuda::copy_memory(device, packed.codes_and_directory.data(), sidecar,
+                                             cudaMemcpyHostToDevice, "packed FP8 codes and directory") ||
+                    (exceptions && !mollm_cuda::copy_memory(device + sidecar, packed.exceptions.data(), exceptions,
+                                                            cudaMemcpyHostToDevice, "packed FP8 exception masks")) ||
+                    !mollm_cuda::copy_memory(device + packed_bytes, t.e8m0_scales, scale_bytes,
+                                             cudaMemcpyHostToDevice, "packed FP8 block scales")) {
+                    cudaFree(device);
+                    return false;
+                }
+                impl_->device_allocations.push_back(device);
+                Impl::Fp8Weight weight{t.e8m0_scales, n, k, grouped, false, device, packed_bytes, scale_bytes};
+                weight.block32 = true;
+                weight.compact_fp8_directory_offset = packed.directory_offset;
+                weight.compact_fp8_exceptions_offset = sidecar;
+                impl_->fp8_weights.emplace(t.data, weight);
+                impl_->fp8_q8_bytes += packed_bytes + scale_bytes;
+                ++impl_->fp8_attention_packed_weights;
+                impl_->fp8_attention_packed_saved += code_bytes - packed_bytes;
+                handled = true;
+                return true;
+            }
+        }
         void* allocation = nullptr;
         if (!mollm_cuda::malloc_device(&allocation, code_bytes + scale_bytes, "cudaMalloc FP8 block-32 weight"))
             return false;
@@ -137,14 +299,11 @@ bool CudaBackend::Impl::stage_fp8(const Fp8Weight& w, Tensor& host, std::vector<
 
 bool CudaBackend::read_decode_scalars(const Tensor& position, const Tensor& length, int& pos,
                                       int& valid) {
-    auto read = [&](const Tensor& t, const Impl::UploadedInt& input, int& value) {
-        if (input.tensor == &t && input.buffer == t.device.buffer && !t.device.offset) {
-            value = input.value;
-            return true;
-        }
-        return copy_to_host(t, &value, sizeof(value));
+    auto read = [&](const Tensor& tensor, int32_t& value) {
+        return impl_->read_uploaded_int(tensor, value) ||
+               copy_to_host(tensor, &value, sizeof(value));
     };
-    return read(position, impl_->decode_position, pos) && read(length, impl_->decode_length, valid);
+    return read(position, pos) && read(length, valid);
 }
 
 bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vector<const Tensor*>& inputs,
@@ -196,13 +355,22 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
     rope.factor = f32(3, 16.f);
     rope.beta_fast = f32(4, 32.f);
     rope.beta_slow = f32(5, 1.f);
-    if (!impl_->reserve(impl_->activation, impl_->activation_bytes,
-                        size_t(max_keys + 1) * sizeof(int) + score_elements * sizeof(float))) {
+    const size_t scratch_bytes = size_t(max_keys + 1) * sizeof(int) + score_elements * sizeof(float);
+    // With a full window, gathering once reduces the repeated reads by the heads.
+    const bool pack_kv = full_kv && rows == 1 && pos >= window && max_keys <= 4096 &&
+        impl_->reserve(impl_->activation, impl_->activation_bytes,
+                       scratch_bytes + sizeof(unsigned) + size_t(max_keys) * dim * sizeof(uint16_t));
+    if (!pack_kv && !impl_->reserve(impl_->activation, impl_->activation_bytes, scratch_bytes)) {
         impl_->failed = true;
         return true;
     }
     auto* keys = static_cast<int*>(impl_->activation);
     float* scores = score_elements ? reinterpret_cast<float*>(keys + max_keys + 1) : nullptr;
+    mollm_cuda::SparsePackedKvWorkspace packed;
+    if (pack_kv) {
+        packed.inexact = reinterpret_cast<unsigned*>(static_cast<uint8_t*>(impl_->activation) + scratch_bytes);
+        packed.values = reinterpret_cast<uint16_t*>(packed.inexact + 1);
+    }
     const size_t width = size_t(heads) * dim;
     float* result = device_pointer<float>(*output);
     cudaError_t err = cudaSuccess;
@@ -224,9 +392,10 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
             device_pointer_const<float>(*inputs[2]), device_pointer<float>(*inputs[3]),
             ratio ? device_pointer_const<float>(*cache) : nullptr,
             selected ? device_pointer_const<int32_t>(*indices) + size_t(row) * selected : nullptr,
-            keys, result + row * width, nullptr, scores);
+            keys, result + row * width, nullptr, scores, packed);
     }
     if (!mollm_cuda::report_cuda(err, "DSV4 sparse decode")) impl_->failed = true;
+    else if (full_kv && impl_->bf16_output_request == output) impl_->bf16_output_done = true;
     return true;
 }
 
@@ -254,8 +423,59 @@ bool CudaBackend::try_engram_inject(const GraphNode& node,
     return true;
 }
 
+bool CudaBackend::supports_hc_pre_norm_fusion() const {
+    return impl_->reference_arithmetic && impl_->policy.fuse_hc_pre_norm;
+}
+
+bool CudaBackend::dispatch_hc_pre_norm(const GraphNode& pre, const GraphNode& norm,
+    const std::vector<const Tensor*>& inputs, const Tensor& weight, Tensor& packed, Tensor& output) {
+    constexpr int hidden = 5120;
+    if (!supports_hc_pre_norm_fusion() || pre.op_type != OpType::HC_PRE ||
+        norm.op_type != OpType::RMS_NORM || graph_params::get_i32(pre.params, 0, 0) != hidden ||
+        !graph_params::get_i32(pre.params, 3, 0) ||
+        !matrix(&weight, Precision::FP32, hidden, 1) || !matrix(&output, Precision::FP32, hidden, 1) ||
+        output.device.buffer == packed.device.buffer || output.device.buffer == weight.device.buffer)
+        return false;
+    mollm_cuda::HcBranchNorm branch{device_pointer_const<float>(weight), device_pointer<float>(output),
+                                    graph_params::get_f32(norm.params, 0, 1e-6f)};
+    if (impl_->v41_decode_graph()) {
+        update_decode_segment_scope(pre);
+        uint32_t epsilon_bits = 0;
+        std::memcpy(&epsilon_bits, &branch.epsilon, sizeof(epsilon_bits));
+        if (try_decode_segment(pre, inputs, &packed, nullptr,
+                               Impl::hc_pre_norm_segment_tag ^ epsilon_bits, branch.weight, branch.output))
+            return true;
+    }
+    if (!try_hc_decode(pre, inputs, &packed, &branch)) {
+        if (impl_->segment_mode == Impl::SegmentMode::CAPTURE &&
+            impl_->active_segment->records.back().node == &pre) {
+            impl_->active_segment->records.pop_back();
+            --impl_->segment_cursor;
+            finish_decode_segment();
+        }
+        return false;
+    }
+    if (impl_->segment_mode == Impl::SegmentMode::CAPTURE) {
+        auto& record = impl_->active_segment->records.back();
+        record.dispatch_kind = Impl::SegmentDispatch::HcPreNorm;
+        record.branch_norm = &norm;
+        record.branch_weight = &weight;
+        record.branch_output = &output;
+    }
+    if (!branch.done && !impl_->failed) {
+        mollm_cuda::launch_rms_norm(device_pointer_const<float>(packed), branch.weight,
+            branch.output, hidden, 1, branch.epsilon, hidden, true, true);
+        if (!mollm_cuda::report_cuda(cudaGetLastError(), "HC branch RMSNorm")) impl_->failed = true;
+    }
+    if (!impl_->failed) {
+        ++impl_->native_ops[static_cast<uint32_t>(OpType::HC_PRE)];
+        ++impl_->native_ops[static_cast<uint32_t>(OpType::RMS_NORM)];
+    }
+    return true;
+}
+
 bool CudaBackend::try_hc_decode(const GraphNode& node, const std::vector<const Tensor*>& in,
-                                Tensor* out) {
+                                Tensor* out, mollm_cuda::HcBranchNorm* branch_norm) {
     constexpr Precision fp = Precision::FP32;
     const bool pre = node.op_type == OpType::HC_PRE;
     const bool head = node.op_type == OpType::HC_HEAD;
@@ -264,7 +484,8 @@ bool CudaBackend::try_hc_decode(const GraphNode& node, const std::vector<const T
     const int h = graph_params::get_i32(node.params, 0, 0);
     const bool has_previous = pre && carry && in.size() == 5;
     const size_t expected_inputs = collapse ? 2 : (pre || head ? 4 + has_previous : 3);
-    if (impl_->segment_mode != Impl::SegmentMode::NONE || !out || out->shape[1] < 1 ||
+    if ((impl_->segment_mode != Impl::SegmentMode::NONE && !impl_->v41_decode_graph()) ||
+        !out || out->shape[1] < 1 ||
         out->shape[1] > 65535 || graph_params::get_i32(node.params, 1, 4) != 4 ||
         h <= 0 || h > INT_MAX / 4 || in.size() != expected_inputs)
         return false;
@@ -297,13 +518,15 @@ bool CudaBackend::try_hc_decode(const GraphNode& node, const std::vector<const T
                                                    norm_eps, hc_eps, scratch, y, nullptr, tokens)
                       : mollm_cuda::launch_hc_pre4(ptr(0), ptr(1), ptr(2), ptr(3), h, iters,
                                                   norm_eps, hc_eps, scratch, y, nullptr, tokens,
-                                                  carry, has_previous ? ptr(4) : nullptr);
+                                                  carry, has_previous ? ptr(4) : nullptr, branch_norm);
     } else {
         if (!matrix(in[0], fp, h, tokens) || !matrix(in[1], fp, 4 * h, tokens) ||
             !matrix(in[2], fp, packed, tokens)) return false;
         status = mollm_cuda::launch_hc_post4(ptr(0), ptr(1), ptr(2), h, y, nullptr, tokens, carry);
     }
     if (!mollm_cuda::report_cuda(status, "HC decode")) impl_->failed = true;
+    else if (node.op_type != OpType::HC_PRE && impl_->bf16_output_request == out)
+        impl_->bf16_output_done = true;
     return true;
 }
 
@@ -358,6 +581,104 @@ bool CudaBackend::try_compressor_decode(const GraphNode& node, const std::vector
             device_pointer<float>(*out), nullptr, p.position / ratio - pos / ratio);
     }
     if (!mollm_cuda::report_cuda(status, "compressor decode")) impl_->failed = true;
+    return true;
+}
+
+bool CudaBackend::try_v41_compressor_decode(const GraphNode& node,
+                                           const std::vector<const Tensor*>& in, Tensor* out) {
+    if (impl_->segment_mode != Impl::SegmentMode::NONE || mollm_tensor_core::reference_arithmetic() ||
+        in.size() < 7 || token_rows(out) != 1 || !scalar(in[5]) || !scalar(in[6]))
+        return false;
+    const int ratio = graph_params::get_i32(node.params, 0, 0);
+    const float epsilon = graph_params::get_f32(node.params, 4, 1e-20f);
+    const auto rope = v41_rope(node.params);
+    if ((out->shape[0] != 128 && out->shape[0] != 512) || (ratio != 1 && ratio != 2) ||
+        rope.rope_dim < 0 || rope.rope_dim > 64 || rope.rope_dim % 2 ||
+        !(rope.theta > 0) || !(rope.factor > 0) || !(epsilon > 0))
+        return false;
+    const int width = static_cast<int>(out->shape[0]);
+    constexpr auto fp = Precision::FP32;
+    if (!matrix(out, fp, width, 1) || !matrix(in[0], fp, width, 1) ||
+        !matrix(in[2], fp, width, 1) || !in[4] || in[4]->shape[1] < 1 ||
+        !matrix(in[4], fp, width, in[4]->shape[1]) ||
+        (ratio == 2 && (!matrix(in[1], fp, width, 1) || !matrix(in[3], fp, width, 2))))
+        return false;
+    int32_t position, tokens;
+    if (!impl_->read_uploaded_int(*in[5], position) || !impl_->read_uploaded_int(*in[6], tokens) ||
+        position < 0 || position == INT_MAX || tokens != 1 || position / ratio >= in[4]->shape[1])
+        return false;
+    mollm_cuda::V41CompressorDecode p{width, position, ratio, rope.rope_dim, epsilon, {}, {}};
+    if ((position + 1) % ratio == 0)
+        dsv4_rope_angles(position + 1 - ratio, rope, p.cosine, p.sine);
+    if (!mollm_cuda::report_cuda(mollm_cuda::launch_v41_compressor_decode(p,
+            device_pointer_const<float>(*in[0]), ratio == 2 ? device_pointer_const<float>(*in[1]) : nullptr,
+            device_pointer_const<float>(*in[2]), ratio == 2 ? device_pointer<float>(*in[3]) : nullptr,
+            device_pointer<float>(*in[4]), device_pointer<float>(*out), cudaStreamPerThread),
+            "V4.1 KV compressor decode"))
+        impl_->failed = true;
+    return true;
+}
+
+bool CudaBackend::try_v41_index_decode(const GraphNode& node,
+                                      const std::vector<const Tensor*>& in, Tensor* out) {
+    using namespace mollm_cuda;
+    if (impl_->segment_mode != Impl::SegmentMode::NONE || in.size() < 7 ||
+        token_rows(out) != 1 || !scalar(in[5]) || !scalar(in[6]))
+        return false;
+    const auto ip = [&](int i, int fallback = 0) {
+        return graph_params::get_i32(node.params, i, fallback);
+    };
+    const auto rope = v41_rope(node.params);
+    const int ratio = ip(0), rotary = rope.rope_dim, heads = ip(5), width = ip(6);
+    const int mode = ip(4), block_size = ip(7), keep_blocks = ip(8);
+    const bool owns_keys = ip(3) != 0;
+    constexpr auto F = Precision::FP32;
+    if ((ratio != 1 && ratio != 2) || (heads != 32 && heads != 64) ||
+        width != v41_index_width || rotary < 0 || rotary > 64 || rotary % 2 ||
+        mode < -1 || mode > 1 || (mode == 1 && (block_size <= 0 || keep_blocks <= 0)) ||
+        out->shape[0] < 1 || out->shape[0] > v41_index_max_visible ||
+        !matrix(out, Precision::INT32, out->shape[0], 1) ||
+        !matrix(in[0], F, heads * width, 1) || !matrix(in[1], F, heads, 1) ||
+        (owns_keys && !matrix(in[2], F, width, 1)) ||
+        !in[3] || in[3]->shape[1] < 1 || !matrix(in[3], F, width, in[3]->shape[1]) ||
+        (mode && (!in[4] || in[4]->shape[0] > INT_MAX - 128 || in[4]->shape[1] < 1 ||
+                  !matrix(in[4], Precision::RAW_U8, in[4]->shape[0], in[4]->shape[1]))))
+        return false;
+    int32_t position, tokens;
+    if (!impl_->read_uploaded_int(*in[5], position) || !impl_->read_uploaded_int(*in[6], tokens) ||
+        position < 0 || position == INT_MAX || tokens != 1)
+        return false;
+    const int visible = (position + 1) / ratio;
+    if (visible > v41_index_max_visible || visible > in[3]->shape[1] ||
+        (mode && in[4]->shape[0] < visible))
+        return false;
+    if (!(rope.theta > 0) || !(rope.factor > 0))
+        return false;
+    V41IndexDecode p{};
+    p.heads = heads;
+    p.visible = visible;
+    p.rotary = rotary;
+    p.top_k = static_cast<int>(out->shape[0]);
+    p.candidate_mode = mode;
+    // Packages can reserve multiple mask rows even for single-token decode.
+    // This launch consumes or replaces only row zero.
+    p.candidate_width = mode ? static_cast<int>(in[4]->shape[0]) : 0;
+    p.block_size = block_size;
+    p.keep_blocks = keep_blocks;
+    p.head_scale = (1.f / std::sqrt(float(heads))) * (1.f / std::sqrt(float(width)));
+    const bool append = owns_keys && (position + 1) % ratio == 0;
+    if (visible)
+        dsv4_rope_angles(position, rope, p.query_cos, p.query_sin);
+    if (append)
+        dsv4_rope_angles(position + 1 - ratio, rope, p.key_cos, p.key_sin);
+    if (!impl_->reserve(impl_->activation, impl_->activation_bytes,
+                        size_t(heads * width + visible) * sizeof(float)) ||
+        !report_cuda(launch_v41_index_decode(p, device_pointer_const<float>(*in[0]),
+            device_pointer_const<float>(*in[1]), append ? device_pointer_const<float>(*in[2]) : nullptr,
+            device_pointer<float>(*in[3]), mode ? device_pointer<uint8_t>(*in[4]) : nullptr,
+            device_pointer<int32_t>(*out), static_cast<float*>(impl_->activation), cudaStreamPerThread),
+            "V4.1 index decode"))
+        impl_->failed = true;
     return true;
 }
 
@@ -453,7 +774,7 @@ bool CudaBackend::try_indexer_decode(const GraphNode& node, const std::vector<co
 // Both projection layouts are immutable backend-owned device allocations.
 bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
                                             const std::vector<const Tensor*>& inputs, Tensor* output) {
-    if (impl_->segment_mode != Impl::SegmentMode::NONE ||
+    if ((impl_->segment_mode != Impl::SegmentMode::NONE && !impl_->v41_decode_graph()) ||
         g_mollm_force_fp32_acc || inputs.size() != 2 || !inputs[0] || !inputs[1] || !output)
         return false;
 
@@ -485,9 +806,37 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
             impl_->failed = true;
             return true;
         }
-        status = mollm_cuda::launch_fp8_block32_projection(
-            x, {prepared->data, prepared->scales()}, y, rows, inner, impl_->activation, cudaStreamPerThread,
-            int(tokens), groups);
+        if (prepared->fp8_exponent_planes) {
+            const auto* data = prepared->data;
+            const auto* offsets = data + prepared->compact_fp8_exceptions_offset;
+            const auto* corrections = offsets + size_t(rows) * ((inner / 32 + 31) / 32) * sizeof(uint32_t);
+            const mollm_cuda::Fp8ExponentPlaneMatrix packed{
+                reinterpret_cast<const uint32_t*>(data),
+                data + prepared->compact_fp8_directory_offset,
+                reinterpret_cast<const uint32_t*>(offsets),
+                reinterpret_cast<const uint32_t*>(corrections),
+                prepared->scales()};
+            status = mollm_cuda::launch_fp8_exponent_plane_projection(
+                x, packed, y, rows, inner, impl_->activation, cudaStreamPerThread,
+                int(tokens), groups, impl_->bf16_output_request == output);
+        } else if (prepared->compact_fp8()) {
+            const auto* data = prepared->data;
+            const mollm_cuda::PackedFp8Block32Matrix packed{
+                reinterpret_cast<const uint32_t*>(data),
+                reinterpret_cast<const uint32_t*>(data + prepared->compact_fp8_directory_offset),
+                reinterpret_cast<const uint32_t*>(data + prepared->compact_fp8_exceptions_offset),
+                prepared->scales()};
+            status = mollm_cuda::launch_packed_fp8_block32_projection(
+                x, packed, y, rows, inner, impl_->activation, cudaStreamPerThread,
+                int(tokens), groups, impl_->bf16_output_request == output);
+        } else {
+            status = mollm_cuda::launch_fp8_block32_projection(
+                x, {prepared->data, prepared->scales()}, y, rows, inner, impl_->activation, cudaStreamPerThread,
+                int(tokens), groups, impl_->bf16_output_request == output,
+                impl_->policy.tune_fp8_block32_decode);
+        }
+        if (status == cudaSuccess && impl_->bf16_output_request == output)
+            impl_->bf16_output_done = true;
     } else if (grouped) {
         const int rank = rows / groups;
         const bool half = prepared->host_half;

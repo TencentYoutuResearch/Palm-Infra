@@ -3,17 +3,46 @@
 #include <math_constants.h>
 #include <cmath>
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include "kernels/cpu/models/deepseek_v4_attention.h"
 #include <cuda_fp16.h>
 #include "kernels/cuda/bf16.cuh"
 #include "kernels/cuda/fp8.cuh"
+#include "kernels/cuda/rms_norm_reference.cuh"
+#include "kernels/cuda/moe_reduce.cuh"
 
 namespace mollm_cuda {
 namespace {
-__global__ void hc_projections(const float* x, const float* weights, int k, float* scratch) {
+template<bool Carry>
+__device__ float hc_reduce_value(const float* x, const float* pre, int h, int i) {
+    if (!pre) return detail::round_bf16(x[i]);
+    float sum = 0;
+    for (int stream = 0; stream < 4; ++stream) {
+        const float value = x[size_t(stream) * h + i];
+        // V4.1 multiplies the streams first, then reduces them.
+        sum = Carry ? __fadd_rn(sum, __fmul_rn(value, pre[stream])) : fmaf(value, pre[stream], sum);
+    }
+    return detail::round_bf16(sum);
+}
+
+template<bool ReduceCarry = false>
+__global__ void hc_projections(const float* x, const float* weights, int k, float* scratch,
+                               const float* previous_pre = nullptr, float* reduced = nullptr) {
     x += size_t(blockIdx.z) * k;
     scratch += size_t(blockIdx.z) * hc_pre_scratch_floats;
-    const float* w = blockIdx.x + 1 == gridDim.x ? x : weights + size_t(blockIdx.x) * k;
+    constexpr int pre_projections = 25;
+    const int projections = ReduceCarry ? pre_projections : gridDim.x;
+    if constexpr (ReduceCarry) {
+        if (blockIdx.x >= pre_projections) {
+            const int block = (blockIdx.x - pre_projections) * gridDim.y + blockIdx.y;
+            const int i = block * blockDim.x + threadIdx.x;
+            const int h = k / 4;
+            if (i < h) reduced[i] = hc_reduce_value<true>(x, previous_pre, h, i);
+            return;
+        }
+    }
+    const float* w = blockIdx.x + 1 == projections ? x : weights + size_t(blockIdx.x) * k;
     float s = 0;
     for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < k; j += gridDim.y * blockDim.x)
         s = fmaf(x[j], w[j], s);
@@ -22,8 +51,18 @@ __global__ void hc_projections(const float* x, const float* weights, int k, floa
     if (!threadIdx.x) scratch[blockIdx.y * 25 + blockIdx.x] = s;
 }
 
+template<bool Normalize = false>
 __global__ void hc_coefficients(float* mix, const float* scale, const float* base, float* post, int wide,
-                                int iters, float rms_eps, float eps, int parts, bool carry_pre_mix) {
+                                int iters, float rms_eps, float eps, int parts, bool carry_pre_mix,
+                                const float* norm_weight = nullptr, float* norm_output = nullptr,
+                                float norm_epsilon = 0.f) {
+    if constexpr (Normalize) {
+        if (blockIdx.x == 1) {
+            detail::rms_norm_reference_row(post - wide / 4, norm_weight, norm_output,
+                                           wide / 4, norm_epsilon, true);
+            return;
+        }
+    }
     mix += size_t(blockIdx.x) * hc_pre_scratch_floats;
     post += size_t(blockIdx.x) * (wide / 4 + 20 + (carry_pre_mix ? 4 : 0));
     if (threadIdx.x < 25) {
@@ -80,25 +119,24 @@ __global__ void hc_reduce4(const float* x, const float* pre, int h, float* out, 
     out += size_t(blockIdx.y) * output_stride;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= h) return;
-    if (!pre) {
-        out[i] = detail::round_bf16(x[i]);
-        return;
-    }
-    pre += size_t(blockIdx.y) * coefficient_stride;
-    float sum = 0;
-    for (int s = 0; s < 4; ++s) {
-        const float value = x[size_t(s) * h + i];
-        // V4.1's reference multiplies the streams first, then reduces them.
-        sum = carry_pre_mix ? __fadd_rn(sum, __fmul_rn(value, pre[s]))
-                            : fmaf(value, pre[s], sum);
-    }
-    out[i] = detail::round_bf16(sum);
+    if (pre) pre += size_t(blockIdx.y) * coefficient_stride;
+    out[i] = carry_pre_mix ? hc_reduce_value<true>(x, pre, h, i)
+                          : hc_reduce_value<false>(x, pre, h, i);
 }
+template<bool CombineMoe = false>
 __global__ void hc_post4(const float* branch, const float* residual, const float* post, int h,
-                         float* out, bool carry_pre_mix) {
+                         float* out, bool carry_pre_mix, const float* routed = nullptr,
+                         const float* shared = nullptr, int top_k = 0, float* branch_output = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= h) return;
-    branch += size_t(blockIdx.y) * h;
+    float mixed;
+    if constexpr (CombineMoe) {
+        const float sum = detail::moe_routed_sum(routed, i, h, top_k);
+        mixed = detail::round_bf16(__fadd_rn(sum, shared[i]));
+        branch_output[i] = mixed;
+    } else {
+        mixed = branch[size_t(blockIdx.y) * h + i];
+    }
     residual += size_t(blockIdx.y) * 4 * h;
     post += size_t(blockIdx.y) * (h + 20 + (carry_pre_mix ? 4 : 0));
     out += size_t(blockIdx.y) * 4 * h;
@@ -112,8 +150,8 @@ __global__ void hc_post4(const float* branch, const float* residual, const float
             sum = carry_pre_mix ? __fadd_rn(sum, __fmul_rn(r[j], coefficient))
                                 : fmaf(r[j], coefficient, sum);
         }
-        const float combined = carry_pre_mix ? __fadd_rn(__fmul_rn(branch[i], post[s]), sum)
-                                             : fmaf(branch[i], post[s], sum);
+        const float combined = carry_pre_mix ? __fadd_rn(__fmul_rn(mixed, post[s]), sum)
+                                             : fmaf(mixed, post[s], sum);
         out[size_t(s) * h + i] = detail::round_bf16(combined);
     }
 }
@@ -148,6 +186,50 @@ __device__ float mx4_round(float v) {
         }
     }
     return copysignf(magnitude[nearest], v);
+}
+
+__global__ void v41_compressor_token(V41CompressorDecode p, const float* projected,
+    const float* gates, const float* norm, float* partial, float* cache, float* latent) {
+    __shared__ float values[512];
+    __shared__ float inverse;
+    const int d = threadIdx.x;
+    float value = projected[d];
+    if (p.ratio == 2) {
+        if (!(p.position & 1)) {
+            partial[d] = value;
+            partial[p.width + d] = gates[d];
+            latent[d] = 0.f;
+            return;
+        }
+        const float a = partial[p.width + d], b = gates[d];
+        const float maximum = a < b ? b : a;
+        const float first = expf(a - maximum), second = expf(b - maximum);
+        const float sum = first + second;
+        value = __fadd_rn(__fmul_rn(partial[d], __fdiv_rn(first, sum)),
+                          __fmul_rn(value, __fdiv_rn(second, sum)));
+    }
+    values[d] = detail::round_bf16(value);
+    __syncthreads();
+    if (!d) {
+        // Match the default CPU path's double accumulation and FP32 mean.
+        double squares = 0.0;
+        for (int i = 0; i < p.width; ++i)
+            squares = __fma_rn(double(values[i]), double(values[i]), squares);
+        const float mean = static_cast<float>(squares / double(p.width));
+        inverse = __fdiv_rn(1.f, __fsqrt_rn(mean + p.epsilon));
+    }
+    __syncthreads();
+    const float normalized = detail::round_bf16(values[d] * inverse * norm[d]);
+    latent[d] = values[d] = normalized;
+    __syncthreads();
+    const float rotated = detail::round_bf16(detail::rotate_pair(values, p.width, d,
+        p.rotary, p.cosine, p.sine));
+    float maximum = fabsf(rotated);
+    for (int offset = 8; offset; offset /= 2)
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset, 16));
+    const float scale = detail::round_e4m3(__fdiv_rn(fmaxf(maximum, 6.f * 0x1p-9f), 6.f));
+    cache[size_t(p.position / p.ratio) * p.width + d] =
+        detail::round_bf16(mx4_round(__fdiv_rn(rotated, scale)) * scale);
 }
 
 // Each block owns a full power-of-two head, one element per lane.
@@ -262,6 +344,126 @@ __global__ void index_scores(const float* q, const float* keys, const float* wei
             sum += partial[h];
         scores[blockIdx.x] = detail::round_bf16(sum);
     }
+}
+
+__global__ void v41_index_prepare(V41IndexDecode p, const float* query, const float* new_key,
+                                  float* cache, float* rotated) {
+    constexpr int width = v41_index_width;
+    __shared__ float values[width];
+    const int d = threadIdx.x;
+    const int head = blockIdx.x;
+    const bool key = head == p.heads;
+    values[d] = key ? new_key[d] : detail::round_bf16(query[size_t(head) * width + d]);
+    __syncthreads();
+    const float v = detail::round_bf16(detail::rotate_pair(values, width, d, p.rotary,
+        key ? p.key_cos : p.query_cos, key ? p.key_sin : p.query_sin));
+    const float maximum = detail::warp_max(fabsf(v));
+    const float scale = exp2f(ceilf(log2f(__fdiv_rn(fmaxf(maximum, 6.f * 0x1p-126f), 6.f))));
+    const float value = detail::round_bf16(mx4_round(__fdiv_rn(v, scale)) * scale);
+    if (key)
+        cache[size_t(p.visible - 1) * width + d] = value;
+    else
+        rotated[size_t(d) * p.heads + head] = value;
+}
+
+__global__ void v41_index_scores_exact(V41IndexDecode p, const float* query,
+    const float* cache, const float* weights, float* scores) {
+    constexpr int width = v41_index_width;
+    __shared__ float partial[64];
+    const int head = threadIdx.x;
+    const float* key = cache + size_t(blockIdx.x) * width;
+    float dot = 0.f;
+    // The CPU path accumulates independently rounded products in column
+    // order. Parallelize keys and heads without changing that reduction.
+    for (int d = 0; d < width; ++d)
+        dot = __fadd_rn(dot, __fmul_rn(query[size_t(d) * p.heads + head], key[d]));
+    const float rounded = detail::round_bf16(dot);
+    const float weight = detail::round_bf16(detail::round_bf16(weights[head]) * p.head_scale);
+    partial[head] = detail::round_bf16((rounded < 0.f ? 0.f : rounded) * weight);
+    __syncthreads();
+    if (!head) {
+        float sum = 0.f;
+        for (int h = 0; h < p.heads; ++h) sum += partial[h];
+        scores[blockIdx.x] = detail::round_bf16(sum);
+    }
+}
+
+constexpr int v41_index_threads = 128;
+constexpr int v41_index_items = v41_index_max_visible / v41_index_threads;
+using V41IndexSort = cub::BlockRadixSort<float, v41_index_threads, v41_index_items, int>;
+using V41IndexScan = cub::BlockScan<int, v41_index_threads>;
+
+__global__ void v41_index_candidate_mask(V41IndexDecode p, const float* scores, uint8_t* mask) {
+    __shared__ V41IndexSort::TempStorage scratch;
+    __shared__ uint8_t selected[v41_index_max_visible];
+    const int lane = threadIdx.x;
+    const int blocks = p.visible ? 1 + (p.visible - 1) / p.block_size : 0;
+    float maxima[v41_index_items];
+    int ids[v41_index_items];
+    for (int i = 0; i < v41_index_items; ++i) {
+        const int id = lane * v41_index_items + i;
+        float maximum = -CUDART_INF_F;
+        if (id < blocks) {
+            const int begin = id * p.block_size;
+            for (int j = begin; j < begin + min(p.block_size, p.visible - begin); ++j)
+                maximum = fmaxf(maximum, scores[j]);
+            if (id == blocks - 1) maximum = CUDART_INF_F;
+            selected[id] = maximum != -CUDART_INF_F && blocks <= p.keep_blocks;
+        }
+        maxima[i] = maximum;
+        ids[i] = id;
+    }
+    __syncthreads();
+    if (blocks > p.keep_blocks) {
+        V41IndexSort(scratch).SortDescending(maxima, ids);
+        for (int i = 0; i < v41_index_items; ++i)
+            if (lane * v41_index_items + i < p.keep_blocks && maxima[i] != -CUDART_INF_F)
+                selected[ids[i]] = 1;
+        __syncthreads();
+    }
+    for (int i = lane; i < p.candidate_width; i += v41_index_threads)
+        mask[i] = i < p.visible ? selected[i / p.block_size] : 0;
+}
+
+__global__ void v41_index_select(V41IndexDecode p, const float* scores, const uint8_t* mask,
+                                 int32_t* indices) {
+    __shared__ union {
+        V41IndexSort::TempStorage sort;
+        V41IndexScan::TempStorage scan;
+    } scratch;
+    __shared__ uint8_t selected[v41_index_max_visible];
+    const int lane = threadIdx.x;
+    if (p.visible > p.top_k) {
+        float values[v41_index_items];
+        int ids[v41_index_items];
+        for (int i = 0; i < v41_index_items; ++i) {
+            const int id = lane * v41_index_items + i;
+            const float score = id < p.visible ? scores[id] : -CUDART_INF_F;
+            const bool eligible = isfinite(score) && (!mask || mask[id]);
+            values[i] = eligible ? (score == 0.f ? 0.f : score) : -CUDART_INF_F;
+            ids[i] = id;
+            selected[id] = 0;
+        }
+        __syncthreads();
+        V41IndexSort(scratch.sort).SortDescending(values, ids);
+        for (int i = 0; i < v41_index_items; ++i)
+            if (lane * v41_index_items + i < p.top_k && values[i] != -CUDART_INF_F)
+                selected[ids[i]] = 1;
+        __syncthreads();
+    }
+    int written = 0;
+    for (int start = 0; start < p.visible; start += v41_index_threads) {
+        const int id = start + lane;
+        const int keep = id < p.visible && (p.visible > p.top_k ? selected[id] != 0
+                         : isfinite(scores[id]) && (!mask || mask[id]));
+        int offset, count;
+        V41IndexScan(scratch.scan).ExclusiveSum(keep, offset, count);
+        if (keep) indices[written + offset] = id;
+        written += count;
+        __syncthreads();
+    }
+    for (int slot = written + lane; slot < p.top_k; slot += v41_index_threads)
+        indices[slot] = -1;
 }
 __global__ void init_index_ids(int* ids, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -390,23 +592,53 @@ cudaError_t launch_engram_inject(const float* residual, const float* projection,
 
 cudaError_t launch_hc_pre4(const float* x, const float* w, const float* scale, const float* bias, int h,
                            int iters, float re, float se, float* scratch, float* out,
-                           cudaStream_t stream, int tokens, bool carry_pre_mix, const float* previous) {
+                           cudaStream_t stream, int tokens, bool carry_pre_mix, const float* previous,
+                           HcBranchNorm* branch_norm) {
     const int parts = h >= 1024 ? hc_partitions : 1;
-    hc_projections<<<dim3(25, parts, tokens), 256, 0, stream>>>(x, w, 4 * h, scratch);
-    hc_coefficients<<<tokens, 32, 0, stream>>>(scratch, scale, bias, out + h, 4 * h,
-                                               iters, re, se, parts, carry_pre_mix);
     const int packed_stride = h + 20 + (carry_pre_mix ? 4 : 0);
     const float* coefficients = carry_pre_mix ? (previous ? previous + h + 20 : nullptr) : scratch;
     const int coefficient_stride = carry_pre_mix ? packed_stride : hc_pre_scratch_floats;
-    hc_reduce4<<<dim3(1 + (h - 1) / 128, tokens), 128, 0, stream>>>(
-        x, coefficients, h, out, packed_stride, coefficient_stride, carry_pre_mix);
+    const uintptr_t input_address = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t output_address = reinterpret_cast<uintptr_t>(out);
+    const uintptr_t previous_address = reinterpret_cast<uintptr_t>(previous);
+    const auto disjoint = [](uintptr_t a, size_t a_bytes, uintptr_t b, size_t b_bytes) {
+        return a < b ? b - a >= a_bytes : a - b >= b_bytes;
+    };
+    const size_t packed_bytes = size_t(packed_stride) * sizeof(float);
+    const bool reduce_carry = carry_pre_mix && tokens == 1 &&
+        disjoint(input_address, size_t(h) * 4 * sizeof(float), output_address, packed_bytes) &&
+        (!previous || disjoint(previous_address, packed_bytes, output_address, packed_bytes));
+    if (reduce_carry) {
+        // The current projections and the collapse using the previous mix
+        // write disjoint regions and can run in separate blocks of one grid.
+        const int extra = 1 + (h - 1) / (parts * 256);
+        hc_projections<true><<<dim3(25 + extra, parts), 256, 0, stream>>>(
+            x, w, 4 * h, scratch, coefficients, out);
+    } else {
+        hc_projections<false><<<dim3(25, parts, tokens), 256, 0, stream>>>(x, w, 4 * h, scratch);
+    }
+    const bool normalize = branch_norm && branch_norm->weight && branch_norm->output && reduce_carry && h == 5120;
+    if (branch_norm) branch_norm->done = normalize;
+    if (normalize) {
+        // Coefficients and the branch's normalized prefix write independent
+        // outputs after the previous launch materializes the reduced vector.
+        hc_coefficients<true><<<2, 512, 0, stream>>>(scratch, scale, bias, out + h, 4 * h,
+            iters, re, se, parts, carry_pre_mix, branch_norm->weight, branch_norm->output,
+            branch_norm->epsilon);
+    } else {
+        hc_coefficients<false><<<tokens, 32, 0, stream>>>(scratch, scale, bias, out + h, 4 * h,
+            iters, re, se, parts, carry_pre_mix);
+    }
+    if (!reduce_carry)
+        hc_reduce4<<<dim3(1 + (h - 1) / 128, tokens), 128, 0, stream>>>(
+            x, coefficients, h, out, packed_stride, coefficient_stride, carry_pre_mix);
     return cudaGetLastError();
 }
 cudaError_t launch_hc_head4(const float* x, const float* w, const float* scale, const float* base,
                             int h, float rms_eps, float hc_eps, float* scratch, float* out,
                             cudaStream_t stream, int tokens) {
     const int parts = h >= 1024 ? hc_partitions : 1;
-    hc_projections<<<dim3(5, parts, tokens), 256, 0, stream>>>(x, w, 4 * h, scratch);
+    hc_projections<false><<<dim3(5, parts, tokens), 256, 0, stream>>>(x, w, 4 * h, scratch);
     hc_head_coefficients<<<tokens, 32, 0, stream>>>(scratch, scale, base, 4 * h, parts, rms_eps, hc_eps);
     hc_reduce4<<<dim3(1 + (h - 1) / 128, tokens), 128, 0, stream>>>(
         x, scratch, h, out, h, hc_pre_scratch_floats, false);
@@ -414,8 +646,15 @@ cudaError_t launch_hc_head4(const float* x, const float* w, const float* scale, 
 }
 cudaError_t launch_hc_post4(const float* branch, const float* residual, const float* packed, int h,
                             float* out, cudaStream_t stream, int tokens, bool carry_pre_mix) {
-    hc_post4<<<dim3(1 + (h - 1) / 128, tokens), 128, 0, stream>>>(
+    hc_post4<false><<<dim3(1 + (h - 1) / 128, tokens), 128, 0, stream>>>(
         branch, residual, packed + h, h, out, carry_pre_mix);
+    return cudaGetLastError();
+}
+cudaError_t launch_hc_post4_moe(const float* routed, const float* shared, int top_k, float* branch,
+                                const float* residual, const float* packed, int h,
+                                float* out, cudaStream_t stream) {
+    hc_post4<true><<<1 + (h - 1) / 128, 128, 0, stream>>>(
+        nullptr, residual, packed + h, h, out, true, routed, shared, top_k, branch);
     return cudaGetLastError();
 }
 cudaError_t launch_hc_collapse4(const float* x, const float* packed, int h, float* out,
@@ -501,6 +740,48 @@ cudaError_t launch_indexer128(const CompressorDecode& p, float* query, const flo
     while (threads < available)
         threads *= 2;
     order_index<<<1, threads, 0, stream>>>(scores, available, top_k, indices);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_v41_index_decode(const V41IndexDecode& p, const float* query, const float* weights,
+    const float* new_key, float* key_cache, uint8_t* candidates, int32_t* indices,
+    float* scratch, cudaStream_t stream) {
+    if ((p.heads != 32 && p.heads != 64) || p.visible < 0 || p.visible > v41_index_max_visible ||
+        p.top_k <= 0 || p.top_k > v41_index_max_visible || p.rotary < 0 || p.rotary > 64 ||
+        p.rotary % 2 || p.candidate_mode < -1 || p.candidate_mode > 1 ||
+        (p.candidate_mode && (!candidates || p.candidate_width < p.visible ||
+                             p.candidate_width > INT_MAX - v41_index_threads)) ||
+        (p.candidate_mode == 1 && (p.block_size <= 0 || p.keep_blocks <= 0)) ||
+        !query || !weights || !key_cache || !indices || !scratch || (new_key && !p.visible))
+        return cudaErrorInvalidValue;
+    float* scores = scratch + p.heads * v41_index_width;
+    if (p.visible) {
+        v41_index_prepare<<<p.heads + (new_key != nullptr), v41_index_width, 0, stream>>>(
+            p, query, new_key, key_cache, scratch);
+        auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+        v41_index_scores_exact<<<p.visible, p.heads, 0, stream>>>(p, scratch, key_cache, weights, scores);
+        status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+    }
+    if (p.candidate_mode == 1) {
+        v41_index_candidate_mask<<<1, v41_index_threads, 0, stream>>>(p, scores, candidates);
+        auto status = cudaGetLastError();
+        if (status != cudaSuccess) return status;
+    }
+    v41_index_select<<<1, v41_index_threads, 0, stream>>>(p, scores,
+        p.candidate_mode == -1 ? candidates : nullptr, indices);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_v41_compressor_decode(const V41CompressorDecode& p, const float* projected,
+    const float* gates, const float* norm, float* partial, float* cache, float* latent,
+    cudaStream_t stream) {
+    if (!projected || !norm || !cache || !latent || (p.ratio == 2 && (!gates || !partial)) ||
+        (p.ratio != 1 && p.ratio != 2) || (p.width != 128 && p.width != 512) ||
+        p.position < 0 || p.rotary < 0 || p.rotary > 64 || p.rotary % 2 || !(p.epsilon > 0))
+        return cudaErrorInvalidValue;
+    v41_compressor_token<<<1, p.width, 0, stream>>>(p, projected, gates, norm, partial, cache, latent);
     return cudaGetLastError();
 }
 

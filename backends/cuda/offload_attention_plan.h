@@ -8,11 +8,42 @@ struct OffloadAttentionPlan {
     const Graph* owner = nullptr;
     const GraphNode* tile = nullptr;
     std::vector<uint8_t> eligible;
+    bool v41 = false;
 
     bool contains(const GraphNode& node) const {
         return node.id < eligible.size() && eligible[node.id] && &owner->nodes[node.id] == &node;
     }
 };
+
+inline OffloadAttentionPlan v41_decode_plan(const Graph& graph) {
+    // Replay only the position-independent math around the sparse keys and
+    // the host-routed expert boundary.  Unknown ops split the range.
+    OffloadAttentionPlan plan{&graph, nullptr, std::vector<uint8_t>(graph.nodes.size()), true};
+    bool cross_layer_index = false;
+    for (size_t i = 0; i < graph.nodes.size(); ++i) {
+        const auto& n = graph.nodes[i];
+        if (n.id != i) return {};
+        switch (n.op_type) {
+        case OpType::TILE:
+            if (plan.tile) return {};
+            plan.tile = &n;
+            break;
+        case OpType::DSV41_INDEX:
+            cross_layer_index = true;
+            break;
+        case OpType::HC_PRE: case OpType::HC_POST: case OpType::HC_HEAD:
+        case OpType::RMS_NORM: case OpType::MATMUL: case OpType::DSV4_GROUPED_LINEAR:
+        case OpType::INPUT: case OpType::CONSTANT: case OpType::SLICE:
+        case OpType::RESHAPE: case OpType::PERMUTE:
+            plan.eligible[i] = 1;
+            break;
+        default:
+            break;
+        }
+    }
+    if (!cross_layer_index || !plan.tile) return {};
+    return plan;
+}
 
 // Follow MoE <- GR_REDUCE <- GROUP_RMS_NORM <- attention residual write.
 // Its residual input identifies the attention norm even when PLE precedes it.
