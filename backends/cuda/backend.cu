@@ -423,7 +423,7 @@ CudaBackend::CudaBackend(FusionPolicy policy) : impl_(std::make_unique<Impl>()) 
     cudaDeviceProp properties{};
     if (cudaGetDeviceProperties(&properties, 0) == cudaSuccess) {
         const bool sm121 = properties.major == 12 && properties.minor == 1;
-        if (std::strcmp(properties.name, "NVIDIA GB10") == 0 &&
+        if (std::strcmp(properties.name, "NVIDIA GB10") == 0 && !options.expert_device_memory &&
             properties.canMapHostMemory && properties.unifiedAddressing)
             impl_->expert_memory = ExpertCacheMemory::CudaMappedHost;
         impl_->policy = mollm_cuda::make_device_policy(properties.major, properties.minor);

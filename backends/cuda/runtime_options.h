@@ -66,6 +66,9 @@ struct RuntimeOptions {
     size_t prefill_gate_scale_cache_bytes = 0; // MOLLM_CUDA_PREFILL_GATE_SCALE_CACHE_MB, at most 8192.
     bool output_pool_invalid = false; // MOLLM_CUDA_OUTPUT_POOL_MB was set but is not a size.
     size_t output_pool_limit_bytes = 0; // MOLLM_CUDA_OUTPUT_POOL_MB; zero is unlimited.
+    // GB10 keeps expert cache slots in mapped host memory so NVMe reads land where the
+    // kernels read. This puts them in device memory instead, at one more copy per read.
+    bool expert_device_memory = false; // MOLLM_CUDA_EXPERT_DEVICE_MEMORY (set)
 
     // Diagnostics.
     bool profile = false;                      // MOLLM_CUDA_PROFILE (set)
@@ -155,6 +158,7 @@ inline RuntimeOptions read_runtime_options() {
             options.output_pool_limit_bytes = static_cast<size_t>(mb) * 1024 * 1024;
     }
 
+    options.expert_device_memory = set("MOLLM_CUDA_EXPERT_DEVICE_MEMORY");
     options.profile = set("MOLLM_CUDA_PROFILE");
     options.capture_audit = set("MOLLM_CUDA_CAPTURE_AUDIT");
     options.q4_palette_audit = set("MOLLM_CUDA_Q4_PALETTE_AUDIT");
