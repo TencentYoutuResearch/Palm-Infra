@@ -26,14 +26,15 @@ bool scalar(const Tensor* t) {
 // Key by the immutable source, so prefill, decode and host-scheduled MoE all
 // find the same device allocation even when reference dispatch clears device.buffer.
 const CudaBackend::Impl::Fp8Weight* CudaBackend::Impl::find_fp8(const Tensor& t, bool grouped) const {
+    const bool block32 = !t.is_fp8_block128 && t.group_size == 32;
     if (t.prec != Precision::FP8_E4M3 || t.device.offset || !t.data ||
-        !t.is_fp8_block128 || !t.is_contiguous() || t.shape[2] != 1 || t.shape[3] != 1)
+        (!t.is_fp8_block128 && !block32) || !t.is_contiguous() || t.shape[2] != 1 || t.shape[3] != 1)
         return nullptr;
     auto range = fp8_weights.equal_range(t.data);
     for (auto it = range.first; it != range.second; ++it) {
         const auto& w = it->second;
         if (w.source_scales == t.e8m0_scales && w.rows == t.shape[0] &&
-            w.inner == t.shape[1] && w.grouped == grouped)
+            w.inner == t.shape[1] && w.grouped == grouped && w.block32 == block32)
             return &w;
     }
     return nullptr;
@@ -43,12 +44,36 @@ bool CudaBackend::prepare_fp8_weight(const Tensor& t, bool grouped, bool& handle
     handled = false;
     if (t.prec == Precision::FP8_E4M3 && !t.is_fp8_block128 && t.group_size == 32)
         impl_->reference_arithmetic = true;
-    if (!available() || t.prec != Precision::FP8_E4M3 || !t.is_fp8_block128 || !t.data ||
+    const bool block32 = !t.is_fp8_block128 && t.group_size == 32;
+    if (!available() || t.prec != Precision::FP8_E4M3 || (!t.is_fp8_block128 && !block32) || !t.data ||
         !t.e8m0_scales || !t.is_contiguous() || t.device.offset || t.shape[2] != 1 || t.shape[3] != 1 ||
         t.shape[0] <= 0 || t.shape[0] > INT_MAX - 127 || t.shape[1] <= 0 || t.shape[1] > INT_MAX - 127)
         return true;
     if (impl_->find_fp8(t, grouped)) { handled = true; return true; }
     const int n = int(t.shape[0]), k = int(t.shape[1]);
+    if (block32) {
+        // The package bytes are already what the kernel reads: E4M3 codes and
+        // one E8M0 scale per 32x32 tile. Leave shapes it cannot take to the host.
+        if (k % 32 || !mollm_cuda::fp8_block32_scratch(k, 1)) return true;
+        const size_t code_bytes = size_t(n) * k, scale_bytes = size_t((n + 31) / 32) * (k / 32);
+        void* allocation = nullptr;
+        if (!mollm_cuda::malloc_device(&allocation, code_bytes + scale_bytes, "cudaMalloc FP8 block-32 weight"))
+            return false;
+        auto* device = static_cast<uint8_t*>(allocation);
+        if (!mollm_cuda::copy_memory(device, t.data, code_bytes, cudaMemcpyHostToDevice, "FP8 block-32 upload") ||
+            !mollm_cuda::copy_memory(device + code_bytes, t.e8m0_scales, scale_bytes, cudaMemcpyHostToDevice,
+                                     "FP8 block-32 scale upload")) {
+            cudaFree(device);
+            return false;
+        }
+        impl_->device_allocations.push_back(device);
+        Impl::Fp8Weight weight{t.e8m0_scales, n, k, grouped, false, device, code_bytes, scale_bytes};
+        weight.block32 = true;
+        impl_->fp8_weights.emplace(t.data, weight);
+        impl_->fp8_q8_bytes += code_bytes + scale_bytes;
+        handled = true;
+        return true;
+    }
     const void* codes = t.data;
     const void* scales = t.e8m0_scales;
     size_t code_bytes = size_t(n) * k, scale_bytes = size_t((n + 127) / 128) * ((k + 127) / 128);
@@ -84,6 +109,8 @@ bool CudaBackend::prepare_fp8_weight(const Tensor& t, bool grouped, bool& handle
 }
 
 bool CudaBackend::Impl::stage_fp8(const Fp8Weight& w, Tensor& host, std::vector<uint64_t>& storage) {
+    // The host block-32 kernel reads the mapped package bytes; it has no sidecar.
+    if (w.block32) return true;
     size_t bytes = w.code_bytes + w.scale_bytes;
     void* src = w.data;
     if (w.grouped) {
@@ -422,7 +449,7 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
         return false;
 
     const auto& weight = *inputs[1];
-    if (weight.prec != Precision::FP8_E4M3 || !weight.is_fp8_block128 || !weight.is_contiguous() ||
+    if (weight.prec != Precision::FP8_E4M3 || !weight.is_contiguous() ||
         weight.device.offset || weight.shape[2] != 1 || weight.shape[3] != 1 || weight.shape[0] < 1 ||
         weight.shape[0] > INT_MAX || weight.shape[1] < 1 || weight.shape[1] > INT_MAX)
         return false;
@@ -440,7 +467,19 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
     const float* x = device_pointer_const<float>(*inputs[0]);
     float* y = device_pointer<float>(*output);
     cudaError_t status;
-    if (grouped) {
+    if (prepared->block32) {
+        const size_t scratch = mollm_cuda::fp8_block32_scratch(inner, int(tokens), groups);
+        if ((!grouped && graph_params::get_i32(node.params, 0, 0) != 0) || !scratch ||
+            (groups > 1 && (rows / groups) % 32))
+            return false;
+        if (!impl_->reserve(impl_->activation, impl_->activation_bytes, scratch)) {
+            impl_->failed = true;
+            return true;
+        }
+        status = mollm_cuda::launch_fp8_block32_projection(
+            x, {prepared->data, prepared->scales()}, y, rows, inner, impl_->activation, cudaStreamPerThread,
+            int(tokens), groups);
+    } else if (grouped) {
         const int rank = rows / groups;
         const bool half = prepared->host_half;
         // A non-tile-aligned group in the CPU reference may switch weight views.

@@ -103,6 +103,26 @@ HostFfnResult CudaBackend::Impl::run_shared_bf16(const Tensor& x, const Tensor& 
         out.prec != Precision::FP32 || !out.is_contiguous() || out.nelements() != x.nelements())
         return HostFfnResult::Declined;
     const int h = int(x.shape[0]), i = int(gate.shape[0]);
+    const auto* gate_weight = find_fp8(gate, false);
+    const auto* up_weight = find_fp8(up, false);
+    const auto* down_weight = find_fp8(down, false);
+    if (gate_weight->block32 || up_weight->block32 || down_weight->block32) {
+        const int tokens = int(x.shape[1]);
+        const size_t bytes = fp8_block32_shared_scratch(h, i, tokens);
+        if (!gate_weight->block32 || !up_weight->block32 || !down_weight->block32 || !bytes)
+            return HostFfnResult::Declined;
+        if (!reserve(moe_scratch, moe_scratch_bytes, bytes)) return HostFfnResult::Failed;
+        mollm_trace::ScopedEvent trace("compute", "moe.cuda_shared_fp8_block32_ffn");
+        auto launched = launch_fp8_block32_shared_ffn(
+            x.ptr<float>(), {gate_weight->data, gate_weight->scales()}, {up_weight->data, up_weight->scales()},
+            {down_weight->data, down_weight->scales()}, out.ptr<float>(), h, i, limit, moe_scratch,
+            cudaStreamPerThread, tokens);
+        auto completed = cudaStreamSynchronize(cudaStreamPerThread);
+        return report_cuda(launched, "FP8 block-32 shared FFN launch") &&
+                       report_cuda(completed, "FP8 block-32 shared FFN completion")
+                   ? HostFfnResult::Complete
+                   : HostFfnResult::Failed;
+    }
     if (!reserve(moe_scratch, moe_scratch_bytes, size_t(x.shape[1]) * fp8_shared_scratch_bytes(h, i)))
         return HostFfnResult::Failed;
     auto matrix = [&](const Tensor& w) -> Q8DecodeMatrix {

@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cuda_runtime.h>
 
 #include "backends/cuda/backend_internal.h"
@@ -346,6 +347,31 @@ bool CudaBackend::dispatch_gr_inject_rms(const GraphNode& inject, const GraphNod
 void CudaBackend::dispatch(const GraphNode& node,
                            const std::vector<const Tensor*>& inputs,
                            Tensor* output, ThreadPool* thread_pool) {
+    // With MOLLM_CUDA_PROFILE, attribute wall time to each operator type and
+    // to where it ran. The stream is drained per operator so device work is
+    // charged to the operator that queued it; timings in this mode are for
+    // ranking, and the run itself is slower.
+    struct OperatorTimer {
+        Impl* impl;
+        uint32_t type;
+        uint64_t fallbacks_before;
+        std::chrono::steady_clock::time_point start;
+        ~OperatorTimer() {
+            if (!impl) return;
+            cudaStreamSynchronize(cudaStreamPerThread);
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            const auto found = impl->fallback_ops.find(type);
+            const bool host = found != impl->fallback_ops.end() && found->second != fallbacks_before;
+            (host ? impl->fallback_ms : impl->native_ms)[type] += ms;
+        }
+    } operator_timer{nullptr, static_cast<uint32_t>(node.op_type), 0, {}};
+    if (impl_->options.profile) {
+        const auto found = impl_->fallback_ops.find(operator_timer.type);
+        operator_timer.fallbacks_before = found == impl_->fallback_ops.end() ? 0 : found->second;
+        operator_timer.start = std::chrono::steady_clock::now();
+        operator_timer.impl = impl_.get();
+    }
     if (impl_->active_offload_attention) {
         const bool eligible = impl_->active_offload_attention->contains(node);
         if (!eligible) finish_decode_segment();

@@ -1,8 +1,10 @@
 #include "engine/engine.h"
+#include "runtime/trace.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string_view>
@@ -35,6 +37,9 @@ int main(int argc, char** argv) {
     cfg.mtp_draft_tokens = 0;
     LLMEngine engine;
     if (!engine.load(cfg)) return 1;
+    // MOLLM_TRACE_FILE=path records a Chrome trace of the prefill and decode steps.
+    const char* trace_path = std::getenv("MOLLM_TRACE_FILE");
+    if (trace_path && *trace_path) mollm_trace::start(trace_path);
     std::ofstream output(argv[5], std::ios::binary);
     auto forward = [&](const Tensor& hidden, size_t position, auto start) {
         if (!hidden.data) return false;
@@ -50,10 +55,15 @@ int main(int argc, char** argv) {
         return bool(output);
     };
     const auto start = std::chrono::steady_clock::now();
-    auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill));
-    if (!forward(hidden, prefill - 1, start)) return 1;
+    {
+        mollm_trace::ScopedEvent phase("bench", "prefill");
+        auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill));
+        if (!forward(hidden, prefill - 1, start)) return 1;
+    }
     for (size_t position = prefill; position < tokens.size(); ++position) {
+        mollm_trace::ScopedEvent phase("bench", "decode");
         const auto begin = std::chrono::steady_clock::now();
         if (!forward(engine.decode_hidden(tokens[position]), position, begin)) return 1;
     }
+    if (mollm_trace::enabled()) mollm_trace::write();
 }

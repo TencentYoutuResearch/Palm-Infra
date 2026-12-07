@@ -54,6 +54,8 @@ struct CudaBackend::Impl : HostMoeFfn {
         bool grouped, host_half;
         uint8_t* data;
         size_t code_bytes, scale_bytes;
+        // V4.1: raw E4M3 codes with 32x32 E8M0 tiles instead of a Q8 sidecar.
+        bool block32 = false;
         uint8_t* scales() const { return data + code_bytes; }
     };
     std::unordered_multimap<const void*, Fp8Weight> fp8_weights;
@@ -200,6 +202,8 @@ struct CudaBackend::Impl : HostMoeFfn {
     std::unordered_map<std::string, BoundaryBuffer> boundary_buffers;
     std::unordered_map<uint32_t, uint64_t> native_ops;
     std::unordered_map<uint32_t, uint64_t> fallback_ops;
+    // Wall time per operator type, recorded only with MOLLM_CUDA_PROFILE.
+    std::unordered_map<uint32_t, double> native_ms, fallback_ms;
     OperatorFallbackPolicy operator_fallback =
         OperatorFallbackPolicy::ALLOW_REFERENCE;
     void* activation = nullptr;
@@ -903,6 +907,13 @@ struct CudaBackend::Impl : HostMoeFfn {
                 std::fprintf(stderr, "  fallback %-24s %llu\n",
                              op_type_name(static_cast<OpType>(entry.first)),
                              static_cast<unsigned long long>(entry.second));
+            std::fprintf(stderr, "\nCudaBackend operator time (ms, stream drained per operator):\n");
+            for (const auto& entry : native_ms)
+                std::fprintf(stderr, "  time native   %-24s %.1f\n",
+                             op_type_name(static_cast<OpType>(entry.first)), entry.second);
+            for (const auto& entry : fallback_ms)
+                std::fprintf(stderr, "  time fallback %-24s %.1f\n",
+                             op_type_name(static_cast<OpType>(entry.first)), entry.second);
         }
     }
 
