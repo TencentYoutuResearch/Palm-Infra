@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include "kernels/cuda/bf16_gemv.h"
 #include "backends/cpu/backend.h"
 #include "backends/cuda/backend.h"
 #include "backends/cuda/device_runtime.h"
@@ -48,6 +49,12 @@ struct CudaBackend::Impl : HostMoeFfn {
     // reference for that model is compared element for element, so shared
     // operators follow its arithmetic order.
     bool reference_arithmetic = false;
+    // DeepSeek V4.1's language-model head is a BF16 checkpoint tensor stored
+    // as FP32. A single-token product with such a weight reads a BF16 device
+    // copy instead, half the bytes for the same values. The map remembers
+    // each FP32 weight it checked; a null copy means the values were not all
+    // BF16 values and the FP32 path stays in use.
+    std::unordered_map<const void*, void*> bf16_weight_copies;
     struct Fp8Weight {
         const uint8_t* source_scales;
         int rows, inner;
@@ -1245,6 +1252,34 @@ struct CudaBackend::Impl : HostMoeFfn {
         if (!prepared || prepared->n != n || prepared->k != k || !device_a ||
             !device_c || ldc != n)
             return false;
+        if (reference_arithmetic && m == 1 && prepared->type == CUDA_R_32F &&
+            prepared->layout == WeightLayout::Dense && activation_kind == Activation::NONE &&
+            k % 8 == 0 && k <= mollm_cuda::bf16_gemv_max_inner() &&
+            reinterpret_cast<uintptr_t>(device_a) % 16 == 0) {
+            const cudaStream_t s = stream ? stream : cudaStreamPerThread;
+            auto found = bf16_weight_copies.find(prepared->data);
+            if (found == bf16_weight_copies.end()) {
+                const size_t elements = size_t(n) * k;
+                void* copy = nullptr;
+                int* exact = nullptr;
+                int host_exact = 0;
+                bool ok = mollm_cuda::malloc_device(&copy, elements * sizeof(uint16_t), "BF16 weight copy") &&
+                          mollm_cuda::malloc_device(reinterpret_cast<void**>(&exact), sizeof(int), "BF16 check") &&
+                          mollm_cuda::report_cuda(mollm_cuda::convert_fp32_to_bf16_checked(
+                              static_cast<const float*>(prepared->data), copy, elements, exact, s), "BF16 weight copy") &&
+                          mollm_cuda::report_cuda(cudaMemcpyAsync(&host_exact, exact, sizeof(int),
+                              cudaMemcpyDeviceToHost, s), "BF16 check") &&
+                          mollm_cuda::report_cuda(cudaStreamSynchronize(s), "BF16 weight copy");
+                if (exact) cudaFree(exact);
+                if (!ok) { if (copy) cudaFree(copy); return false; }
+                if (!host_exact) { cudaFree(copy); copy = nullptr; }
+                else device_allocations.push_back(copy);
+                found = bf16_weight_copies.emplace(prepared->data, copy).first;
+            }
+            if (found->second)
+                return mollm_cuda::report_cuda(mollm_cuda::launch_bf16_gemv(
+                    device_a, found->second, device_c, n, k, s), "BF16 GEMV");
+        }
 
         using mollm_cuda::MatmulPath;
         using mollm_cuda::MatmulWeight;

@@ -536,6 +536,7 @@ if(MOLLM_CUDA)
         kernels/cuda/dsv4_mix.cu
         kernels/cuda/dsv4_sparse.cu
         kernels/cuda/fp8_decode.cu
+        kernels/cuda/bf16_gemv.cu
         kernels/cuda/mxfp4.cu
         kernels/cuda/attention.cu
         kernels/cuda/draft_compact_head.cu
