@@ -107,12 +107,23 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
     constexpr int tile = 128;
     __shared__ float values[4][tile];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int row = blockIdx.x * 4 + warp, job = blockIdx.y, groups = k / 32;
+    const int row = blockIdx.x * (blockDim.x / 32) + warp, job = blockIdx.y, groups = k / 32;
+    if (Down || separate_inputs) input += size_t(job) * groups;
+    if constexpr (exact) {
+        // Every row reads the whole activation, and with three digits per value
+        // that is seven times the bytes of a weight row. Stage it in shared
+        // memory once per block; the launcher gives such a block 32 rows.
+        extern __shared__ uint4 staged[];
+        const auto* source = reinterpret_cast<const uint4*>(input);
+        const int words = groups * int(sizeof(Block) / sizeof(uint4));
+        for (int i = threadIdx.x; i < words; i += blockDim.x) staged[i] = source[i];
+        __syncthreads();
+        input = reinterpret_cast<const Block*>(staged);
+    }
     if (row >= rows) return;
     const auto matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
     const auto* codes = matrix.codes + size_t(row) * (k / 2);
     const auto* scales = matrix.scales + size_t(row) * groups;
-    if (Down || separate_inputs) input += size_t(job) * groups;
     float sum = 0;
     for (int start = 0; start < groups; start += tile) {
         int size = min(tile, groups - start);
@@ -159,13 +170,25 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
             }
             else
                 dot = fmaf(float(residual), a.residual_scale, float(primary) * a.scale);
-            values[warp][g] = dot * (0.5f * detail::e8m0(scales[index]));
+            const float scaled = dot * (0.5f * detail::e8m0(scales[index]));
+            // The 32-wide variant adds each lane's blocks in the lane and
+            // combines the lanes at the end. Summing all blocks in order on
+            // one lane left the other 31 waiting on 160 serial additions.
+            if constexpr (exact) sum += scaled;
+            else values[warp][g] = scaled;
         }
-        __syncwarp();
-        if (!lane)
-            for (int g = 0; g < size; ++g)
-                sum += values[warp][g];
-        __syncwarp();
+        if constexpr (!exact) {
+            __syncwarp();
+            if (!lane)
+                for (int g = 0; g < size; ++g)
+                    sum += values[warp][g];
+            __syncwarp();
+        }
+    }
+    if constexpr (exact) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
     }
     if (!lane) output[size_t(job) * rows + row] = detail::round_bf16(sum);
 }
@@ -267,6 +290,16 @@ cudaError_t launch_projections(const Mxfp4Jobs& jobs, int count, const float* in
         project_tensor_core<true><<<dim3(1 + (hidden - 1) / 128, count), 256, shared(intermediate), stream>>>(
             jobs, activation, intermediate, hidden, output, true);
         return cudaGetLastError();
+    } else if constexpr (std::is_same_v<Block, ExactActivationBlock>) {
+        // 32 rows per block, with the activation staged in shared memory.
+        static_assert(sizeof(ExactActivationBlock) % sizeof(uint4) == 0);
+        auto shared = [](int k) { return size_t(k / 32) * sizeof(ExactActivationBlock); };
+        project<false><<<dim3(1 + (2 * intermediate - 1) / 32, count), 1024, shared(hidden), stream>>>(
+            jobs, x, hidden, 2 * intermediate, gate_up, separate_inputs);
+        quantize_input<true><<<dim3(1 + (intermediate - 1) / 128, count), 128, 0, stream>>>(jobs, gate_up, intermediate, limit, activation);
+        project<true><<<dim3(1 + (hidden - 1) / 32, count), 1024, shared(intermediate), stream>>>(
+            jobs, activation, intermediate, hidden, output, true);
+        return cudaGetLastError();
     } else {
         project<false><<<dim3((2 * intermediate) / 4, count), 128, 0, stream>>>(jobs, x, hidden, 2 * intermediate, gate_up, separate_inputs);
         quantize_input<true><<<dim3(1 + (intermediate - 1) / 128, count), 128, 0, stream>>>(jobs, gate_up, intermediate, limit, activation);
@@ -279,6 +312,10 @@ cudaError_t launch_projections(const Mxfp4Jobs& jobs, int count, const float* in
 size_t mxfp4_ffn_scratch_bytes(int hidden, int intermediate, int jobs, bool separate_inputs,
                               Mxfp4ActivationScale scale) {
     if (!valid_shape(hidden, intermediate, jobs)) return 0;
+    // The 32-wide kernel stages one activation row in shared memory.
+    if (scale == Mxfp4ActivationScale::Group32 &&
+        size_t(std::max(hidden, intermediate) / 32) * sizeof(ExactActivationBlock) > 48 * 1024)
+        return 0;
     const size_t block_bytes = scale == Mxfp4ActivationScale::Group32
                                    ? std::max(sizeof(ExactActivationBlock), sizeof(CodeActivationBlock))
                                    : sizeof(ActivationBlock);
