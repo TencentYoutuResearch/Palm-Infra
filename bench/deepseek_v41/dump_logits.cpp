@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
             std::cout << "pass=" << pass + 1 << '\n';
         }
         write_logits = pass == 0;
+        engine.reset_expert_cache_stats();
         const auto start = std::chrono::steady_clock::now();
         {
             mollm_trace::ScopedEvent phase("bench", "prefill");
@@ -84,6 +85,12 @@ int main(int argc, char** argv) {
             const auto begin = std::chrono::steady_clock::now();
             if (!forward(engine.decode_hidden(tokens[position]), position, begin)) return 1;
         }
+        // A pass with misses=0 and evictions=0 ran entirely on cached experts,
+        // so its timings are compute only.
+        const auto stats = engine.expert_cache_stats();
+        std::cout << "pass " << pass + 1 << " expert cache: hits=" << stats.hits << " misses=" << stats.misses
+                  << " evictions=" << stats.evictions << " read_gib=" << double(stats.bytes_read) / (1 << 30)
+                  << (stats.misses || stats.evictions ? "" : " (all hit)") << '\n';
     }
     if (mollm_trace::enabled()) mollm_trace::write();
 }
