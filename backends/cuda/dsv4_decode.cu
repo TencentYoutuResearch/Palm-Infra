@@ -149,7 +149,7 @@ bool CudaBackend::read_decode_scalars(const Tensor& position, const Tensor& leng
 
 bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vector<const Tensor*>& inputs,
                                          Tensor* output) {
-    if (graph_params::get_i32(node.params, 9, 0) != 0) return false;
+    const bool full_kv = graph_params::get_i32(node.params, 9, 0) != 0;
     if (impl_->segment_mode != Impl::SegmentMode::NONE || inputs.size() < 6 || !output) return false;
     auto i32 = [&](int i, int fallback) { return graph_params::get_i32(node.params, i, fallback); };
     auto f32 = [&](int i, float fallback) { return graph_params::get_f32(node.params, i, fallback); };
@@ -179,7 +179,9 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
     if (tokens <= 0 || pos < 0 || pos > INT_MAX - tokens) return false;
     int capacity = ratio ? static_cast<int>(cache->shape[1]) : 0;
     int selected = ratio && indices ? static_cast<int>(indices->shape[0]) : 0;
-    int64_t max_keys = std::min(window, pos + tokens) +
+    // V4.1 always passes the indexer's selection for compressed layers.
+    if (full_kv && ratio && !indices) return false;
+    int64_t max_keys = (full_kv ? window : std::min(window, pos + tokens)) +
                        int64_t(ratio ? (indices ? selected : std::min(capacity, (pos + tokens) / ratio)) : 0);
     if (max_keys >= INT_MAX) return false;
     const size_t score_elements = max_keys > 4096 ? size_t(max_keys) * heads : 0;
@@ -208,6 +210,13 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
         err = cudaMemsetAsync(result + size_t(tokens) * width, 0, size_t(rows - tokens) * width * sizeof(float));
     for (int row = 0; row < tokens && err == cudaSuccess; ++row) {
         p.position = pos + row;
+        if (full_kv) {
+            // A prefill from position 0 pads the visible window to the call's
+            // width; later calls keep the still-empty slots in front.
+            p.full_kv = true;
+            p.leading_slots = pos ? std::max(0, window - (p.position + 1)) : 0;
+            p.window_slots = pos ? 0 : std::min(window, tokens);
+        }
         dsv4_rope_angles(p.position, rope, p.cosine, p.sine);
         err = mollm_cuda::launch_dsv4_sparse512(
             p, device_pointer_const<float>(*inputs[0]) + row * width,

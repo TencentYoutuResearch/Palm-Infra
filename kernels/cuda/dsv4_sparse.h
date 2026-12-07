@@ -11,6 +11,13 @@ struct SparseDecode512 {
     int heads, window, ratio, capacity, selected, position, rotary, max_keys;
     float scale, eps;
     float cosine[32], sine[32];
+    // DeepSeek V4.1: the whole rotated KV vector is quantized in 32-wide FP8
+    // blocks, the query is not normalized, and the softmax runs over 64-slot
+    // tiles with a running maximum. Its window keeps masked slots:
+    // leading_slots empty ones before the visible positions, then padding up
+    // to window_slots.
+    bool full_kv = false;
+    int leading_slots = 0, window_slots = 0;
 };
 cudaError_t launch_dsv4_sparse512(const SparseDecode512&, const float* query, const float* kv,
                                   const float* sink, float* window, const float* compressed,

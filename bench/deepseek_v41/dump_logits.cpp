@@ -28,7 +28,12 @@ int main(int argc, char** argv) {
     EngineConfig cfg;
     cfg.package_path = argv[1];
     cfg.device = device == "cuda" ? Device::CUDA : Device::CPU;
-    cfg.expert_cache_bytes = size_t(32) << 30;
+    // MOLLM_V41_CACHE_GIB sizes the expert cache (default 32). The model has
+    // 269 GiB of routed experts, so the cache decides how much of a run is I/O.
+    const char* cache_gib = std::getenv("MOLLM_V41_CACHE_GIB");
+    const long cache_size = cache_gib && *cache_gib ? std::atol(cache_gib) : 32;
+    if (cache_size < 1 || cache_size > 1024) return 1;
+    cfg.expert_cache_bytes = size_t(cache_size) << 30;
     cfg.n_ctx = 1024;
     cfg.num_threads = 16;
     cfg.weight_loading = WeightLoadingMode::MMAP;
@@ -41,29 +46,44 @@ int main(int argc, char** argv) {
     const char* trace_path = std::getenv("MOLLM_TRACE_FILE");
     if (trace_path && *trace_path) mollm_trace::start(trace_path);
     std::ofstream output(argv[5], std::ios::binary);
+    bool write_logits = true;
     auto forward = [&](const Tensor& hidden, size_t position, auto start) {
         if (!hidden.data) return false;
         auto logits = engine.run_lmhead_raw(hidden, static_cast<int>(hidden.shape[1]));
         if (logits.size() != 129280 ||
             std::any_of(logits.begin(), logits.end(), [](float value) { return !std::isfinite(value); }))
             return false;
-        output.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        if (write_logits)
+            output.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
         std::cout << "position=" << position << " top1="
                   << (std::max_element(logits.begin(), logits.end()) - logits.begin())
                   << " ms=" << ms.count() << '\n' << std::flush;
         return bool(output);
     };
-    const auto start = std::chrono::steady_clock::now();
-    {
-        mollm_trace::ScopedEvent phase("bench", "prefill");
-        auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill));
-        if (!forward(hidden, prefill - 1, start)) return 1;
-    }
-    for (size_t position = prefill; position < tokens.size(); ++position) {
-        mollm_trace::ScopedEvent phase("bench", "decode");
-        const auto begin = std::chrono::steady_clock::now();
-        if (!forward(engine.decode_hidden(tokens[position]), position, begin)) return 1;
+    // MOLLM_V41_PASSES=n replays the same tokens n times in one process. The
+    // first pass fills the expert cache; later passes measure compute with
+    // the experts already resident. Only the first pass writes logits.
+    const char* pass_count = std::getenv("MOLLM_V41_PASSES");
+    const int passes = pass_count && *pass_count ? std::atoi(pass_count) : 1;
+    if (passes < 1) return 1;
+    for (int pass = 0; pass < passes; ++pass) {
+        if (pass) {
+            engine.reset();
+            std::cout << "pass=" << pass + 1 << '\n';
+        }
+        write_logits = pass == 0;
+        const auto start = std::chrono::steady_clock::now();
+        {
+            mollm_trace::ScopedEvent phase("bench", "prefill");
+            auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill));
+            if (!forward(hidden, prefill - 1, start)) return 1;
+        }
+        for (size_t position = prefill; position < tokens.size(); ++position) {
+            mollm_trace::ScopedEvent phase("bench", "decode");
+            const auto begin = std::chrono::steady_clock::now();
+            if (!forward(engine.decode_hidden(tokens[position]), position, begin)) return 1;
+        }
     }
     if (mollm_trace::enabled()) mollm_trace::write();
 }

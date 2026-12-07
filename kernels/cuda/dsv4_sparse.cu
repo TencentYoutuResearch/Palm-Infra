@@ -5,6 +5,7 @@
 #include "kernels/cuda/fp8.cuh"
 #include "kernels/cuda/bf16.cuh"
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 namespace mollm_cuda {
 namespace {
@@ -20,7 +21,11 @@ __global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t
     float m = detail::warp_reduce_max(fabsf(v));
     if (j % 32 == 0) warp_maxima[j / 32] = m;
     __syncthreads();
-    if (j < dim - p.rotary && (dim - p.rotary) % 64 == 0) {
+    if (p.full_kv) {
+        // One warp is one 32-wide block.
+        const float scale = detail::activation_e8m0_scale(__shfl_sync(0xffffffffu, m, 0));
+        v = detail::round_bf16(detail::round_e4m3(v / scale) * scale);
+    } else if (j < dim - p.rotary && (dim - p.rotary) % 64 == 0) {
         int block = 2 * (j / 64);
         float scale = detail::activation_e8m0_scale(fmaxf(warp_maxima[block], warp_maxima[block + 1]));
         v = detail::round_e4m3(v / scale) * scale;
@@ -28,8 +33,10 @@ __global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t
     window[size_t(p.position % p.window) * dim + j] = v;
     if (!j) {
         int count = 0;
+        for (int i = 0; i < p.leading_slots; ++i) key_rows[1 + count++] = -1;
         for (int i = max(0, p.position - p.window + 1); i <= p.position; ++i)
             key_rows[1 + count++] = i % p.window;
+        while (count < p.window_slots) key_rows[1 + count++] = -1;
         if (p.ratio > 0) {
             int n = selected ? p.selected : min(p.capacity, (p.position + 1) / p.ratio);
             for (int i = 0; i < n; ++i) {
@@ -62,12 +69,16 @@ __global__ void sparse_heads(SparseDecode512 p, const float* query, const float*
     }
     __syncthreads();
     for (int i = t; i < dim; i += blockDim.x)
-        temp[i] = detail::round_bf16(query[i] * inverse);
+        temp[i] = p.full_kv ? query[i] : detail::round_bf16(query[i] * inverse);
     __syncthreads();
     for (int i = t; i < dim; i += blockDim.x)
         q[i] = detail::round_bf16(rotate(temp, i, p, false));
     __syncthreads();
     for (int j = t / 8; j < count; j += blockDim.x / 8) {
+        if (keys[1 + j] < 0) {
+            if (!(t % 8)) scores[j] = -CUDART_INF_F;
+            continue;
+        }
         const float* k = key(keys[1 + j], window, compressed, p.window);
         float dot = 0;
         const int lane = t % 8;
@@ -82,7 +93,31 @@ __global__ void sparse_heads(SparseDecode512 p, const float* query, const float*
     __syncthreads();
     // The maximum excludes the sink. Probabilities round to BF16 only
     // for the value projection; the denominator keeps the FP32 values.
-    if (!t) {
+    if (!t && p.full_kv) {
+        // Online softmax over 64-slot tiles, as the reference kernel: each
+        // tile is taken relative to the running maximum so far, its
+        // probabilities are rounded to BF16 for the value product, and
+        // earlier tiles are rescaled when the maximum grows. The rescaling
+        // is folded into the earlier tiles' weights afterwards.
+        float running = -1e30f, denom = 0.f;
+        for (int begin = 0; begin < count; begin += 64) {
+            const int end = min(begin + 64, count);
+            float next = running;
+            for (int j = begin; j < end; ++j) next = fmaxf(next, scores[j]);
+            const float correction = expf(running - next);
+            float tile = 0.f;
+            for (int j = begin; j < end; ++j) {
+                const float value = expf(scores[j] - next);
+                tile += value;
+                scores[j] = detail::round_bf16(value);
+            }
+            denom = fmaf(denom, correction, tile);
+            if (correction != 1.f)
+                for (int j = 0; j < begin; ++j) scores[j] *= correction;
+            running = next;
+        }
+        inverse = denom + expf(sink[head] - running);
+    } else if (!t) {
         float maximum = scores[0];
         for (int j = 1; j < count; ++j)
             maximum = fmaxf(maximum, scores[j]);
@@ -98,8 +133,10 @@ __global__ void sparse_heads(SparseDecode512 p, const float* query, const float*
     for (int d = t; d < dim; d += blockDim.x) {
         float sum = 0;
         for (int j = 0; j < count; ++j)
-            sum = fmaf(scores[j], key(keys[1 + j], window, compressed, p.window)[d], sum);
-        temp[d] = detail::round_bf16(sum * inverse);
+            if (keys[1 + j] >= 0)
+                sum = fmaf(scores[j], key(keys[1 + j], window, compressed, p.window)[d], sum);
+        // V4.1 divides by the denominator; V4 multiplies by its reciprocal.
+        temp[d] = detail::round_bf16(p.full_kv ? sum / inverse : sum * inverse);
     }
     __syncthreads();
     for (int i = t; i < dim; i += blockDim.x)
