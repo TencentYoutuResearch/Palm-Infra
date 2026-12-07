@@ -166,50 +166,108 @@ __global__ void fp8_block32_activation(const float* x, int k, float* out) {
 // One warp per row; each lane takes every 32nd block, so a lane reads 32
 // contiguous weight bytes at a time. The activation row and the E4M3 decode
 // table sit in shared memory.
+// Two E4M3 codes to two floats with the hardware conversion, exactly: every
+// E4M3 value, subnormals included, is a normal FP16 value.
+__device__ __forceinline__ float2 e4m3x2(unsigned pair) {
+    const __half2_raw raw = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);
+    return __half22float2(*reinterpret_cast<const __half2*>(&raw));
+}
+
+struct Block32Rows {
+    const uint8_t* codes;
+    const uint8_t* scales;
+    float* y;
+    int rows;
+};
+
+// y = W x for E4M3 weights with 32x32 E8M0 tiles, one or two matrices in one
+// launch (the shared expert's gate and up read the same activation). One warp
+// per row, eight rows per block. Each lane loads its next 32-wide block before
+// it multiplies the current one, and the activation row sits in shared memory
+// with 33 floats per block so lanes on different blocks hit different banks.
+//
+// Measured on GB10 against the previous form (one matrix per launch, table
+// decode, no prefetch, unpadded staging): the large projections went from
+// 213-220 to 221-229 GB/s and the shared expert from 189-197 to 210-224.
+// Splitting a row across several warps to fill the GPU for small matrices
+// made them slower: every extra block stages the whole activation again.
+//
 // With groups, rows [g * rows_per_group, (g + 1) * rows_per_group) read the
 // g-th k-wide slice of the activation row (the grouped output projection).
 template <bool Round>
-__global__ void fp8_block32_gemm(const float* activation, const uint8_t* codes, const uint8_t* scales,
-                                 float* y, int rows, int k, int rows_per_group, int activation_width) {
-    extern __shared__ float shared[];
-    float* table = shared;
-    float* a = shared + 256;
-    // rows_per_group is a multiple of 8, so the eight rows of a block share a slice.
+__global__ void fp8_block32_gemm(const float* activation, Block32Rows first, Block32Rows second,
+                                 int k, int rows_per_group, int activation_width) {
+    extern __shared__ float a[];
+    const int groups = k / 32;
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    // rows_per_group is a multiple of 8, so a block's rows share a slice.
     activation += size_t(blockIdx.y) * activation_width + size_t(blockIdx.x * 8 / rows_per_group) * k;
-    table[threadIdx.x] = decode_e4m3(uint8_t(threadIdx.x));
-    for (int i = threadIdx.x; i < k; i += blockDim.x) a[i] = activation[i];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) a[(i / 32) * 33 + i % 32] = activation[i];
     __syncthreads();
-    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, groups = k / 32;
-    if (row >= rows) return;
-    const uint8_t* weight_row = codes + size_t(row) * k;
-    const uint8_t* scale_row = scales + size_t(row / 32) * groups;
-    float sum = 0.f;
-    for (int group = lane; group < groups; group += 32) {
+    const bool in_first = row < first.rows;
+    const Block32Rows& m = in_first ? first : second;
+    const int local = in_first ? row : row - first.rows;
+    if (local >= m.rows) return;
+    const uint8_t* weight_row = m.codes + size_t(local) * k;
+    const uint8_t* scale_row = m.scales + size_t(local / 32) * groups;
+    int group = lane;
+    uint4 low{}, high{};
+    unsigned scale = 0;
+    if (group < groups) {
         const uint4* packed = reinterpret_cast<const uint4*>(weight_row + size_t(group) * 32);
-        const uint4 low = packed[0], high = packed[1];
+        low = packed[0];
+        high = packed[1];
+        scale = scale_row[group];
+    }
+    float sum = 0.f;
+    while (group < groups) {
+        const int next = group + 32;
+        uint4 next_low{}, next_high{};
+        unsigned next_scale = 0;
+        if (next < groups) {
+            const uint4* packed = reinterpret_cast<const uint4*>(weight_row + size_t(next) * 32);
+            next_low = packed[0];
+            next_high = packed[1];
+            next_scale = scale_row[next];
+        }
         const unsigned words[8] = {low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
-        const float* block = a + group * 32;
+        const float* block = a + group * 33;
         float partial = 0.f;
 #pragma unroll
-        for (int i = 0; i < 32; ++i)
-            partial = fmaf(block[i], table[(words[i / 4] >> (8 * (i % 4))) & 255u], partial);
-        sum = fmaf(partial, detail::e8m0(scale_row[group]), sum);
+        for (int i = 0; i < 32; i += 2) {
+            const float2 w = e4m3x2((words[i / 4] >> (8 * (i % 4))) & 0xffffu);
+            partial = fmaf(block[i], w.x, partial);
+            partial = fmaf(block[i + 1], w.y, partial);
+        }
+        sum = fmaf(partial, detail::e8m0(scale), sum);
+        low = next_low;
+        high = next_high;
+        scale = next_scale;
+        group = next;
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    if (!lane) y[size_t(blockIdx.y) * rows + row] = Round ? detail::round_bf16(sum) : sum;
+    if (!lane) m.y[size_t(blockIdx.y) * m.rows + local] = Round ? detail::round_bf16(sum) : sum;
+}
+
+template <bool Round>
+void launch_block32_rows(const float* activation, Block32Rows first, Block32Rows second, int k,
+                         int tokens, cudaStream_t stream, int groups = 1) {
+    const int rows = first.rows + second.rows;
+    fp8_block32_gemm<Round><<<dim3(1 + (rows - 1) / 8, tokens), 256, size_t(k / 32) * 33 * sizeof(float), stream>>>(
+        activation, first, second, k, groups > 1 ? rows / groups : rows + 8, groups * k);
 }
 
 template <bool Round>
 void launch_block32_gemm(const float* activation, Fp8Block32Matrix w, float* y, int rows, int k,
                          int tokens, cudaStream_t stream, int groups = 1) {
-    fp8_block32_gemm<Round><<<dim3(1 + (rows - 1) / 8, tokens), 256, size_t(256 + k) * sizeof(float), stream>>>(
-        activation, w.codes, w.scales, y, rows, k, groups > 1 ? rows / groups : rows + 8, groups * k);
+    launch_block32_rows<Round>(activation, {w.codes, w.scales, y, rows}, {nullptr, nullptr, nullptr, 0}, k,
+                               tokens, stream, groups);
 }
 
 bool block32_shape(int rows, int k, int tokens) {
-    // The activation row shares a 48 KiB shared-memory budget with the table.
-    return rows > 0 && k > 0 && k % 32 == 0 && k <= 11776 && tokens > 0 && tokens <= 65535;
+    // The padded activation row (33 floats per 32) must fit in 48 KiB.
+    return rows > 0 && k > 0 && k % 32 == 0 && (k / 32) * 33 <= 12288 && tokens > 0 && tokens <= 65535;
 }
 } // namespace
 
@@ -249,8 +307,9 @@ cudaError_t launch_fp8_block32_shared_ffn(const float* x, Fp8Block32Matrix gate,
     auto* u = g + size_t(tokens) * intermediate;
     auto* activation = u + size_t(tokens) * intermediate;
     fp8_block32_activation<<<dim3(1 + (hidden - 1) / 128, tokens), 128, 0, stream>>>(x, hidden, activation);
-    launch_block32_gemm<false>(activation, gate, g, intermediate, hidden, tokens, stream);
-    launch_block32_gemm<false>(activation, up, u, intermediate, hidden, tokens, stream);
+    // Gate and up read the same activation: one launch covers both.
+    launch_block32_rows<false>(activation, {gate.codes, gate.scales, g, intermediate},
+                               {up.codes, up.scales, u, intermediate}, hidden, tokens, stream);
     // Rounds gate and up to BF16, clamps, and leaves round(silu(gate) * up) in g.
     shared_swiglu<<<dim3(1 + (intermediate - 1) / 128, tokens), 128, 0, stream>>>(g, u, intermediate, limit);
     fp8_block32_activation<<<dim3(1 + (intermediate - 1) / 128, tokens), 128, 0, stream>>>(

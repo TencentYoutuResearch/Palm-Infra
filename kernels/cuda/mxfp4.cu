@@ -127,16 +127,26 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
     float sum = 0;
     for (int start = 0; start < groups; start += tile) {
         int size = min(tile, groups - start);
-        for (int g = lane; g < size; g += 32) {
-            int index = start + g;
+        // Load a lane's next 16-byte group and its scale before working on the
+        // current one, so each lane keeps a load in flight.
+        auto load = [&](int index, uint4& group, unsigned& scale) {
             const uint8_t* packed = codes + index * 16;
-            const auto& a = input[index];
-            int primary = 0, residual = 0, high = 0;
-            uint4 group;
             if ((reinterpret_cast<uintptr_t>(packed) & 15u) == 0)
                 group = *reinterpret_cast<const uint4*>(packed);
             else
                 memcpy(&group, packed, sizeof(group));
+            scale = scales[index];
+        };
+        uint4 next_group{};
+        unsigned next_scale = 0;
+        if (lane < size) load(start + lane, next_group, next_scale);
+        for (int g = lane; g < size; g += 32) {
+            int index = start + g;
+            const auto& a = input[index];
+            int primary = 0, residual = 0, high = 0;
+            const uint4 group = next_group;
+            const unsigned group_scale = next_scale;
+            if (g + 32 < size) load(index + 32, next_group, next_scale);
             unsigned words[] = {group.x, group.y, group.z, group.w};
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -170,7 +180,7 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
             }
             else
                 dot = fmaf(float(residual), a.residual_scale, float(primary) * a.scale);
-            const float scaled = dot * (0.5f * detail::e8m0(scales[index]));
+            const float scaled = dot * (0.5f * detail::e8m0(group_scale));
             // The 32-wide variant adds each lane's blocks in the lane and
             // combines the lanes at the end. Summing all blocks in order on
             // one lane left the other 31 waiting on 160 serial additions.
