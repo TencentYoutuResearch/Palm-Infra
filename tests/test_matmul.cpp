@@ -1905,6 +1905,30 @@ int main() {
               "exact BF16 sidecar preserves FP32 GEMM bits");
     }
 
+    if (mollm::cpu::capabilities().fp16_interleaved_weights) {
+        constexpr int K = 5120, N = 384;
+        std::vector<float> input(K), weight_data(size_t(N) * K), reference(N), output(N);
+        fill_rand(input.data(), K);
+        for (size_t i = 0; i < weight_data.size(); ++i) {
+            const uint32_t bits = ((i & 1u) << 31) |
+                (uint32_t(112 + i % 24) << 23) | (uint32_t((i * 13) % 128) << 16);
+            std::memcpy(&weight_data[i], &bits, sizeof(bits));
+        }
+        auto a = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, K, 1, 1, 1, input.data());
+        auto w = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, N, K, 1, 1, weight_data.data());
+        auto r = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, N, 1, 1, 1, reference.data());
+        auto out = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, N, 1, 1, 1, output.data());
+        PackedWeightMap packed;
+        PreparedWeightMap prepared;
+        prepare_matmul_weight(w, "router_exact_bf16", weight_data.data(), packed, prepared);
+        CHECK(w.fp32_bf16_data != nullptr, "router weight uses an exact BF16 sidecar");
+        kernel_matmul_fp32(a, w, r);
+        ThreadPool pool(8);
+        kernel_matmul_fp32(a, w, out, &pool);
+        CHECK(std::memcmp(output.data(), reference.data(), N * sizeof(float)) == 0,
+              "paired BF16 router tiles preserve FP32 accumulation bits");
+    }
+
     // BG32 uses the same batched-GEMV API with one embedded scale per
     // 32-value dot block.
     if (matmul_int4_q4dot_kernel_available()) {

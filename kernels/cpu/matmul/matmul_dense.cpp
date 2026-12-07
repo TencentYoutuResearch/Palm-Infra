@@ -330,6 +330,33 @@ static void matmul_bf16_neon_gemv_range(const float* A,
     }
 }
 
+static void matmul_bf16_neon_gemv_pair_range(const float* input,
+                                             const uint16_t* packed, float* output,
+                                             int width, int first, int last) {
+    int row = first;
+    for (; row + 16 <= last; row += 16) {
+        const auto* weights = packed + static_cast<size_t>(row) * width;
+        float32x4_t sums[2][2]{};
+        // The two output tiles share each activation load. Each output keeps
+        // the same ascending FP32 FMA order as the single-tile kernel.
+        for (int k = 0; k < width; ++k) {
+            const float activation = input[k];
+            for (int tile = 0; tile < 2; ++tile) {
+                const uint16x8_t bits = vld1q_u16(weights + (tile * width + k) * 8);
+                const auto low = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bits), 16));
+                const auto high = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bits), 16));
+                sums[tile][0] = vfmaq_n_f32(sums[tile][0], low, activation);
+                sums[tile][1] = vfmaq_n_f32(sums[tile][1], high, activation);
+            }
+        }
+        for (int tile = 0; tile < 2; ++tile) {
+            vst1q_f32(output + row + tile * 8, sums[tile][0]);
+            vst1q_f32(output + row + tile * 8 + 4, sums[tile][1]);
+        }
+    }
+    matmul_bf16_neon_gemv_range(input, packed, output, width, row, last);
+}
+
 static void matmul_bf16_neon_gemm_range(
     const float* A, const uint16_t* B_packed, float* C,
     int M, int N, int K, int lda, int ldc,
@@ -1104,9 +1131,12 @@ void matmul_dispatch_dense(const Tensor& A, const Tensor& B, Tensor& C,
         const auto* packed =
             static_cast<const uint16_t*>(B.fp32_bf16_data);
         if (M == 1) {
+            const bool paired_tiles = N == 384 && K == 5120 && n_threads > 1;
             auto run = [&](int n_begin, int n_end) {
-                matmul_bf16_neon_gemv_range(
-                    a_ptr, packed, c_ptr, K, n_begin, n_end);
+                if (paired_tiles)
+                    matmul_bf16_neon_gemv_pair_range(a_ptr, packed, c_ptr, K, n_begin, n_end);
+                else
+                    matmul_bf16_neon_gemv_range(a_ptr, packed, c_ptr, K, n_begin, n_end);
                 const auto local = local_activation_range(
                     act_n_begin, act_n_len, n_begin, n_end);
                 if (act != Activation::NONE && local.length != 0) {
