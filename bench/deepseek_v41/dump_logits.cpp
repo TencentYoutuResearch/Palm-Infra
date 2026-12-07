@@ -49,7 +49,11 @@ int main(int argc, char** argv) {
     bool write_logits = true;
     auto forward = [&](const Tensor& hidden, size_t position, auto start) {
         if (!hidden.data) return false;
-        auto logits = engine.run_lmhead_raw(hidden, static_cast<int>(hidden.shape[1]));
+        std::vector<float> logits;
+        {
+            mollm_trace::ScopedEvent head("compute", "lm_head");
+            logits = engine.run_lmhead_raw(hidden, static_cast<int>(hidden.shape[1]));
+        }
         if (logits.size() != 129280 ||
             std::any_of(logits.begin(), logits.end(), [](float value) { return !std::isfinite(value); }))
             return false;
