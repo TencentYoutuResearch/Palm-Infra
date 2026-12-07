@@ -25,6 +25,14 @@ int main(int argc, char** argv) {
         std::any_of(tokens.begin(), tokens.end(), [](int id) { return id < 0 || id >= 129280; }))
         return 1;
 
+    // Replay the same tokens to measure with a warm expert cache. A later
+    // pass can also write logits to check the warm execution path itself.
+    const char* pass_count = std::getenv("MOLLM_V41_PASSES");
+    const int passes = pass_count && *pass_count ? std::atoi(pass_count) : 1;
+    const char* logit_pass = std::getenv("MOLLM_V41_LOGITS_PASS");
+    const int write_pass = logit_pass && *logit_pass ? std::atoi(logit_pass) : 1;
+    if (passes < 1 || write_pass < 1 || write_pass > passes) return 1;
+
     EngineConfig cfg;
     cfg.package_path = argv[1];
     cfg.device = device == "cuda" ? Device::CUDA : Device::CPU;
@@ -65,18 +73,12 @@ int main(int argc, char** argv) {
                   << " ms=" << ms.count() << '\n' << std::flush;
         return bool(output);
     };
-    // MOLLM_V41_PASSES=n replays the same tokens n times in one process. The
-    // first pass fills the expert cache; later passes measure compute with
-    // the experts already resident. Only the first pass writes logits.
-    const char* pass_count = std::getenv("MOLLM_V41_PASSES");
-    const int passes = pass_count && *pass_count ? std::atoi(pass_count) : 1;
-    if (passes < 1) return 1;
     for (int pass = 0; pass < passes; ++pass) {
         if (pass) {
             engine.reset();
             std::cout << "pass=" << pass + 1 << '\n';
         }
-        write_logits = pass == 0;
+        write_logits = pass + 1 == write_pass;
         engine.reset_expert_cache_stats();
         const auto start = std::chrono::steady_clock::now();
         {
