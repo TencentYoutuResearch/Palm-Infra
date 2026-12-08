@@ -463,11 +463,12 @@ void CudaBackend::dispatch(const GraphNode& node,
     if(impl_->retained_verification && node.op_type==OpType::TILE) {
         ++impl_->verify_tiles;
     }
-    if(impl_->retained_verification && impl_->segment_enabled && node.op_type==OpType::TILE &&
+    if(!impl_->recycling_graph_outputs && impl_->retained_verification &&
+       impl_->segment_enabled && node.op_type==OpType::TILE &&
        !inputs.empty() && inputs[0] && inputs[0]->shape[1]==impl_->state_prefix_tokens) {
         impl_->segment_candidate=++impl_->verify_warmups>1 && !impl_->resident_experts.empty();
     }
-    if (impl_->segment_enabled && node.op_type == OpType::TILE &&
+    if (!impl_->recycling_graph_outputs && impl_->segment_enabled && node.op_type == OpType::TILE &&
         !inputs.empty() && inputs[0] && inputs[0]->shape[1] == 1) {
         if (impl_->segment_decode_node != &node) {
             impl_->segment_decode_node = &node;

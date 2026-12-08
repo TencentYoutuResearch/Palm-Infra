@@ -148,7 +148,12 @@ public:
         const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
         Tensor*, Tensor*, ThreadPool*) { return false; }
 
-    // Opt-in stateful lifetime contract. -1 means unknown: retain everything.
+    // While outputs can be recycled within a pass, do not record or replay
+    // a backend graph that assumes stable intermediate addresses. Return the
+    // previous policy so a nested scope can restore it.
+    virtual bool set_graph_output_recycling(bool) { return false; }
+
+    // Stateful lifetime contract. -1 means unknown: retain everything.
     // A nonnegative index names the ONLY mutated/persistent input. The output
     // must have independent storage; every other input and the output are not
     // retained by the backend beyond dispatch's ordered stream work. Returning

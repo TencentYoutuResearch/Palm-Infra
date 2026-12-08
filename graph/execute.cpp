@@ -22,6 +22,25 @@ static bool device_reshape_borrows(const Backend* backend, const Tensor& source,
         (backend && backend->reshape_view_strides(source, target, strides));
 }
 
+namespace {
+class GraphOutputRecyclingScope {
+public:
+    explicit GraphOutputRecyclingScope(Backend* backend) : backend_(backend) {
+        if (backend_) previous_ = backend_->set_graph_output_recycling(true);
+    }
+    ~GraphOutputRecyclingScope() {
+        if (backend_) backend_->set_graph_output_recycling(previous_);
+    }
+
+    GraphOutputRecyclingScope(const GraphOutputRecyclingScope&) = delete;
+    GraphOutputRecyclingScope& operator=(const GraphOutputRecyclingScope&) = delete;
+
+private:
+    Backend* backend_;
+    bool previous_ = false;
+};
+}
+
 // ---------------------------------------------------------------------------
 // DimExpr evaluation — substitute runtime seq_len into a symbolic dim expr.
 // ---------------------------------------------------------------------------
@@ -205,8 +224,10 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
                    node.op_type == OpType::DSV4_SPARSE_ATTN;
         });
     ctx.release_queue.assign(N, {});
+    ctx.node_index_by_id.assign(ctx.graph->runtime.tensors.size(), -1);
     ctx.resolved_inputs.assign(N, {});
     for (size_t i = 0; i < N; ++i) {
+        ctx.node_index_by_id[nodes[i].id] = static_cast<int>(i);
         auto& resolved = ctx.resolved_inputs[i];
         resolved.reserve(nodes[i].inputs.size());
         for (uint32_t input_id : nodes[i].inputs)
@@ -372,7 +393,7 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     const size_t M = (size_t)max_id + 1;
 
     std::vector<int> last_use(M, -1);
-    std::vector<int> node_index(M, -1);
+    const auto& node_index = ctx.node_index_by_id;
     std::vector<uint8_t> keep(M, 0);
 
     auto is_view_like = [&](OpType op) {
@@ -385,7 +406,6 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
 
     for (size_t i = 0; i < N; ++i) {
         const auto& node = nodes[i];
-        node_index[node.id] = static_cast<int>(i);
         // Dead materialized outputs can be released at their creation.
         last_use[node.id] = std::max(last_use[node.id], static_cast<int>(i));
         for (uint32_t input_id : node.inputs)
@@ -413,6 +433,8 @@ void prepare_execution(ExecContext& ctx, bool prepare_backend_plan) {
     // producers reached through view chains. This intentionally over-retains.
     // Diagnostic exception: explicit backend contracts classify mutable state
     // inputs and read-only operands/independent output. Unknown fails closed.
+    const GraphOutputRecyclingScope planning_scope(
+        ctx.stateful_readonly_last_use ? ctx.backend : nullptr);
     for (uint32_t id : protected_stateful_nodes) {
         const auto& stateful=nodes[node_index[id]];
         const uint64_t mutable_inputs=ctx.stateful_readonly_last_use && ctx.backend
@@ -677,6 +699,8 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
     const bool reuse_workspace =
         (ctx.reuse_static_workspace && !has_dynamic) ||
         (has_dynamic && same_shape_workspace);
+    const GraphOutputRecyclingScope recycling_scope(
+        !reuse_workspace && ctx.stateful_readonly_last_use ? ctx.backend : nullptr);
 
     const std::vector<uint32_t> empty_release_batch;
     if (first_node_index == 0) {
@@ -1430,19 +1454,19 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
         std::vector<uint8_t> rel_borrowed(rels.size(), 0);
         for (size_t r = 0; r < rels.size(); r++) {
             uint32_t rel_id = rels[r];
-            if (rel_id >= nodes.size()) continue;
-            auto op = nodes[rel_id].op_type;
+            const auto& producer = nodes[ctx.node_index_by_id[rel_id]];
+            auto op = producer.op_type;
             if (op == OpType::SLICE || op == OpType::PERMUTE) {
                 rel_borrowed[r] = 1;
-            } else if (op == OpType::RESHAPE && !nodes[rel_id].inputs.empty()) {
+            } else if (op == OpType::RESHAPE && !producer.inputs.empty()) {
                 auto& t = tensors[rel_id];
-                const Tensor& src = tensors[nodes[rel_id].inputs[0]];
+                const Tensor& src = tensors[producer.inputs[0]];
                 rel_borrowed[r] = (device_resident ? device_reshape_borrows(ctx.backend, src, t)
                                                    : t.shares_storage_with(src)) ? 1 : 0;
             } else if (op == OpType::CONTIGUOUS &&
-                       !nodes[rel_id].inputs.empty()) {
+                       !producer.inputs.empty()) {
                 const Tensor& src =
-                    tensors[nodes[rel_id].inputs[0]];
+                    tensors[producer.inputs[0]];
                 rel_borrowed[r] =
                     device_resident && src.is_contiguous() ? 1 : 0;
             }
@@ -1450,22 +1474,13 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
 
         for (size_t r = 0; r < rels.size(); r++) {
             uint32_t rel_id = rels[r];
+            if (!segmented && static_cast<int>(i) == stop_after_node_index && rel_id == node.id)
+                continue;
             auto& t = tensors[rel_id];
-            if (rel_id < nodes.size()) {
-                auto op = nodes[rel_id].op_type;
-                if (op == OpType::INPUT || op == OpType::CONSTANT)
-                    continue;
-                if (rel_borrowed[r]) {
-                    t.data = nullptr;
-                    t.device.buffer = nullptr;
-                    t.device.offset = 0;
-                    t.mem_type = MemoryType::NONE;
-                    t.owner_id = 0;
-                    t.storage_id = 0;
-                    continue;
-                }
-            }
-            if (t.data && t.mem_type == MemoryType::POOLED && t.nbytes() > 0) {
+            auto op = nodes[ctx.node_index_by_id[rel_id]].op_type;
+            if (op == OpType::INPUT || op == OpType::CONSTANT)
+                continue;
+            if (!rel_borrowed[r] && t.data && t.mem_type == MemoryType::POOLED && t.nbytes() > 0) {
                 if (!device_resident && t.owner_id != 0 && t.owner_id != pool->id()) {
                     std::fprintf(stderr,
                                  "execute_graph: owner mismatch in release_queue for node %u (%p owner=%u pool=%u)\n",
@@ -1475,13 +1490,15 @@ static void execute_graph_impl(ExecContext& ctx, int stop_after_node_index,
                     return;
                 }
                 ctx.backend->free_output(t, pool);
-                t.data     = nullptr;
-                t.device.buffer = nullptr;
-                t.device.offset = 0;
-                t.mem_type = MemoryType::NONE;
-                t.owner_id = 0;
-                t.storage_id = 0;
+            } else if (!rel_borrowed[r]) {
+                continue;
             }
+            t.data = nullptr;
+            t.device.buffer = nullptr;
+            t.device.offset = 0;
+            t.mem_type = MemoryType::NONE;
+            t.owner_id = 0;
+            t.storage_id = 0;
         }
 
         if(defer_mul)pending_mul=static_cast<int32_t>(i);

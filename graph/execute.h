@@ -52,12 +52,11 @@ struct ExecContext {
     // Keep materialized tensors alive for dynamic graphs only when the runtime
     // shape key is exactly the same as the previous execution.
     bool          reuse_same_shape_workspace = false;
-    // Experimental planner: retain every stateful op and all its storage
-    // dependencies, but permit last-use reclamation for unrelated nodes.
+    // Retain unknown stateful ops and their storage dependencies, while
+    // permitting last-use reclamation for unrelated nodes.
     bool          conservative_stateful_liveness = false;
-    // Diagnostic only: honor explicit backend state/output lifetime contracts.
-    // Requires conservative_stateful_liveness; engine selection test-only,
-    // prefill-only with bounded shape/memory guards and no captured segments.
+    // Honor backend contracts for stateful ops with independent outputs.
+    // Requires conservative_stateful_liveness.
     bool          stateful_readonly_last_use = false;
     // Opt-in: fuse only complete producer/consumer chains inside a segment.
     bool          segment_fusions_enabled = false;
@@ -84,6 +83,7 @@ struct ExecContext {
 
     // liveness: release_queue[i] = nodes that can be freed after node i
     std::vector<std::vector<uint32_t>> release_queue;
+    std::vector<int> node_index_by_id;
     // Node input Tensor addresses are stable after graph_load(). Resolve them
     // once instead of allocating a temporary vector for every node/token.
     std::vector<std::vector<const Tensor*>> resolved_inputs;
@@ -129,6 +129,14 @@ struct ExecContext {
     int segment_seq = -1, segment_batch = -1, segment_padded_seq = -1;
     bool segment_static_padded = false;
 };
+
+// Reuse backing buffers according to last use within an ordinary prefill.
+// Captured verification can still explicitly preserve its output workspace.
+inline void configure_prefill_liveness(ExecContext& ctx) {
+    ctx.reuse_same_shape_workspace = false;
+    ctx.conservative_stateful_liveness = true;
+    ctx.stateful_readonly_last_use = true;
+}
 
 void reset_profile_stats(ExecContext& ctx);
 

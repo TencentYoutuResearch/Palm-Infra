@@ -2,6 +2,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/backend_internal.h"
+#include "graph/stateful_lifetime.h"
 #include "backends/cuda/device_runtime.h"
 #include "backends/cuda/state_prefix_plan.h"
 #include "kernels/cpu/models/deepseek_v4_attention.h"
@@ -568,18 +569,30 @@ void CudaBackend::begin_execution() {
     }
 }
 
+bool CudaBackend::set_graph_output_recycling(bool enabled) {
+    const bool previous = impl_->recycling_graph_outputs;
+    if (enabled && !previous) finish_decode_segment();
+    impl_->recycling_graph_outputs = enabled;
+    return previous;
+}
+
 uint64_t CudaBackend::independent_stateful_mutable_inputs(const GraphNode& node) const {
-    if(!impl_->segment_enabled&&node.op_type==OpType::QSA_INDEXER&&
+    const bool can_recycle = !impl_->segment_enabled || impl_->recycling_graph_outputs;
+    if (can_recycle) {
+        const auto shared = mollm::detail::shared_stateful_inputs(node);
+        if (shared != UINT64_MAX) return shared;
+    }
+    if(can_recycle&&node.op_type==OpType::QSA_INDEXER&&
        node.out_prec==Precision::INT32&&node.inputs.size()==8)
         return (uint64_t(1)<<4)|(uint64_t(1)<<5);
-    if (!impl_->segment_enabled && node.out_prec == Precision::FP32 &&
+    if (can_recycle && node.out_prec == Precision::FP32 &&
         node.op_type == OpType::QK_RMS_NORM_ROPE && node.inputs.size() == 6) {
         // This fused normalization/rotation is read-only despite the generic
         // planner grouping it with stateful ops. Native and staged reference
         // paths write an independent destination and retain no operand owners.
         return 0;
     }
-    if (!impl_->segment_enabled && node.out_prec == Precision::FP32 &&
+    if (can_recycle && node.out_prec == Precision::FP32 &&
         (node.op_type == OpType::SDPA || node.op_type == OpType::QSA_SDPA) &&
         (node.inputs.size() == 6 || node.inputs.size() == 7)) {
         // Native SDPA stores into K/V and a separately allocated destination.
@@ -595,7 +608,7 @@ uint64_t CudaBackend::independent_stateful_mutable_inputs(const GraphNode& node)
 int CudaBackend::independent_stateful_mutable_input(const GraphNode& node) const {
     // Cached decode segments may retain operand addresses beyond dispatch.
     // Fail closed even for non-engine callers until that lifetime is proved.
-    if(impl_->segment_enabled)return -1;
+    if (impl_->segment_enabled && !impl_->recycling_graph_outputs) return -1;
     // dispatch.cu writes destination separately from state; prefix snapshots
     // retain state/prefix allocations, never qkv/input or destination buffers.
     // The explicit host reference fallback also writes an independent output.
@@ -1475,7 +1488,7 @@ bool CudaBackend::try_decode_segment(const GraphNode& node,
     uint64_t fusion_tag, const void* fusion_weight, const void* fusion_cache) {
     // Prefix buffers are scoped leases; never cache their addresses in a
     // persistent decode segment or replay a graph that omits prefix stores.
-    if (attention_cache_only_ ||
+    if (attention_cache_only_ || impl_->recycling_graph_outputs ||
         (impl_->state_prefix_tokens > 0 &&
          !(impl_->retained_verification && impl_->verify_prefix_bank_active &&
            !impl_->verify_prefix_bank.empty() &&

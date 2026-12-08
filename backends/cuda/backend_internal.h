@@ -675,6 +675,7 @@ struct CudaBackend::Impl : HostMoeFfn {
     // Preserve user/build policy while logical prefill temporarily suspends
     // capture and permits stream-ordered intermediate reclamation.
     const bool segment_requested = segment_enabled;
+    bool recycling_graph_outputs = false;
 
     ~Impl() {
         if (fp8_attention_packed_weights)

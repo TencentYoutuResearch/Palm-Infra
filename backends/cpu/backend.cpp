@@ -1,6 +1,7 @@
 #include "kernels/cpu/models/deepseek_v41.h"
 #include "kernels/cpu/models/deepseek_v4_attention.h"
 #include "backends/cpu/backend.h"
+#include "graph/stateful_lifetime.h"
 #include "backends/cpu/attention_ops.h"
 #include "backends/cpu/deepseek_v4_ops.h"
 #include "backends/cpu/layout_ops.h"
@@ -24,6 +25,21 @@
 
 void CPUBackend::begin_execution() {
     matmul_reset_activation_cache();
+}
+
+uint64_t CPUBackend::independent_stateful_mutable_inputs(const GraphNode& node) const {
+    if (node.op_type == OpType::SDPA && node.inputs.size() >= 4) {
+        if (graph_params::get_i32(node.params, 0, 2) != 2) return 0;
+        if (node.inputs.size() >= 6) return (uint64_t(1) << 4) | (uint64_t(1) << 5);
+    }
+    const auto shared = mollm::detail::shared_stateful_inputs(node);
+    return shared != UINT64_MAX ? shared : Backend::independent_stateful_mutable_inputs(node);
+}
+
+int CPUBackend::independent_stateful_mutable_input(const GraphNode& node) const {
+    if (node.op_type == OpType::SHORTCONV && node.inputs.size() == 3) return 2;
+    if (node.op_type == OpType::GATED_DELTANET_PREFILL && node.inputs.size() == 8) return 7;
+    return -1;
 }
 
 // ---------------------------------------------------------------------------

@@ -15,6 +15,8 @@ public:
     void clear_dispatch_error() override { dispatch_failed_ = false; }
     void begin_execution() override;
     bool dispatch_failed() const override { return dispatch_failed_; }
+    int independent_stateful_mutable_input(const GraphNode& node) const override;
+    uint64_t independent_stateful_mutable_inputs(const GraphNode& node) const override;
     Precision kv_cache_precision(Precision requested) const override {
         if (requested == Precision::FP16 &&
             !mollm::cpu::capabilities().fp16_kv_cache)

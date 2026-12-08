@@ -907,14 +907,27 @@ void test_stateful_conservative_execution() {
     public:
         int state_index=2;
         mutable int queries=0;
+        bool recycling = false;
+        bool recycled_in_dispatch = false;
+        bool set_graph_output_recycling(bool enabled) override {
+            const bool previous = recycling;
+            recycling = enabled;
+            return previous;
+        }
         int independent_stateful_mutable_input(const GraphNode& node) const override {
+            check(recycling, "stateful contract sees the recycling policy during planning");
             ++queries;
             return node.op_type==OpType::SHORTCONV && node.inputs.size()==3 ? state_index : -1;
         }
+        void dispatch(const GraphNode& node, const std::vector<const Tensor*>& inputs,
+                      Tensor* output, ThreadPool* pool) override {
+            if (node.op_type == OpType::SHORTCONV) recycled_in_dispatch = recycling;
+            CPUBackend::dispatch(node, inputs, output, pool);
+        }
     };
     std::vector<std::vector<float>> reference_outputs, reference_states;
-    for (int mode : {0,1,2,3,4,5}) {
-        const bool planned=mode!=0 && mode!=5, contract=mode>=2, reclaim=mode==2;
+    for (int mode : {0,1,2,3,4,5,6}) {
+        const bool planned=mode!=0 && mode!=5, contract=mode>=2, reclaim=mode==2 || mode==6;
         Graph graph; graph.nodes.resize(9); graph.runtime.tensors.resize(9);
         for (uint32_t i = 0; i < 9; ++i) {
             auto& node = graph.nodes[i]; node.id = i;
@@ -932,6 +945,15 @@ void test_stateful_conservative_execution() {
         graph.nodes[7].op_type = OpType::ADD; graph.nodes[7].inputs = {6, 6};
         graph.nodes[8].op_type = OpType::ADD; graph.nodes[8].inputs = {5, 5};
         graph.graph_inputs = {0, 1, 2}; graph.graph_outputs = {8};
+        const auto storage_id = [mode](uint32_t index) {
+            // Keep the graph topological while testing a view and its owner
+            // whose tensor IDs differ from their execution positions.
+            return mode == 6 && index >= 3 && index <= 5 ? 8 - index : index;
+        };
+        for (auto& node : graph.nodes) {
+            node.id = storage_id(node.id);
+            for (auto& id : node.inputs) id = storage_id(id);
+        }
         std::vector<float> weights(16), state(12), input(20);
         for (size_t i = 0; i < weights.size(); ++i) weights[i] = .03f * (i + 1);
         for (size_t i = 0; i < state.size(); ++i) state[i] = .01f * i;
@@ -940,7 +962,9 @@ void test_stateful_conservative_execution() {
         ctx.graph = &graph; ctx.backend = &backend; ctx.pool = &pool;
         ctx.conservative_stateful_liveness = planned;
         ctx.stateful_readonly_last_use = contract;
+        if (mode == 6) configure_prefill_liveness(ctx);
         prepare_execution(ctx);
+        check(!backend.recycling, "planning restores the backend recycling policy");
         check(backend.queries==(planned && contract ? 1 : 0),
               "state contract queried only under both explicit planner opt-ins");
         for (int pass = 0; pass < 3; ++pass) {
@@ -954,6 +978,8 @@ void test_stateful_conservative_execution() {
                 3, 4, 1, 1, state.data());
             ctx.runtime_seq_len = rows; inject_runtime_shapes(ctx); execute_graph(ctx);
             check(!ctx.execution_failed, "stateful liveness repeated execution succeeds");
+            check(backend.recycled_in_dispatch == contract && !backend.recycling,
+                  "stateful execution scopes the recycling policy to the pass");
             const auto& output = graph.runtime.tensors[8];
             check(output.data != nullptr, "stateful liveness result stays materialized");
             if (!output.data) continue;
@@ -964,7 +990,9 @@ void test_stateful_conservative_execution() {
                       "conservative stateful output bytes match deferred cleanup");
                 check(std::memcmp(state.data(), reference_states[pass].data(), state.size() * sizeof(float)) == 0,
                       "persistent convolution state bytes match deferred cleanup");
-                check(reclaim ? (!graph.runtime.tensors[3].data && !graph.runtime.tensors[4].data && !graph.runtime.tensors[5].data)
+                check(reclaim ? (!graph.runtime.tensors[storage_id(3)].data &&
+                                 !graph.runtime.tensors[storage_id(4)].data &&
+                                 !graph.runtime.tensors[storage_id(5)].data)
                                : (graph.runtime.tensors[3].data && graph.runtime.tensors[5].data),
                       "stateful contract releases read-only producer/view/output, default retains");
                 check(planned ? (!graph.runtime.tensors[6].data && !graph.runtime.tensors[7].data)

@@ -39,6 +39,7 @@ public:
     bool dispatch_moe_pair(const GraphNode& node,
         const std::vector<const Tensor*>& a, const std::vector<const Tensor*>& b,
         Tensor* output_a, Tensor* output_b, ThreadPool* pool) override;
+    bool set_graph_output_recycling(bool enabled) override;
     int independent_stateful_mutable_input(const GraphNode& node) const override;
     uint64_t independent_stateful_mutable_inputs(const GraphNode& node) const override;
     bool supports_sigmoid_gr_reduce_fusion() const override;

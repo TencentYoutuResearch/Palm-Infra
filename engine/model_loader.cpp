@@ -1765,14 +1765,10 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         return false;
     }
     exec_ctx_prefill_.reuse_static_workspace = false;
-    exec_ctx_prefill_.reuse_same_shape_workspace = true;
-    exec_ctx_prefill_.conservative_stateful_liveness = false;
-    exec_ctx_prefill_.stateful_readonly_last_use = false;
-    exec_ctx_prefill_.conservative_liveness_seq_limit = 0;
-    // Retaining every materialized node is useful for repeated small shapes,
-    // but can dominate memory for long CUDA prefill. Opt out without changing
-    // decode/MTP workspace policy or weight layout. Freed device allocations
-    // remain reusable in the backend pool; this is not a global memory cap.
+    configure_prefill_liveness(exec_ctx_prefill_);
+    // Keep the explicit diagnostic admission bounds and support the legacy
+    // retained-workspace mode for CUDA comparisons. Ordinary prefill returns
+    // temporary buffers to the backend pool according to the graph plan.
     if (cfg_.device == Device::CUDA) {
         if (cfg_.cuda_prefill_reclaim) {
             // Bounded reclamation: do not allow arbitrary large sequences
@@ -1802,6 +1798,10 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
             exec_ctx_prefill_.reuse_same_shape_workspace = false;
             std::fprintf(stderr,
                 "Engine: CUDA prefill cross-call workspace retention disabled\n");
+        } else if (reuse && std::strcmp(reuse, "1") == 0 && !cfg_.cuda_prefill_reclaim) {
+            exec_ctx_prefill_.reuse_same_shape_workspace = true;
+            exec_ctx_prefill_.conservative_stateful_liveness = false;
+            exec_ctx_prefill_.stateful_readonly_last_use = false;
         }
     }
     exec_ctx_decode_.reuse_static_workspace = true;

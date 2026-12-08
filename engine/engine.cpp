@@ -1358,7 +1358,7 @@ Tensor LLMEngine::prefill_hidden_paired(const std::vector<int>& token_ids, int f
         tile.ctx.backend = backend;
         tile.ctx.thread_pool = &thread_pool_;
         tile.ctx.runtime_seq_len = tile.count;
-        tile.ctx.conservative_stateful_liveness = true;
+        configure_prefill_liveness(tile.ctx);
         tile.ctx.segment_fusions_enabled = true;
         prepare_execution(tile.ctx);
         inject_runtime_shapes(tile.ctx);
