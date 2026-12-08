@@ -34,6 +34,7 @@ struct RuntimeOptions {
     // Leave a demand-cached MoE call with a missing expert to the CPU kernel
     // instead of requesting its experts and waiting for them on the GPU path.
     bool disable_moe_demand_wait = false;        // MOLLM_CUDA_DISABLE_MOE_DEMAND_WAIT
+    bool disable_v41_dspark_reduce = false;      // MOLLM_CUDA_DISABLE_V41_DSPARK_REDUCTION
 
     // Opt-ins (exactly "1").
     bool dense_prefill_fp32_reference = false; // MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE
@@ -118,6 +119,7 @@ inline RuntimeOptions read_runtime_options() {
     options.disable_resident_routes = set("MOLLM_CUDA_DISABLE_RESIDENT_ROUTES");
     options.disable_moe_graphs = set("MOLLM_CUDA_DISABLE_MOE_GRAPHS");
     options.disable_moe_demand_wait = set("MOLLM_CUDA_DISABLE_MOE_DEMAND_WAIT");
+    options.disable_v41_dspark_reduce = set("MOLLM_CUDA_DISABLE_V41_DSPARK_REDUCTION");
 
     options.dense_prefill_fp32_reference = one("MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE");
     options.v41_decode_graph = one("MOLLM_CUDA_V41_DECODE_GRAPH");

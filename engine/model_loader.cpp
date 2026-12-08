@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_set>
@@ -29,6 +30,105 @@
 #include <unistd.h>
 
 namespace {
+
+bool attach_dspark_target_states(Graph& graph, const std::vector<int>& layers) {
+    if (layers.empty() || layers.front() < 0 || graph.graph_outputs.empty() ||
+        std::adjacent_find(layers.begin(), layers.end(), std::greater_equal<int>()) != layers.end() ||
+        std::none_of(graph.nodes.begin(), graph.nodes.end(), [](const GraphNode& node) {
+            return node.op_type == OpType::DSV41_INDEX;
+        })) return false;
+    std::vector<uint32_t> residuals;
+    int copies = 0;
+    int hidden = 0;
+    for (const int layer : layers) {
+        const std::string weight_ref = "./layer_" + std::to_string(layer) + "_hc_attn_fn.weights";
+        const GraphNode* match = nullptr;
+        for (const auto& node : graph.nodes) {
+            if (node.op_type != OpType::HC_PRE || node.inputs.size() < 4) continue;
+            const auto& weight = graph.nodes[node.inputs[1]];
+            if (weight.op_type != OpType::CONSTANT || weight.params.str.empty() ||
+                weight.params.str[0] != weight_ref) continue;
+            if (match) return false;
+            match = &node;
+        }
+        if (!match || match->params.i32.size() < 2 || match->params.i32[0] <= 0 ||
+            match->params.i32[1] <= 0) return false;
+        if (residuals.empty()) {
+            hidden = match->params.i32[0];
+            copies = match->params.i32[1];
+        }
+        const auto& residual = graph.nodes[match->inputs[0]];
+        if (match->params.i32[0] != hidden || match->params.i32[1] != copies ||
+            residual.out_prec != Precision::FP32 || residual.out_shape[0] != int64_t(hidden) * copies ||
+            residual.out_shape[2] != 1 || residual.out_shape[3] != 1 ||
+            (!residuals.empty() && residual.id <= residuals.back())) return false;
+        residuals.push_back(residual.id);
+    }
+
+    constexpr auto nodes_key = "dspark_target_state_nodes";
+    constexpr auto copies_key = "dspark_target_state_copies";
+    std::string capture_ids;
+    const auto append_id = [&](uint32_t id) {
+        if (!capture_ids.empty()) capture_ids += ',';
+        capture_ids += std::to_string(id);
+    };
+    if (graph.metadata.count(nodes_key) || graph.metadata.count(copies_key)) {
+        // A package may already export the draft inputs. Verify that they
+        // are the taps requested by the checkpoint before using it.
+        for (uint32_t residual : residuals) {
+            const auto tap = std::find_if(graph.graph_outputs.begin(), graph.graph_outputs.end(), [&](uint32_t id) {
+                const auto& node = graph.nodes[id];
+                return node.op_type == OpType::CONTIGUOUS && node.inputs.size() == 1 && node.inputs[0] == residual;
+            });
+            if (tap == graph.graph_outputs.end()) return false;
+            append_id(*tap);
+        }
+        const auto node_meta = graph.metadata.find(nodes_key);
+        const auto copy_meta = graph.metadata.find(copies_key);
+        return node_meta != graph.metadata.end() && copy_meta != graph.metadata.end() &&
+               node_meta->second == capture_ids && copy_meta->second == std::to_string(copies);
+    }
+
+    // Match the converter: materialize each incoming residual in place in
+    // the node order so its lifetime does not extend to the final layer.
+    std::vector<uint32_t> remapped(graph.nodes.size());
+    size_t next_tap = 0;
+    for (size_t i = 0; i < graph.nodes.size(); ++i) {
+        remapped[i] = uint32_t(i + next_tap);
+        if (next_tap < residuals.size() && i == residuals[next_tap]) ++next_tap;
+    }
+    std::vector<GraphNode> nodes;
+    std::vector<uint32_t> taps;
+    nodes.reserve(graph.nodes.size() + residuals.size());
+    next_tap = 0;
+    for (size_t i = 0; i < graph.nodes.size(); ++i) {
+        auto node = std::move(graph.nodes[i]);
+        node.id = remapped[i];
+        for (auto& input : node.inputs) input = remapped[input];
+        nodes.push_back(std::move(node));
+        if (next_tap == residuals.size() || i != residuals[next_tap]) continue;
+        const auto& source = nodes.back();
+        GraphNode tap;
+        tap.id = uint32_t(nodes.size());
+        tap.op_type = OpType::CONTIGUOUS;
+        tap.inputs = {source.id};
+        tap.out_prec = source.out_prec;
+        std::copy_n(source.out_shape, 4, tap.out_shape);
+        std::copy_n(source.dim_expr, 4, tap.dim_expr);
+        taps.push_back(tap.id);
+        append_id(tap.id);
+        nodes.push_back(std::move(tap));
+        ++next_tap;
+    }
+    for (auto& id : graph.graph_inputs) id = remapped[id];
+    for (auto& id : graph.graph_outputs) id = remapped[id];
+    graph.graph_outputs.insert(graph.graph_outputs.end() - 1, taps.begin(), taps.end());
+    graph.nodes = std::move(nodes);
+    graph.runtime.tensors.resize(graph.nodes.size());
+    graph.metadata.emplace(nodes_key, std::move(capture_ids));
+    graph.metadata.emplace(copies_key, std::to_string(copies));
+    return true;
+}
 
 enum class PersistentInputKind {
     NONE,
@@ -630,6 +730,11 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
         }
         std::fprintf(stderr, "Engine: attached QSA companion to %s graph (context=%d)\n",
                      &g == &graph_prefill_ ? "prefill" : "decode", cfg_.n_ctx);
+    }
+    if (!cfg_.dspark_target_layers.empty() && (&g == &graph_prefill_ || &g == &graph_decode_) &&
+        !attach_dspark_target_states(g, cfg_.dspark_target_layers)) {
+        std::fprintf(stderr, "Engine: cannot bind DSpark target layers in %s\n", path);
+        return false;
     }
 
     // Old Qwen4 packages already contain the pre-collapse HC tensor. Retain

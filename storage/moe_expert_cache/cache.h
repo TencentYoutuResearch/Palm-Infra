@@ -421,7 +421,8 @@ private:
                                      const Entry* current, VictimKey current_key) const;
     static ByteBuffer& component_buffer(Entry& entry, uint8_t component);
     static const ByteBuffer& component_buffer(const Entry& entry, uint8_t component);
-    static unsigned read_group_size(const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down, int expert);
+    static unsigned read_group_size(const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down,
+                                    int expert, bool mapped_host = false);
     static uint64_t component_offset(const Entry& entry, uint8_t component);
     void enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
                                     bool low_priority = false);

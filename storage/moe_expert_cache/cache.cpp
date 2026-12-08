@@ -669,7 +669,7 @@ bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
             // Component offsets are affine in expert ID. Adjacency at both
             // endpoints guarantees it for every expert of this layer.
             for (int id : {0, gate->spec.num_experts - 1})
-                group_width = std::min(group_width, read_group_size(gate->spec, down->spec, id));
+                group_width = std::min(group_width, read_group_size(gate->spec, down->spec, id, mapped));
         }
         if (size_t(gate->spec.num_experts) > SIZE_MAX - experts) return false;
         experts += gate->spec.num_experts;
@@ -1125,7 +1125,7 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
             entry->pool = demand_slots_.get();
         }
         const bool mapped = demand_slots_->mapped_host;
-        const unsigned width = mapped ? read_group_size(gate_up->spec, down->spec, expert) : 1;
+        const unsigned width = mapped ? read_group_size(gate_up->spec, down->spec, expert, mapped) : 1;
         const size_t alignment = demand_slots_->file_alignment;
         for (unsigned first = 0; first < 4; first += width) {
             const size_t prefix = demand_slots_->sizes[first]

@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 
 import torch
@@ -135,8 +136,9 @@ def replay_branches(checkpoint, model, runtime_dump, tokens, device):
     return hooks, results
 
 
-def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_stages=None,
-        runtime_dump=None, branch_report=None, kernels="torch"):
+def load_model(checkpoint, sequence, device, kernels, *, enable_dspark=False,
+               draft_only=False, draft_experts=None, pack_draft_gate_up=False, draft_head_bf16=False,
+               draft_io=None, pack_draft_upload=False, draft_markov_native=False):
     from tokenizers import Tokenizer
 
     # Preserve FP32 reductions through the PyTorch replacements for the
@@ -172,9 +174,11 @@ def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_st
         official.sparse_attn = sparse_attn_by_head
 
     args = json.loads((root / "inference/config.json").read_text())
-    args.update(max_batch_size=1, max_seq_len=max(len(tokens), 128), temperature=0,
-                n_mtp_layers=0, dspark_block_size=0, vision_n_layers=0,
-                dspark_target_layer_ids=[])
+    draft_width = args["dspark_block_size"] if enable_dspark else 0
+    args.update(max_batch_size=1, max_seq_len=max(sequence + draft_width, 128),
+                temperature=0, vision_n_layers=0)
+    if not enable_dspark:
+        args.update(n_mtp_layers=0, dspark_block_size=0, dspark_target_layer_ids=[])
     tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
     class TokenizerAdapter:
         backend_tokenizer = tokenizer
@@ -186,32 +190,147 @@ def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_st
     torch.set_default_dtype(torch.bfloat16)
     with torch.device("meta"):
         model = official.Transformer(official.ModelArgs(**args), TokenizerAdapter())
+    model.fuse_draft_gate_up = pack_draft_gate_up
+    model.draft_swiglu = None
+    if draft_head_bf16 and (not draft_only or torch.device(device).type != "cuda" or official.world_size != 1):
+        raise ValueError("the BF16 draft head requires a CUDA draft on one device")
+    markov = None
+    if draft_markov_native:
+        if not draft_only or not enable_dspark or torch.device(device).type != "cuda" or official.world_size != 1:
+            raise ValueError("the native Markov projection requires a CUDA DSpark draft on one device")
+        markov = model.mtp[-1].markov_head
+    if pack_draft_upload and (not draft_only or not pack_draft_gate_up or draft_experts is None
+                              or kernels != "tilelang" or torch.device(device).type != "cuda"):
+        raise ValueError("packing the draft upload requires the retained CUDA gate/up cache")
     official.precompute_freqs_cis.cache_clear()
-    model.engram_hash = official.NgramHashState(official.ModelArgs(**args), model.engram_layout, TokenizerAdapter()).to(device)
+    if not draft_only:
+        model.engram_hash = official.NgramHashState(official.ModelArgs(**args), model.engram_layout, TokenizerAdapter()).to(device)
 
     byte_types = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.uint8,
                   "F8_E4M3": torch.float8_e4m3fn, "F8_E8M0": torch.float8_e8m0fnu}
 
+    def tensor_bytes(name, weight):
+        if draft_io is not None and name.startswith("mtp.") and ".ffn.experts." in name:
+            start = time.perf_counter()
+            data = read(weight.source)
+            draft_io["read_ms"] += (time.perf_counter() - start) * 1000
+            draft_io["bytes"] += len(data)
+            draft_io["reads"] += 1
+        else:
+            data = read(weight.source)
+        return data
+
     def tensor(name):
         weight = checkpoint.index.tensor(name)
-        return torch.frombuffer(bytearray(read(weight.source)), dtype=byte_types[weight.dtype]).reshape(weight.shape)
+        return torch.frombuffer(bytearray(tensor_bytes(name, weight)),
+                                dtype=byte_types[weight.dtype]).reshape(weight.shape)
+
+    def fp4_weight(prefix, key):
+        name = f"{prefix}.{key}"
+        if draft_experts is not None and name in draft_experts:
+            return draft_experts[name]
+        start = time.perf_counter() if draft_io is not None else None
+        codes = tensor(f"{name}.weight").to(device=device)
+        weight = codes.view(torch.float4_e2m1fn_x2)
+        weight.scale = tensor(f"{name}.scale").to(device=device)
+        if draft_experts is not None and prefix.startswith("mtp."):
+            draft_experts[name] = weight
+        if start is not None and prefix.startswith("mtp."):
+            draft_io["prepare_ms"] += (time.perf_counter() - start) * 1000
+        return weight
+
+    def cache_draft_gate_up(prefix, codes, factors, code_rows, scale_rows):
+        packed = codes.view(torch.float4_e2m1fn_x2)
+        packed.scale = factors
+        # The separate projection sees identical code and scale row ranges.
+        gate, up = [part.view(packed.dtype) for part in codes.split(code_rows)]
+        gate.scale, up.scale = factors.split(scale_rows)
+        draft_experts[f"{prefix}.gate_up"] = packed, gate, up
+
+    def upload_draft_expert(prefix):
+        names = [f"{prefix}.{key}.{part}" for part in ("weight", "scale") for key in ("w1", "w3", "w2")]
+        tensors = [checkpoint.index.tensor(name) for name in names]
+        buffers = [tensor_bytes(name, weight) for name, weight in zip(names, tensors, strict=True)]
+        sizes = [len(buffer) for buffer in buffers]
+        if any(size % 16 for size in sizes):
+            raise ValueError(f"unaligned packed expert data for {prefix}")
+        uploaded = torch.frombuffer(bytearray().join(buffers), dtype=torch.uint8).to(device=device)
+        gate_bytes, up_bytes, down_bytes, gate_scale_bytes, up_scale_bytes, down_scale_bytes = sizes
+        gate_rows, up_rows, down, gate_scale, up_scale, down_scale = tensors
+        gate_up, down_codes, gate_up_scales, down_factors = uploaded.split(
+            (gate_bytes + up_bytes, down_bytes, gate_scale_bytes + up_scale_bytes, down_scale_bytes))
+        cache_draft_gate_up(
+            prefix, gate_up.view(-1, gate_rows.shape[1]),
+            gate_up_scales.view(byte_types[gate_scale.dtype]).view(-1, gate_scale.shape[1]),
+            [gate_rows.shape[0], up_rows.shape[0]], [gate_scale.shape[0], up_scale.shape[0]])
+        weight = down_codes.view(torch.float4_e2m1fn_x2).view(down.shape)
+        weight.scale = down_factors.view(byte_types[down_scale.dtype]).view(down_scale.shape)
+        draft_experts[f"{prefix}.w2"] = weight
+
+    def draft_gate_up(prefix):
+        name = f"{prefix}.gate_up"
+        if name not in draft_experts:
+            start = time.perf_counter() if draft_io is not None else None
+            if pack_draft_upload:
+                upload_draft_expert(prefix)
+            else:
+                rows = [tensor(f"{prefix}.{key}.weight") for key in ("w1", "w3")]
+                scales = [tensor(f"{prefix}.{key}.scale") for key in ("w1", "w3")]
+                codes = torch.cat(rows).to(device=device)
+                factors = torch.cat([scale.view(torch.uint8) for scale in scales]).to(device=device)
+                cache_draft_gate_up(prefix, codes, factors.view(scales[0].dtype),
+                                    [w.shape[0] for w in rows], [s.shape[0] for s in scales])
+            if start is not None:
+                draft_io["prepare_ms"] += (time.perf_counter() - start) * 1000
+        return draft_experts[name]
+
+    def packed_draft_weights(prefix):
+        return draft_gate_up(prefix)[0], fp4_weight(prefix, "w2")
 
     def load_module(module, prefix):
         for name, value in module.named_parameters(recurse=False):
             key = prefix + name
             data = tensor(key)
+            dtype = value.dtype
+            if draft_head_bf16 and module is model.head and name == "weight":
+                if data.dtype != torch.bfloat16:
+                    raise ValueError("the draft head must have BF16 checkpoint weights")
+                dtype = data.dtype
+            if markov is not None and module is markov.head and name == "weight":
+                if data.dtype == torch.bfloat16 and data.shape == (129280, 256):
+                    dtype = data.dtype
             if name == "weight" and isinstance(module, official.Linear) and value.dtype == torch.bfloat16 and data.dtype == torch.float8_e4m3fn:
                 data = dense_fp8(data, tensor(prefix + "scale")).bfloat16()
-            setattr(module, name, torch.nn.Parameter(data.to(device=device, dtype=value.dtype), requires_grad=False))
+            setattr(module, name, torch.nn.Parameter(data.to(device=device, dtype=dtype), requires_grad=False))
         if isinstance(module, official.Linear) and module.scale is not None:
             module.weight.scale = module.scale
 
     for name, module in model.named_modules():
         if ".experts." in name or name.endswith("engram.embed") or name.startswith("engram_hash"):
             continue
+        if draft_only and name not in ("embed", "head") and not name.startswith("mtp."):
+            continue
         load_module(module, name + "." if name else "")
 
-    for layer in model.layers:
+    if draft_head_bf16:
+        def bf16_head(x, full_logits=False):
+            if not full_logits:
+                x = x[:, -1]
+            width = x.size(-1)
+            logits = torch.mm(x.reshape(-1, width), model.head.weight.t(), out_dtype=torch.float32)
+            return logits.reshape(*x.shape[:-1], -1)
+
+        model.head.forward = bf16_head
+
+    model.draft_markov_native = False
+    if markov is not None:
+        from draft_markov import install_markov_projection
+        model.draft_markov_native = install_markov_projection(markov)
+
+    layer_paths = ([(f"layers.{i}", layer) for i, layer in enumerate(model.layers)]
+                   if not draft_only else [])
+    layer_paths.extend((f"mtp.{i}", layer) for i, layer in enumerate(model.mtp))
+    for prefix, layer in layer_paths:
         attn = layer.attn
         attn.freqs_cis = official.precompute_freqs_cis(
             attn.rope_head_dim, args["max_seq_len"],
@@ -224,27 +343,53 @@ def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_st
             for name, buf in owner.named_buffers(recurse=False):
                 if buf.is_meta:
                     setattr(owner, name, torch.zeros(buf.shape, device=device, dtype=buf.dtype))
+        packed_layer = (pack_draft_gate_up and draft_experts is not None and kernels == "tilelang" and
+                        prefix.startswith("mtp."))
+        all_packed = packed_layer
         for i, expert in enumerate(layer.ffn.experts):
-            prefix = f"layers.{layer.layer_id}.ffn.experts.{i}"
-            def forward(x, weights=None, prefix=prefix, limit=expert.swiglu_limit):
+            expert_prefix = f"{prefix}.ffn.experts.{i}"
+            packed = (packed_layer and expert.w1.out_features == expert.w3.out_features and
+                      expert.w1.out_features % 128 == 0)
+            all_packed = all_packed and packed
+
+            def forward(x, weights=None, prefix=expert_prefix, limit=expert.swiglu_limit,
+                        packed=packed, draft=prefix.startswith("mtp."), prequantized=None):
                 def linear(a, key):
                     if kernels == "tilelang":
-                        codes = tensor(f"{prefix}.{key}.weight").to(device=device)
-                        weight = codes.view(torch.float4_e2m1fn_x2)
-                        weight.scale = tensor(f"{prefix}.{key}.scale").to(device=device)
-                        return official.linear(a, weight)
+                        return official.linear(a, fp4_weight(prefix, key))
                     data = checkpoint.index.tensor(f"{prefix}.{key}.weight")
                     scales = checkpoint.index.tensor(f"{prefix}.{key}.scale")
                     matrix = decode(read(data.source), read(scales.source),
                                     (data.shape[0], data.shape[1] * 2), device=device)
                     return F.linear(quantize_activation(a), matrix).bfloat16()
-                gate = linear(x, "w1").float().clamp_max(limit)
-                up = linear(x, "w3").float().clamp(-limit, limit)
+                if packed:
+                    weight, gate_weight, up_weight = draft_gate_up(prefix)
+                    if model.fuse_draft_gate_up:
+                        if prequantized is None:
+                            gate_up = official.linear(x, weight)
+                        else:
+                            codes, scales = prequantized
+                            gate_up = official.fp4_gemm(
+                                codes, scales, weight, weight.scale, official.scale_dtype,
+                                act_block_size=official.fp8_block_size)
+                        gate, up = gate_up.chunk(2, dim=-1)
+                    else:
+                        gate = official.linear(x, gate_weight)
+                        up = official.linear(x, up_weight)
+                else:
+                    gate, up = linear(x, "w1"), linear(x, "w3")
+                if draft and weights is not None and model.draft_swiglu is not None:
+                    return linear(model.draft_swiglu(gate, up, weights, limit), "w2")
+                gate = gate.float().clamp_max(limit)
+                up = up.float().clamp(-limit, limit)
                 mid = F.silu(gate) * up
                 if weights is not None:
                     mid = mid * weights
                 return linear(mid.bfloat16(), "w2")
             expert.forward = forward
+            if packed:
+                expert.draft_packed_weights = lambda prefix=expert_prefix: packed_draft_weights(prefix)
+        layer.ffn.draft_packed_gate_up = all_packed
         if layer.engram is not None:
             codes, scales = checkpoint.engram_table(layer.layer_id)
             width = layer.engram.embed.dim
@@ -257,13 +402,35 @@ def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_st
                 return (values * factors[:, None]).reshape(*ids.shape, width).to(device=device, dtype=torch.bfloat16)
             layer.engram.embed.forward = lookup
 
+    torch.set_default_device(device)
+    return official, model, args
+
+
+def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_stages=None,
+        runtime_dump=None, branch_report=None, kernels="torch", dspark_output=None,
+        dspark_replay=None):
+    _, model, args = load_model(checkpoint, len(tokens), device, kernels,
+                                enable_dspark=dspark_output is not None,
+                                draft_only=dspark_replay is not None)
+
     captures, hooks = {}, []
     stages = {}
     if runtime_dump is not None:
         branch_hooks, branch_results = replay_branches(checkpoint, model, runtime_dump, prefill, device)
         hooks.extend(branch_hooks)
-    if layer_states is not None or early_stages is not None:
+    if layer_states is not None or early_stages is not None or dspark_output is not None:
         import numpy as np
+
+    if dspark_replay is not None:
+        state_path, logit_path = dspark_replay
+        replay_states = np.fromfile(state_path, dtype="<f4").reshape(
+            len(tokens), args["dim"] * len(args["dspark_target_layer_ids"]))
+        replay_logits = np.fromfile(logit_path, dtype="<f4").reshape(len(tokens) - prefill + 1, args["vocab_size"])
+        if not np.isfinite(replay_states).all() or not np.isfinite(replay_logits).all():
+            raise ValueError("non-finite DSpark replay inputs")
+
+    draft_records = []
+    target_states = []
 
     if layer_states is not None:
         def capture(layer, output):
@@ -341,15 +508,30 @@ def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_st
             return output
 
         first.hc_post = capture_post
-    torch.set_default_device(device)
-    print(f"Official 40-layer text graph initialized with streamed experts and {kernels} kernels", flush=True)
+    graph_name = "DSpark replay" if dspark_replay is not None else "40-layer text graph"
+    print(f"Official {graph_name} initialized with streamed experts and {kernels} kernels", flush=True)
     batches = [(0, tokens[:prefill])] + [(i, tokens[i:i + 1]) for i in range(prefill, len(tokens))]
     with torch.inference_mode(), output.open("wb") as handle:
-        for start, ids in batches:
-            _, logits, _ = model(torch.tensor([ids], device=device), start)
+        for step, (start, ids) in enumerate(batches):
+            if dspark_replay is None:
+                next_id, logits, main_hidden = model(torch.tensor([ids], device=device), start)
+            else:
+                logits = torch.from_numpy(replay_logits[step:step + 1]).to(device=device)
+                next_id = logits.argmax(dim=-1)
+                main_hidden = torch.from_numpy(replay_states[start:start + len(ids)]).to(
+                    device=device, dtype=torch.bfloat16).unsqueeze(0)
             logits.float().cpu().numpy().astype("<f4").tofile(handle)
             handle.flush()
             print(f"position={start + len(ids) - 1} top1={logits.argmax().item()}", flush=True)
+            if dspark_output is not None:
+                target_states.append(main_hidden[0].float().cpu().numpy())
+                draft = model.forward_spec(next_id, main_hidden, start)
+                if draft is not None:
+                    draft_ids, draft_logits, confidence = draft
+                    draft_records.append((start, draft_ids[0].cpu().numpy(),
+                                          draft_logits[0].float().cpu().numpy(),
+                                          confidence[0].float().cpu().numpy()))
+                    print(f"dspark position={start} ids={draft_ids[0].tolist()}", flush=True)
     for hook in hooks:
         hook.remove()
     if layer_states is not None:
@@ -357,6 +539,11 @@ def run(checkpoint, tokens, prefill, output, device, layer_states=None, early_st
                                  for i, chunks in captures.items()})
     if early_stages is not None:
         np.savez(early_stages, **stages)
+    if dspark_output is not None:
+        positions, ids, logits, confidence = zip(*draft_records, strict=True)
+        np.savez(dspark_output, target_state=np.concatenate(target_states),
+                 positions=positions, ids=np.stack(ids), logits=np.stack(logits),
+                 confidence=np.stack(confidence))
     if branch_report is not None:
         with branch_report.open("w", newline="") as handle:
             writer = csv.writer(handle)
@@ -375,11 +562,18 @@ if __name__ == "__main__":
     parser.add_argument("--early-stages", type=Path)
     parser.add_argument("--runtime-dump", type=Path)
     parser.add_argument("--branch-report", type=Path)
+    parser.add_argument("--dspark-output", type=Path, help="record official DSpark draft and target tensors as NPZ")
+    parser.add_argument("--dspark-replay", type=Path, nargs=2, metavar=("STATE_F32", "LOGITS_F32"),
+                        help="run only the official drafter using captured target states and logits")
     parser.add_argument("--kernels", choices=("torch", "tilelang"), default="torch")
     args = parser.parse_args()
     tokens = list(map(int, args.tokens.read_text().split()))
     if not 0 < args.prefill <= len(tokens):
         parser.error("prefill count exceeds token sequence")
+    if args.dspark_output and args.prefill == len(tokens):
+        parser.error("DSpark capture requires a prefill and at least one decode token")
+    if args.dspark_replay and (not args.dspark_output or args.layer_states or args.early_stages or args.runtime_dump):
+        parser.error("DSpark replay requires --dspark-output and is incompatible with backbone capture")
     if bool(args.runtime_dump) != bool(args.branch_report) or (
             args.runtime_dump and args.prefill != len(tokens)):
         parser.error("branch replay requires one prefill and both dump/report paths")
@@ -387,4 +581,5 @@ if __name__ == "__main__":
         parser.error("the checkpoint's TileLang kernels require CUDA")
     torch.set_num_threads(12)
     run(V41TextCheckpoint(args.checkpoint), tokens, args.prefill, args.output, args.device,
-        args.layer_states, args.early_stages, args.runtime_dump, args.branch_report, args.kernels)
+        args.layer_states, args.early_stages, args.runtime_dump, args.branch_report, args.kernels,
+        args.dspark_output, args.dspark_replay)

@@ -22,11 +22,13 @@ struct EngramHashLayout {
 bool engram_hash(const EngramHashLayout& layout, const int32_t* history,
                  size_t history_size, uint32_t* rows);
 
+// When provided, history_prefixes stores count rows of ngram - 1 mapped IDs.
 bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
                           const Tensor& position, const Tensor& count,
                           const Tensor& codes, const Tensor& scales,
                           const Tensor& token_map, const Tensor& layout,
-                          int width, int heads, int ngram, int padding_id, Tensor& output);
+                          int width, int heads, int ngram, int padding_id, Tensor& output,
+                          int32_t* history_prefixes = nullptr);
 
 bool read_engram_row(RangeTransport& codes, uint64_t codes_offset,
                      RangeTransport& scales, uint64_t scales_offset,

@@ -49,6 +49,12 @@ struct CudaBackend::Impl : HostMoeFfn {
     const Tensor* bf16_output_request = nullptr;
     bool bf16_output_done = false;
     uint64_t mxfp4_decode_moe_calls = 0;
+    uint64_t mxfp4_verification_moe_batches = 0;
+    uint64_t mxfp4_verification_shared_routers = 0;
+    uint64_t mxfp4_verification_paired_layers = 0, mxfp4_verification_expert_pairs = 0;
+    uint64_t mxfp4_verification_ready_layers = 0, mxfp4_verification_ready_batches = 0;
+    uint64_t mxfp4_verification_expert_triples = 0;
+    uint64_t mxfp4_verification_expert_fours = 0, mxfp4_verification_expert_fives = 0;
     cudaEvent_t mxfp4_router_input_ready = nullptr;
     cudaEvent_t mxfp4_leases_ready = nullptr;
     std::vector<ExpertLease> mxfp4_pending_leases;
@@ -81,6 +87,8 @@ struct CudaBackend::Impl : HostMoeFfn {
     // reference for that model is compared element for element, so shared
     // operators follow its arithmetic order.
     bool reference_arithmetic = false;
+    bool v41_verification = false;
+    V41MoeVerification v41_moe_verification = V41MoeVerification::PerToken;
     // Single-token reference products can cache an exact BF16 representation
     // of FP32 checkpoint weights. Empty entries remember ineligible weights.
     struct Bf16WeightCopy {
@@ -178,6 +186,7 @@ struct CudaBackend::Impl : HostMoeFfn {
         }
         return nullptr;
     }
+    cudaError_t capture_state_prefix_row(const Tensor& tensor, int tokens, int row, cudaStream_t stream);
 
     // Graph inputs "position" and "n_tokens" are immutable for a forward pass.
     // Only reuse the snapshot for the exact upload destination.
@@ -272,6 +281,8 @@ struct CudaBackend::Impl : HostMoeFfn {
     size_t diagnostic_weight_fp32_bytes = 0;
     void* output = nullptr;
     size_t output_bytes = 0;
+    void* hc_means = nullptr;
+    size_t hc_means_bytes = 0;
     // Optional greedy Q8 head screening; original weights stay authoritative.
     void* q8_head_packed = nullptr;
     size_t q8_head_packed_bytes = 0;
@@ -672,6 +683,23 @@ struct CudaBackend::Impl : HostMoeFfn {
         if (mxfp4_decode_moe_calls)
             std::fprintf(stderr, "CudaBackend: MXFP4 device decode FFN layers=%llu\n",
                          static_cast<unsigned long long>(mxfp4_decode_moe_calls));
+        if (mxfp4_verification_moe_batches)
+            std::fprintf(stderr, "CudaBackend: V4.1 batched verification MoE layers=%llu\n",
+                         static_cast<unsigned long long>(mxfp4_verification_moe_batches));
+        if (mxfp4_verification_shared_routers)
+            std::fprintf(stderr, "CudaBackend: V4.1 shared-weight CPU router calls=%llu\n",
+                         static_cast<unsigned long long>(mxfp4_verification_shared_routers));
+        if (mxfp4_verification_paired_layers)
+            std::fprintf(stderr, "CudaBackend: V4.1 grouped expert layers=%llu pairs=%llu triples=%llu fours=%llu fives=%llu\n",
+                         static_cast<unsigned long long>(mxfp4_verification_paired_layers),
+                         static_cast<unsigned long long>(mxfp4_verification_expert_pairs),
+                         static_cast<unsigned long long>(mxfp4_verification_expert_triples),
+                         static_cast<unsigned long long>(mxfp4_verification_expert_fours),
+                         static_cast<unsigned long long>(mxfp4_verification_expert_fives));
+        if (mxfp4_verification_ready_layers)
+            std::fprintf(stderr, "CudaBackend: V4.1 ready expert verification layers=%llu batches=%llu\n",
+                         static_cast<unsigned long long>(mxfp4_verification_ready_layers),
+                         static_cast<unsigned long long>(mxfp4_verification_ready_batches));
         if (mxfp4_scale_packs)
             std::fprintf(stderr, "CudaBackend: MXFP4 compact scales slots=%zu packs=%llu\n",
                          mxfp4_scale_slots.size(), static_cast<unsigned long long>(mxfp4_scale_packs));
@@ -906,6 +934,8 @@ struct CudaBackend::Impl : HostMoeFfn {
             cudaFree(diagnostic_weight_fp32);
         if (output)
             cudaFree(output);
+        if (hc_means)
+            cudaFree(hc_means);
         if (draft_q4_head) cudaFree(draft_q4_head);
         if (draft_screen_calls)
             std::fprintf(stderr, "CudaBackend: draft energy screen calls=%zu scratch_bytes=%zu\n",

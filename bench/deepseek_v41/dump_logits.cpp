@@ -54,6 +54,13 @@ int main(int argc, char** argv) {
     const char* trace_path = std::getenv("MOLLM_TRACE_FILE");
     if (trace_path && *trace_path) mollm_trace::start(trace_path);
     std::ofstream output(argv[5], std::ios::binary);
+    const char* state_path = std::getenv("MOLLM_V41_DSPARK_STATES");
+    std::ofstream state_file;
+    if (state_path && *state_path) {
+        state_file.open(state_path, std::ios::binary);
+        if (!state_file) return 1;
+    }
+    Tensor draft_state;
     bool write_logits = true;
     auto forward = [&](const Tensor& hidden, size_t position, auto start) {
         if (!hidden.data) return false;
@@ -68,6 +75,11 @@ int main(int argc, char** argv) {
         if (write_logits)
             output.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+        if (write_logits && state_file.is_open()) {
+            if (!draft_state.data || draft_state.prec != Precision::FP32) return false;
+            state_file.write(static_cast<const char*>(draft_state.data), draft_state.nbytes());
+            if (!state_file) return false;
+        }
         std::cout << "position=" << position << " top1="
                   << (std::max_element(logits.begin(), logits.end()) - logits.begin())
                   << " ms=" << ms.count() << '\n' << std::flush;
@@ -80,16 +92,18 @@ int main(int argc, char** argv) {
         }
         write_logits = pass + 1 == write_pass;
         engine.reset_expert_cache_stats();
+        Tensor* state = write_logits && state_file.is_open() ? &draft_state : nullptr;
         const auto start = std::chrono::steady_clock::now();
         {
             mollm_trace::ScopedEvent phase("bench", "prefill");
-            auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill));
+            auto hidden = engine.prefill_hidden(std::vector<int>(tokens.begin(), tokens.begin() + prefill),
+                                               nullptr, nullptr, state);
             if (!forward(hidden, prefill - 1, start)) return 1;
         }
         for (size_t position = prefill; position < tokens.size(); ++position) {
             mollm_trace::ScopedEvent phase("bench", "decode");
             const auto begin = std::chrono::steady_clock::now();
-            if (!forward(engine.decode_hidden(tokens[position]), position, begin)) return 1;
+            if (!forward(engine.decode_hidden(tokens[position], state), position, begin)) return 1;
         }
         // A pass with misses=0 and evictions=0 ran entirely on cached experts,
         // so its timings are compute only.

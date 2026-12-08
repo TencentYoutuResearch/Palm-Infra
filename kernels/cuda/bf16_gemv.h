@@ -35,4 +35,7 @@ cudaError_t pack_native_bf16_gemv_weight(const uint16_t* input, int rows, int in
                                         PackedBf16GemvWeight& packed, cudaStream_t stream);
 cudaError_t launch_packed_bf16_gemv(const float* x, const PackedBf16GemvWeight& weights,
                                    float* y, int rows, int inner, cudaStream_t stream);
+// Two to six consecutive activation rows share weight loads and retain the scalar FMA order.
+cudaError_t launch_packed_bf16_gemv_batch(const float* x, const PackedBf16GemvWeight& weights,
+                                        float* y, int tokens, int rows, int inner, cudaStream_t stream);
 } // namespace mollm_cuda

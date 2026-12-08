@@ -53,11 +53,15 @@ uint64_t MoeExpertCache::component_offset(const Entry& entry, uint8_t component)
     }
 }
 
-unsigned MoeExpertCache::read_group_size(const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down, int e) {
-    if (gate.precision != Precision::NVFP4 || down.precision != Precision::NVFP4 ||
+unsigned MoeExpertCache::read_group_size(const MoeExpertTensorSpec& gate, const MoeExpertTensorSpec& down,
+                                        int e, bool mapped_host) {
+    const bool nvfp4 = gate.precision == Precision::NVFP4 && down.precision == Precision::NVFP4;
+    const bool mapped_mxfp4 = mapped_host &&
+        gate.precision == Precision::MXFP4 && down.precision == Precision::MXFP4;
+    if ((!nvfp4 && !mapped_mxfp4) ||
         gate.data_file_offset(e) + gate.data_bytes != gate.scales_file_offset(e) ||
         down.data_file_offset(e) + down.data_bytes != down.scales_file_offset(e)) return 1;
-    return gate.scales_file_offset(e) + gate.scales_bytes == down.data_file_offset(e) ? 4 : 2;
+    return nvfp4 && gate.scales_file_offset(e) + gate.scales_bytes == down.data_file_offset(e) ? 4 : 2;
 }
 
 void MoeExpertCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entries,
@@ -82,7 +86,8 @@ void MoeExpertCache::enqueue_entry_reads_locked(const std::vector<Entry*>& entri
         const size_t end = std::min(sorted.size(), begin + kWindow);
         for (size_t index = begin; index < end; ++index) {
             Entry* entry = sorted[index];
-            const unsigned width = read_group_size(entry->gate_up->spec, entry->down->spec, entry->expert);
+            const unsigned width = read_group_size(entry->gate_up->spec, entry->down->spec, entry->expert,
+                                                   entry->pool && entry->pool->mapped_host);
             const uint8_t first_component = width == 4 ? IoJob::ExpertPair : width == 2 ? 4 : 0;
             const uint8_t component_count = 4 / width;
             for (uint8_t component_index = 0;
@@ -525,6 +530,28 @@ void MoeExpertCache::io_worker_main(int worker_index) {
         if ((!read_queue_ || !available.empty()) && take_io_job(job, !in_flight)) {
             job.read_start_ns = mollm_trace::now_ns();
 #if !defined(__APPLE__)
+            if (read_queue_ && (job.component == 4 || job.component == 5) && job.entries.size() == 1) {
+                auto& entry = *job.entries.front();
+                if (entry.pool && entry.pool->mapped_host && transport_->direct_alignment() &&
+                    entry.gate_up->spec.precision == Precision::MXFP4 &&
+                    entry.down->spec.precision == Precision::MXFP4) {
+                    // Data and scales already occupy one aligned file window
+                    // in the mapped slot. Publish readiness after both
+                    // independently queued projections have completed.
+                    const uint8_t first = job.component == 4 ? 0 : 2;
+                    const auto offset = component_offset(entry, first);
+                    auto& payload = component_buffer(entry, first);
+                    const size_t bytes = payload.size() + component_buffer(entry, first + 1).size();
+                    const auto window = DemandSlots::read_window(
+                        offset, payload.data(), bytes, transport_->direct_alignment());
+                    const auto slot = available.back();
+                    if (read_queue_->submit(slot, window.offset, window.data, window.bytes)) {
+                        pending[slot] = std::move(job);
+                        available.pop_back();
+                        continue;
+                    }
+                }
+            }
             if (read_queue_ && job.component == IoJob::ExpertPair && job.entries.size() == 1) {
                 auto& entry = *job.entries.front();
                 auto& gate = entry.gate_up_data;
@@ -573,7 +600,7 @@ void MoeExpertCache::io_worker_main(int worker_index) {
         auto& completed = pending[done.slot];
         bool ok = done.ok;
 #if !defined(__APPLE__)
-        if (ok) {
+        if (ok && completed.component == IoJob::ExpertPair) {
             Entry& entry = *completed.entries.front();
 #if defined(MOLLM_CUDA)
             if (entry.device_only_id() >= 0 && entry.pool) {

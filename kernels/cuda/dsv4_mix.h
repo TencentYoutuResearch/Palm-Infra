@@ -6,12 +6,18 @@ namespace mollm_cuda {
 // V4.1 Flash Engram injection for four 5120-column residual streams.
 cudaError_t launch_engram_inject(const float* residual, const float* projection, const float* q,
                                   const float* k, float* out, int tokens, float epsilon,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, bool single_row_reduction = false);
 
 // Four-stream Sinkhorn HC, FP32 coefficients, BF16 hidden boundaries.
 // One partial per partition for 24 projections and the residual sum of squares.
 constexpr int hc_partitions = 8;
 constexpr int hc_pre_scratch_floats = 25 * hc_partitions;
+struct HcMeanSources {
+    static constexpr int max_layers = 8;
+    const float* residuals[max_layers]{};
+};
+cudaError_t launch_hc_means(HcMeanSources sources, int layers, int tokens, int hidden,
+                           float* output, cudaStream_t stream);
 struct HcBranchNorm {
     const float* weight;
     float* output;

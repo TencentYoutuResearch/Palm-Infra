@@ -105,6 +105,7 @@ public:
     size_t prefill_shared_cache_hits() const;
     bool supports_state_snapshot(const std::vector<Tensor*>& states) const override;
     bool begin_state_prefixes(const std::vector<Tensor*>& states, int tokens) override;
+    void set_v41_verification(bool enabled, V41MoeVerification moe = V41MoeVerification::PerToken) override;
     bool state_prefixes_cover_graph(const Graph& graph, const std::vector<Tensor*>& states,
                                     int tokens) const override;
     bool state_prefixes_complete() const override;
@@ -119,6 +120,8 @@ public:
         const std::vector<Tensor*>& states) override;
     bool copy_to_host(const Tensor& source, void* destination,
                       size_t nbytes, size_t source_offset = 0) override;
+    std::optional<bool> read_hc_means(const std::vector<Tensor>& residuals, int tokens,
+                                     int hidden, unsigned copies, float* destination) override;
     bool copy_from_host(const void* source, Tensor& destination,
                         size_t nbytes,
                         size_t destination_offset = 0) override;

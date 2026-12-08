@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 enum class OpType : uint32_t;
@@ -53,6 +54,8 @@ public:
     virtual bool restore() const = 0;
     virtual size_t bytes() const = 0;
 };
+
+enum class V41MoeVerification { PerToken, Batch, SharedRouter, PairedExperts, ReadyExperts };
 
 class Backend {
 public:
@@ -281,6 +284,8 @@ public:
     // Optional post-token recurrent snapshots for speculative verification.
     // restore must validate complete coverage before changing any state.
     virtual bool begin_state_prefixes(const std::vector<Tensor*>&, int) { return false; }
+    // Preserve per-token decode arithmetic over a short V4.1 verification span.
+    virtual void set_v41_verification(bool, V41MoeVerification = V41MoeVerification::PerToken) {}
     // Optional proof for an already prepared, same-width dynamic graph.
     // Admission must cover every state and reject unknown writers/aliases.
     virtual bool state_prefixes_cover_graph(const Graph&, const std::vector<Tensor*>&, int) const {
@@ -315,6 +320,10 @@ public:
             nbytes);
         return true;
     }
+    /// Read BF16-rounded HC means in token, layer, channel order.
+    /// An unsupported layout returns nullopt so the caller can use host reduction.
+    virtual std::optional<bool> read_hc_means(const std::vector<Tensor>&, int, int, unsigned,
+                                             float*) { return std::nullopt; }
     virtual bool copy_from_host(const void* source, Tensor& destination,
                                 size_t nbytes,
                                 size_t destination_offset = 0) {

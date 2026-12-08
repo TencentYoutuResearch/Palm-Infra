@@ -24,6 +24,11 @@ bool CudaBackend::supports_lm_head_argmax(const Tensor& weight) const {
 
 bool CudaBackend::supports_lm_head_small_batch(const Tensor& weight) const {
     const auto* prepared=impl_->find_weight(weight);
+    if (prepared && prepared->n == mollm_cuda::v41_bf16_head_rows &&
+        prepared->k == mollm_cuda::v41_bf16_head_inner) {
+        const auto packed = impl_->bf16_weight_copies.find(prepared->data);
+        if (packed != impl_->bf16_weight_copies.end() && packed->second.packed.payload) return true;
+    }
     if(!impl_->policy.qualified_verification || !prepared ||
        weight.shape[0]<=0 || weight.shape[0]>INT32_MAX-7 ||
        weight.shape[1]<=0 || weight.shape[1]>INT32_MAX) return false;
@@ -56,8 +61,10 @@ bool CudaBackend::lm_head_small_batch_argmax_device_and_end_graph(
     // Scalar and batch screening share one auxiliary weight copy. Admit this
     // measured target-head shape only with compact-Q4 drafting: otherwise a
     // screened scalar draft could evict the target copy on every MTP round.
+    const auto bf16 = impl_->bf16_weight_copies.find(prepared->data);
+    const bool packed_bf16 = bf16 != impl_->bf16_weight_copies.end() && bf16->second.packed.payload;
     const bool q4_g128=prepared->layout==Impl::WeightLayout::Q4Bg128;
-    const bool screen_candidate=!q4_g128&&!impl_->draft_head_request&&tokens>=3&&
+    const bool screen_candidate=!packed_bf16&&!q4_g128&&!impl_->draft_head_request&&tokens>=3&&
         tokens<=verification_workspace_max_rows()&&columns==qualified_head_rows&&
         inner==qualified_head_inner&&uintptr_t(source)%16==0;
     // Reserve the maximum admitted width on the first screened batch;
@@ -66,8 +73,26 @@ bool CudaBackend::lm_head_small_batch_argmax_device_and_end_graph(
     const auto head=mollm_cuda::select_batch_head(impl_->policy,tokens,screen_candidate,q4_g128);
     using BatchHead=mollm_cuda::BatchHeadKernel;
     const bool screen=head==BatchHead::ScreenBatch3||head==BatchHead::ScreenBatch;
-    impl_->trace_head_kernel(mollm_cuda::kernel_name(head),tokens,columns,inner);
-    if(screen) {
+    impl_->trace_head_kernel(packed_bf16 ? "packed_bf16_verify_batch" : mollm_cuda::kernel_name(head),
+                             tokens, columns, inner);
+    if (packed_bf16) {
+        auto* destination = static_cast<float*>(impl_->output);
+        for (int token = 0; token < tokens;) {
+            const int batch = tokens - token <= 6 ? tokens - token : 4;
+            const auto* x = source + size_t(token) * inner;
+            auto* y = destination + size_t(token) * columns;
+            const auto status = batch > 1
+                ? mollm_cuda::launch_packed_bf16_gemv_batch(x, bf16->second.packed, y, batch, columns, inner,
+                                                           cudaStreamPerThread)
+                : mollm_cuda::launch_packed_bf16_gemv(x, bf16->second.packed, y, columns, inner,
+                                                     cudaStreamPerThread);
+            if (!mollm_cuda::report_cuda(status, "packed BF16 verification")) {
+                impl_->failed = true;
+                return false;
+            }
+            token += batch;
+        }
+    } else if (screen) {
         if(!impl_->reserve(impl_->q8_head_packed,impl_->q8_head_packed_bytes,
                 size_t(columns)*1920,true)||
            !impl_->reserve(impl_->q8_head_scratch,impl_->q8_head_scratch_bytes,
@@ -109,19 +134,22 @@ bool CudaBackend::lm_head_small_batch_argmax_device_and_end_graph(
             tokens,columns,inner,inner,columns,mollm_cuda::q4_g128_batch_rows(impl_->policy, tokens)),"q4_g128_verify_batch")) {
             impl_->failed=true;return false;
         }
-    } else if(!mollm_cuda::report_cuda(mollm_cuda::launch_q8_small_batch_exact(source,
-        static_cast<const int8_t*>(prepared->data),prepared->scales,
-        static_cast<float*>(impl_->output),tokens,columns,inner,inner,columns),"q8_verify_batch")) {
-        impl_->failed=true;return false;
+    } else {
+        if (!mollm_cuda::report_cuda(mollm_cuda::launch_q8_small_batch_exact(source,
+            static_cast<const int8_t*>(prepared->data), prepared->scales,
+            static_cast<float*>(impl_->output), tokens, columns, inner, inner, columns), "q8_verify_batch")) {
+            impl_->failed = true;
+            return false;
+        }
     }
     for(int token=0;token<tokens;++token) {
         mollm_cuda::launch_argmax(static_cast<const float*>(impl_->output)+size_t(token)*columns,
             columns,static_cast<mollm_cuda::ArgMaxPair*>(impl_->argmax_partial),groups,
             static_cast<mollm_cuda::ArgMaxPair*>(impl_->argmax_result));
         mollm_cuda::ArgMaxPair result{};
-        if(!mollm_cuda::report_cuda(cudaGetLastError(),"q8_verify_argmax") ||
+        if(!mollm_cuda::report_cuda(cudaGetLastError(),"verify_argmax") ||
             !mollm_cuda::copy_memory(&result,impl_->argmax_result,sizeof(result),
-                cudaMemcpyDeviceToHost,"q8_verify_top1")) {impl_->failed=true;return false;}
+                cudaMemcpyDeviceToHost,"verify_top1")) {impl_->failed=true;return false;}
         output[token]=result.index;
     }
     ++impl_->native_ops[static_cast<uint32_t>(OpType::MATMUL)];

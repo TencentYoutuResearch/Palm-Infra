@@ -13,6 +13,9 @@ using mollm::cuda_backend_detail::device_pointer;
 using mollm::cuda_backend_detail::device_pointer_const;
 
 namespace {
+// Five draft tokens plus the target-selected anchor in a DSpark round.
+constexpr int v41_verification_rows = 6;
+
 // FP8 E4M3 bit 6 is the high exponent bit. Store the other seven inline
 // and use a mask only for blocks where bit 6 is zero for any weight.
 struct PackedAttentionFp8 {
@@ -114,6 +117,22 @@ Dsv4RopeConfig v41_rope(const OpParams& p) {
     };
 }
 } // namespace
+
+void CudaBackend::set_v41_verification(bool enabled, V41MoeVerification moe) {
+    impl_->v41_verification = enabled;
+    impl_->v41_moe_verification = enabled ? moe : V41MoeVerification::PerToken;
+}
+
+cudaError_t CudaBackend::Impl::capture_state_prefix_row(const Tensor& tensor, int tokens, int row,
+                                                       cudaStream_t stream) {
+    if (!v41_verification || tokens != state_prefix_tokens) return cudaSuccess;
+    const size_t bytes = tensor.view_span_bytes();
+    auto* source = device_pointer<uint8_t>(tensor);
+    auto* storage = reinterpret_cast<uint8_t*>(state_prefix_output(source, bytes, tokens));
+    return storage ? cudaMemcpyAsync(storage + size_t(row) * bytes, source, bytes,
+                                     cudaMemcpyDeviceToDevice, stream) : cudaSuccess;
+}
+
 // Key by the immutable source, so prefill, decode and host-scheduled MoE all
 // find the same device allocation even when reference dispatch clears device.buffer.
 const CudaBackend::Impl::Fp8Weight* CudaBackend::Impl::find_fp8(const Tensor& t, bool grouped) const {
@@ -393,6 +412,8 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
             ratio ? device_pointer_const<float>(*cache) : nullptr,
             selected ? device_pointer_const<int32_t>(*indices) + size_t(row) * selected : nullptr,
             keys, result + row * width, nullptr, scores, packed);
+        if (full_kv && err == cudaSuccess)
+            err = impl_->capture_state_prefix_row(*inputs[3], tokens, row, cudaStreamPerThread);
     }
     if (!mollm_cuda::report_cuda(err, "DSV4 sparse decode")) impl_->failed = true;
     else if (full_kv && impl_->bf16_output_request == output) impl_->bf16_output_done = true;
@@ -417,7 +438,7 @@ bool CudaBackend::try_engram_inject(const GraphNode& node,
     auto ptr = [&](size_t i) { return device_pointer_const<float>(*inputs[i]); };
     const auto status = mollm_cuda::launch_engram_inject(
         ptr(0), ptr(1), ptr(2), ptr(3), device_pointer<float>(*output),
-        tokens, epsilon, cudaStreamPerThread);
+        tokens, epsilon, cudaStreamPerThread, impl_->v41_verification);
     if (!mollm_cuda::report_cuda(status, "V4.1 Engram injection"))
         impl_->failed = true;
     return true;
@@ -586,8 +607,10 @@ bool CudaBackend::try_compressor_decode(const GraphNode& node, const std::vector
 
 bool CudaBackend::try_v41_compressor_decode(const GraphNode& node,
                                            const std::vector<const Tensor*>& in, Tensor* out) {
+    const int rows = token_rows(out);
     if (impl_->segment_mode != Impl::SegmentMode::NONE || mollm_tensor_core::reference_arithmetic() ||
-        in.size() < 7 || token_rows(out) != 1 || !scalar(in[5]) || !scalar(in[6]))
+        in.size() < 7 || rows < 1 || rows > v41_verification_rows ||
+        (rows > 1 && !impl_->v41_verification) || !scalar(in[5]) || !scalar(in[6]))
         return false;
     const int ratio = graph_params::get_i32(node.params, 0, 0);
     const float epsilon = graph_params::get_f32(node.params, 4, 1e-20f);
@@ -598,32 +621,50 @@ bool CudaBackend::try_v41_compressor_decode(const GraphNode& node,
         return false;
     const int width = static_cast<int>(out->shape[0]);
     constexpr auto fp = Precision::FP32;
-    if (!matrix(out, fp, width, 1) || !matrix(in[0], fp, width, 1) ||
+    if (!matrix(out, fp, width, rows) || !matrix(in[0], fp, width, rows) ||
         !matrix(in[2], fp, width, 1) || !in[4] || in[4]->shape[1] < 1 ||
         !matrix(in[4], fp, width, in[4]->shape[1]) ||
-        (ratio == 2 && (!matrix(in[1], fp, width, 1) || !matrix(in[3], fp, width, 2))))
+        (ratio == 2 && (!matrix(in[1], fp, width, rows) || !matrix(in[3], fp, width, 2))))
         return false;
     int32_t position, tokens;
     if (!impl_->read_uploaded_int(*in[5], position) || !impl_->read_uploaded_int(*in[6], tokens) ||
-        position < 0 || position == INT_MAX || tokens != 1 || position / ratio >= in[4]->shape[1])
+        position < 0 || position > INT_MAX - rows || tokens != rows ||
+        (rows > 1 && position == 0) || (position + rows - 1) / ratio >= in[4]->shape[1])
         return false;
     mollm_cuda::V41CompressorDecode p{width, position, ratio, rope.rope_dim, epsilon, {}, {}};
-    if ((position + 1) % ratio == 0)
-        dsv4_rope_angles(position + 1 - ratio, rope, p.cosine, p.sine);
-    if (!mollm_cuda::report_cuda(mollm_cuda::launch_v41_compressor_decode(p,
-            device_pointer_const<float>(*in[0]), ratio == 2 ? device_pointer_const<float>(*in[1]) : nullptr,
-            device_pointer_const<float>(*in[2]), ratio == 2 ? device_pointer<float>(*in[3]) : nullptr,
-            device_pointer<float>(*in[4]), device_pointer<float>(*out), cudaStreamPerThread),
-            "V4.1 KV compressor decode"))
-        impl_->failed = true;
+    const auto* projected = device_pointer_const<float>(*in[0]);
+    const auto* gates = ratio == 2 ? device_pointer_const<float>(*in[1]) : nullptr;
+    const auto* norm = device_pointer_const<float>(*in[2]);
+    auto* partial = ratio == 2 ? device_pointer<float>(*in[3]) : nullptr;
+    auto* cache = device_pointer<float>(*in[4]);
+    auto* latent = device_pointer<float>(*out);
+    for (int row = 0; row < rows; ++row) {
+        p.position = position + row;
+        if ((p.position + 1) % ratio == 0)
+            dsv4_rope_angles(p.position + 1 - ratio, rope, p.cosine, p.sine);
+        const size_t offset = size_t(row) * width;
+        auto status = mollm_cuda::launch_v41_compressor_decode(p,
+                projected + offset, gates ? gates + offset : nullptr, norm, partial, cache,
+                latent + offset, cudaStreamPerThread);
+        if (status == cudaSuccess)
+            status = impl_->capture_state_prefix_row(*in[4], rows, row, cudaStreamPerThread);
+        if (status == cudaSuccess && partial)
+            status = impl_->capture_state_prefix_row(*in[3], rows, row, cudaStreamPerThread);
+        if (!mollm_cuda::report_cuda(status, "V4.1 KV compressor decode")) {
+            impl_->failed = true;
+            break;
+        }
+    }
     return true;
 }
 
 bool CudaBackend::try_v41_index_decode(const GraphNode& node,
                                       const std::vector<const Tensor*>& in, Tensor* out) {
     using namespace mollm_cuda;
+    const int rows = token_rows(out);
     if (impl_->segment_mode != Impl::SegmentMode::NONE || in.size() < 7 ||
-        token_rows(out) != 1 || !scalar(in[5]) || !scalar(in[6]))
+        rows < 1 || rows > v41_verification_rows || (rows > 1 && !impl_->v41_verification) ||
+        !scalar(in[5]) || !scalar(in[6]))
         return false;
     const auto ip = [&](int i, int fallback = 0) {
         return graph_params::get_i32(node.params, i, fallback);
@@ -637,18 +678,18 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
         width != v41_index_width || rotary < 0 || rotary > 64 || rotary % 2 ||
         mode < -1 || mode > 1 || (mode == 1 && (block_size <= 0 || keep_blocks <= 0)) ||
         out->shape[0] < 1 || out->shape[0] > v41_index_max_visible ||
-        !matrix(out, Precision::INT32, out->shape[0], 1) ||
-        !matrix(in[0], F, heads * width, 1) || !matrix(in[1], F, heads, 1) ||
-        (owns_keys && !matrix(in[2], F, width, 1)) ||
+        !matrix(out, Precision::INT32, out->shape[0], rows) ||
+        !matrix(in[0], F, heads * width, rows) || !matrix(in[1], F, heads, rows) ||
+        (owns_keys && !matrix(in[2], F, width, rows)) ||
         !in[3] || in[3]->shape[1] < 1 || !matrix(in[3], F, width, in[3]->shape[1]) ||
-        (mode && (!in[4] || in[4]->shape[0] > INT_MAX - 128 || in[4]->shape[1] < 1 ||
+        (mode && (!in[4] || in[4]->shape[0] > INT_MAX - 128 || in[4]->shape[1] < rows ||
                   !matrix(in[4], Precision::RAW_U8, in[4]->shape[0], in[4]->shape[1]))))
         return false;
     int32_t position, tokens;
     if (!impl_->read_uploaded_int(*in[5], position) || !impl_->read_uploaded_int(*in[6], tokens) ||
-        position < 0 || position == INT_MAX || tokens != 1)
+        position < 0 || position > INT_MAX - rows || tokens != rows || (rows > 1 && position == 0))
         return false;
-    const int visible = (position + 1) / ratio;
+    const int visible = (position + rows) / ratio;
     if (visible > v41_index_max_visible || visible > in[3]->shape[1] ||
         (mode && in[4]->shape[0] < visible))
         return false;
@@ -656,29 +697,43 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
         return false;
     V41IndexDecode p{};
     p.heads = heads;
-    p.visible = visible;
     p.rotary = rotary;
     p.top_k = static_cast<int>(out->shape[0]);
     p.candidate_mode = mode;
-    // Packages can reserve multiple mask rows even for single-token decode.
-    // This launch consumes or replaces only row zero.
     p.candidate_width = mode ? static_cast<int>(in[4]->shape[0]) : 0;
     p.block_size = block_size;
     p.keep_blocks = keep_blocks;
     p.head_scale = (1.f / std::sqrt(float(heads))) * (1.f / std::sqrt(float(width)));
-    const bool append = owns_keys && (position + 1) % ratio == 0;
-    if (visible)
-        dsv4_rope_angles(position, rope, p.query_cos, p.query_sin);
-    if (append)
-        dsv4_rope_angles(position + 1 - ratio, rope, p.key_cos, p.key_sin);
     if (!impl_->reserve(impl_->activation, impl_->activation_bytes,
-                        size_t(heads * width + visible) * sizeof(float)) ||
-        !report_cuda(launch_v41_index_decode(p, device_pointer_const<float>(*in[0]),
-            device_pointer_const<float>(*in[1]), append ? device_pointer_const<float>(*in[2]) : nullptr,
-            device_pointer<float>(*in[3]), mode ? device_pointer<uint8_t>(*in[4]) : nullptr,
-            device_pointer<int32_t>(*out), static_cast<float*>(impl_->activation), cudaStreamPerThread),
-            "V4.1 index decode"))
+                        size_t(heads * width + visible) * sizeof(float))) {
         impl_->failed = true;
+        return true;
+    }
+    const auto* query = device_pointer_const<float>(*in[0]);
+    const auto* weights = device_pointer_const<float>(*in[1]);
+    const auto* new_keys = owns_keys ? device_pointer_const<float>(*in[2]) : nullptr;
+    auto* cache = device_pointer<float>(*in[3]);
+    auto* candidates = mode ? device_pointer<uint8_t>(*in[4]) : nullptr;
+    auto* indices = device_pointer<int32_t>(*out);
+    for (int row = 0; row < rows; ++row) {
+        const int current = position + row;
+        p.visible = (current + 1) / ratio;
+        const bool append = owns_keys && (current + 1) % ratio == 0;
+        if (p.visible)
+            dsv4_rope_angles(current, rope, p.query_cos, p.query_sin);
+        if (append)
+            dsv4_rope_angles(current + 1 - ratio, rope, p.key_cos, p.key_sin);
+        auto status = launch_v41_index_decode(p, query + size_t(row) * heads * width,
+                weights + size_t(row) * heads, append ? new_keys + size_t(row) * width : nullptr,
+                cache, candidates ? candidates + size_t(row) * p.candidate_width : nullptr,
+                indices + size_t(row) * p.top_k, static_cast<float*>(impl_->activation), cudaStreamPerThread);
+        if (status == cudaSuccess && owns_keys)
+            status = impl_->capture_state_prefix_row(*in[3], rows, row, cudaStreamPerThread);
+        if (!report_cuda(status, "V4.1 index decode")) {
+            impl_->failed = true;
+            break;
+        }
+    }
     return true;
 }
 
@@ -818,7 +873,7 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
                 prepared->scales()};
             status = mollm_cuda::launch_fp8_exponent_plane_projection(
                 x, packed, y, rows, inner, impl_->activation, cudaStreamPerThread,
-                int(tokens), groups, impl_->bf16_output_request == output);
+                int(tokens), groups, impl_->bf16_output_request == output, impl_->v41_verification ? 6 : 1);
         } else if (prepared->compact_fp8()) {
             const auto* data = prepared->data;
             const mollm_cuda::PackedFp8Block32Matrix packed{
@@ -833,7 +888,7 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
             status = mollm_cuda::launch_fp8_block32_projection(
                 x, {prepared->data, prepared->scales()}, y, rows, inner, impl_->activation, cudaStreamPerThread,
                 int(tokens), groups, impl_->bf16_output_request == output,
-                impl_->policy.tune_fp8_block32_decode);
+                impl_->policy.tune_fp8_block32_decode, impl_->v41_verification);
         }
         if (status == cudaSuccess && impl_->bf16_output_request == output)
             impl_->bf16_output_done = true;

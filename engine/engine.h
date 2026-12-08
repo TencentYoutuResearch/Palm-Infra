@@ -89,7 +89,8 @@ struct EngineConfig {
     // packages carrying `moe_expert_storage` metadata.
     size_t expert_cache_bytes = 0;
     int expert_cache_io_workers = 8;
-    // Optional expert source using the same absolute offsets as the local package.
+    // Optional expert source using the same absolute weight offsets as the local
+    // package and covering its entire weights section.
     std::shared_ptr<mollm::RangeTransport> moe_expert_transport;
     // Decode-only next-layer gate prefetch. Enabled with the shared expert pool.
     bool expert_cache_cross_layer_prefetch = true;
@@ -120,6 +121,8 @@ struct EngineConfig {
     int mtp_draft_tokens = 0;
     // Optional local streamed MTP bundle; shares target embedding/head.
     std::string mtp_companion_dir;
+    // DeepSeek V4.1 backbone layers whose incoming HC residuals feed DSpark.
+    std::vector<int> dspark_target_layers;
     // Missing QSA indexer weights; rewrites only the in-memory text graph.
     std::string qsa_companion_dir;
 
@@ -152,6 +155,7 @@ struct EngineConfig {
     bool moe_expert_decode_poll = true;
     // Opt in to worker-only polling for the Linux direct-AIO queue during CUDA decode.
     bool ssd_io_decode_poll = false;
+    bool ssd_mxfp4_aio = false;
 };
 
 struct VisionEmbedding {
@@ -189,12 +193,15 @@ public:
 
     /// Like prefill() but returns the raw hidden states instead of the sampled token.
     /// Used by tests for perplexity computation.
+    /// Optional DSpark target states use engine-owned storage, until the next capture.
     Tensor prefill_hidden(const std::vector<int>& token_ids,
                           std::vector<float>* all_logits = nullptr,
-                          std::vector<int>* all_top1 = nullptr);
+                          std::vector<int>* all_top1 = nullptr,
+                          Tensor* dspark_target_state = nullptr);
 
     /// Like decode() but returns the raw hidden state instead of the sampled token.
-    Tensor decode_hidden(int token_id);
+    /// Optional DSpark target states use the same storage as prefill_hidden().
+    Tensor decode_hidden(int token_id, Tensor* dspark_target_state = nullptr);
 
     /// Process a single token (decode step).
     int decode(int token_id);
@@ -204,6 +211,26 @@ public:
     bool speculative_decode(int token_id, std::vector<int>& output_tokens,
                             int max_output_tokens = 17,
                             int stop_token_id = -1);
+
+    struct DsparkVerification {
+        Tensor target_state;
+        int committed = 0; // Includes the already selected anchor token.
+        int next_token = -1;
+        double verify_ms = 0;
+        double rollback_ms = 0;
+        size_t checkpoint_bytes = 0;
+        bool restored_prefix = false;
+    };
+
+    /// Greedily verify [anchor, draft...] and commit only the matching prefix.
+    /// The caller supplies the current target-selected anchor. Batch selects
+    /// experimental short-prefill verification instead of serial decode.
+    /// When requested, restore recorded prefix states on a batch rejection.
+    /// The returned target state remains valid until the next state capture.
+    bool verify_dspark_greedy(const std::vector<int>& block, DsparkVerification& result,
+                             bool batch = false, bool restore_prefix = false,
+                             V41MoeVerification moe = V41MoeVerification::PerToken,
+                             bool device_top1 = true);
 
     /// Run the packaged Qwen3.5 vision tower on processor-compatible flattened
     /// patches. `pixel_values` is token-major [grid_t*grid_h*grid_w, patch_dim].
@@ -400,6 +427,8 @@ private:
     std::vector<uint8_t> hidden_output_copy_;
     std::vector<uint8_t> mtp_hidden_output_copy_;
     std::vector<uint8_t> target_mtp_state_copy_;
+    std::vector<float> dspark_target_state_copy_;
+    std::vector<float> dspark_verified_state_copy_;
     std::vector<uint8_t> draft_mtp_state_copy_;
     Tensor target_mtp_state_;
     Tensor draft_mtp_state_;
@@ -463,6 +492,8 @@ private:
     /// Run lm_head on the last hidden state.
     int run_lmhead(const Tensor& hidden, int n_tokens = 1,
                    bool finish_accelerator_graph = false);
+    bool decode_outputs(int token_id, Tensor* hidden, Tensor* dspark_target_state,
+                        int* greedy_top1, bool device_top1);
 
     /// Feed inputs, run graph, extract output.
     Tensor run_graph(Graph& graph, ExecContext& exec_ctx,

@@ -173,11 +173,12 @@ __global__ void fp8_block32_activation(const float* x, int k, float* out) {
 
 __global__ void fp8_activation_and_router_input(const float* x, int hidden, float* activation, float* router) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    const float value = index < hidden ? x[index] : 0.f;
+    const size_t position = size_t(blockIdx.y) * hidden + index;
+    const float value = index < hidden ? x[position] : 0.f;
     const float converted = detail::fp8_block32_round(value);
     if (index < hidden) {
-        router[index] = value;
-        activation[index] = converted;
+        router[position] = value;
+        activation[position] = converted;
     }
 }
 
@@ -199,6 +200,12 @@ struct Block32Rows {
     int rows;
 };
 
+template <typename Stored>
+__device__ __forceinline__ float fp8_stage_value(Stored value) {
+    if constexpr (std::is_same_v<Stored, uint16_t>) return __uint_as_float(uint32_t(value) << 16);
+    else return value;
+}
+
 // y = W x for E4M3 weights with 32x32 E8M0 tiles, one or two matrices in one
 // launch (the shared expert's gate and up read the same activation). Each warp
 // computes one row. Each lane loads its next 32-wide block before it multiplies
@@ -213,19 +220,28 @@ struct Block32Rows {
 //
 // With groups, rows [g * rows_per_group, (g + 1) * rows_per_group) read the
 // g-th k-wide slice of the activation row (the grouped output projection).
-template <bool Round, int Warps, bool QuantizeInput = false>
+template <bool Round, int Warps, bool QuantizeInput = false, int Tokens = 1>
 __global__ __launch_bounds__(Warps * 32) void fp8_block32_gemm(
     const float* activation, Block32Rows first, Block32Rows second,
     int k, int rows_per_group, int activation_width) {
-    extern __shared__ float a[];
+    using Stored = std::conditional_t<(Tokens > 1), uint16_t, float>;
+    extern __shared__ uint32_t shared_words[];
+    auto* a = reinterpret_cast<Stored*>(shared_words);
     const int groups = k / 32;
+    const int stride = groups * 33;
     const int row = blockIdx.x * Warps + threadIdx.x / 32, lane = threadIdx.x % 32;
     // Each block stays within one group and stages that group's input slice.
-    activation += size_t(blockIdx.y) * activation_width + size_t(blockIdx.x * Warps / rows_per_group) * k;
-    for (int i = threadIdx.x; i < k; i += blockDim.x) {
-        float value = activation[i];
-        if constexpr (QuantizeInput) value = detail::fp8_block32_round(value);
-        a[(i / 32) * 33 + i % 32] = value;
+    activation += size_t(blockIdx.y) * Tokens * activation_width + size_t(blockIdx.x * Warps / rows_per_group) * k;
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+        for (int i = threadIdx.x; i < k; i += blockDim.x) {
+            float value = activation[size_t(token) * activation_width + i];
+            if constexpr (QuantizeInput) value = detail::fp8_block32_round(value);
+            const int slot = token * stride + (i / 32) * 33 + i % 32;
+            // Scaled E4M3 values already have zero low FP32 bits.
+            if constexpr (Tokens > 1) a[slot] = __float_as_uint(value) >> 16;
+            else a[slot] = value;
+        }
     }
     __syncthreads();
     const bool in_first = row < first.rows;
@@ -243,7 +259,7 @@ __global__ __launch_bounds__(Warps * 32) void fp8_block32_gemm(
         high = packed[1];
         scale = scale_row[group];
     }
-    float sum = 0.f;
+    float sums[Tokens] = {};
     while (group < groups) {
         const int next = group + 32;
         uint4 next_low{}, next_high{};
@@ -255,23 +271,35 @@ __global__ __launch_bounds__(Warps * 32) void fp8_block32_gemm(
             next_scale = scale_row[next];
         }
         const unsigned words[8] = {low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
-        const float* block = a + group * 33;
-        float partial = 0.f;
+        const auto* block = a + group * 33;
+        float partial[Tokens] = {};
 #pragma unroll
         for (int i = 0; i < 32; i += 2) {
             const float2 w = e4m3x2((words[i / 4] >> (8 * (i % 4))) & 0xffffu);
-            partial = fmaf(block[i], w.x, partial);
-            partial = fmaf(block[i + 1], w.y, partial);
+#pragma unroll
+            for (int token = 0; token < Tokens; ++token) {
+                const auto* row_activation = block + token * stride;
+                partial[token] = fmaf(fp8_stage_value(row_activation[i]), w.x, partial[token]);
+                partial[token] = fmaf(fp8_stage_value(row_activation[i + 1]), w.y, partial[token]);
+            }
         }
-        sum = fmaf(partial, detail::e8m0(scale), sum);
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token)
+            sums[token] = fmaf(partial[token], detail::e8m0(scale), sums[token]);
         low = next_low;
         high = next_high;
         scale = next_scale;
         group = next;
     }
 #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    if (!lane) m.y[size_t(blockIdx.y) * m.rows + local] = Round ? detail::round_bf16(sum) : sum;
+    for (int token = 0; token < Tokens; ++token) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+            sums[token] += __shfl_down_sync(0xffffffffu, sums[token], offset);
+        if (!lane)
+            m.y[(size_t(blockIdx.y) * Tokens + token) * m.rows + local] =
+                Round ? detail::round_bf16(sums[token]) : sums[token];
+    }
 }
 
 __device__ __forceinline__ uint32_t fp8_exception_mask(PackedFp8Block32Matrix compressed, size_t group) {
@@ -347,19 +375,20 @@ __device__ __forceinline__ uint32_t fp8_correction_bytes(const uint32_t* correct
     return __funnelshift_r(source[0], source[1], (offset % 4) * 8);
 }
 
-__device__ __forceinline__ float fp8_exponent_plane_dot(
+template <int Tokens, int Stride, typename Stored, typename Select>
+__device__ __forceinline__ void fp8_exponent_plane_dot(
     const Fp8ExponentPlaneMatrix& weight, size_t block, uint32_t offset, unsigned tags,
-    const uint32_t* selectors, const float* activation) {
+    Select select, const Stored* activation, float scale, float (&sums)[Tokens]) {
     const unsigned low_flags = tags & 15, high_flags = tags >> 4;
-    const uint32_t low = __byte_perm(fp8_correction_bytes(weight.corrections, offset), 0, selectors[low_flags]);
+    const uint32_t low = __byte_perm(fp8_correction_bytes(weight.corrections, offset), 0, select(low_flags));
     const uint32_t high = __byte_perm(
-        fp8_correction_bytes(weight.corrections, offset + __popc(low_flags)), 0, selectors[high_flags]);
+        fp8_correction_bytes(weight.corrections, offset + __popc(low_flags)), 0, select(high_flags));
     const auto* tile = weight.codes + (block / 32) * 32 * 6;
     const size_t lane = block % 32;
     const uint4 a = reinterpret_cast<const uint4*>(tile)[lane];
     const uint2 b = reinterpret_cast<const uint2*>(tile + 32 * 4)[lane];
     const uint32_t words[7] = {a.x, a.y, a.z, a.w, b.x, b.y, 0};
-    float dot = 0.f;
+    float dots[Tokens] = {};
 #pragma unroll
     for (int i = 0; i < 32; i += 2) {
         const int offset = i * 6;
@@ -372,18 +401,35 @@ __device__ __forceinline__ float fp8_exponent_plane_dot(
         const uint32_t flips = (((low >> i) & 1u) << 5) | (((low >> (i + 1)) & 1u) << 13) |
                                (((high >> i) & 1u) << 6) | (((high >> (i + 1)) & 1u) << 14);
         const float2 value = e4m3x2(core | (predicted ^ flips));
-        dot = fmaf(activation[i], value.x, dot);
-        dot = fmaf(activation[i + 1], value.y, dot);
+#pragma unroll
+        for (int token = 0; token < Tokens; ++token) {
+            const auto* row = activation + token * Stride;
+            dots[token] = fmaf(fp8_stage_value(row[i]), value.x, dots[token]);
+            dots[token] = fmaf(fp8_stage_value(row[i + 1]), value.y, dots[token]);
+        }
     }
-    return dot;
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token)
+        sums[token] = fmaf(dots[token], scale, sums[token]);
 }
 
-template <int Inner, int Warps, bool Round>
+template <int Inner, int Warps, bool Round, int Tokens = 1, bool SelectorsInPadding = false>
 __global__ __launch_bounds__(Warps * 32) void fp8_exponent_plane_gemm(
     const float* x, Fp8ExponentPlaneMatrix weight, float* y, int rows_per_group, int rows, int width) {
-    __shared__ uint32_t selectors[16];
-    extern __shared__ float a[];
+    using Stored = std::conditional_t<(Tokens > 2), uint16_t, float>;
+    extern __shared__ uint32_t shared_words[];
+    auto* activation = reinterpret_cast<Stored*>(shared_words);
     constexpr int groups = Inner / 32, bands = (groups + 31) / 32;
+    constexpr int activation_stride = groups * 33;
+    uint32_t* selectors = nullptr;
+    if constexpr (SelectorsInPadding) {
+        // Six 8192-wide rows fill the GB10 opt-in shared memory budget.
+        // The 16-bit selectors fit in the padding of the first activation row.
+        static_assert(Tokens > 2 && groups >= 16);
+    } else {
+        __shared__ uint32_t table[16];
+        selectors = table;
+    }
     const int first = blockIdx.x * Warps;
     if (threadIdx.x < 16) {
         unsigned selector = 0, next = 0;
@@ -392,16 +438,32 @@ __global__ __launch_bounds__(Warps * 32) void fp8_exponent_plane_gemm(
             const bool present = (threadIdx.x >> i) & 1u;
             selector |= (present ? next++ : 4u) << (i * 4);
         }
-        selectors[threadIdx.x] = selector;
+        if constexpr (SelectorsInPadding)
+            activation[threadIdx.x * 33 + 32] = selector;
+        else
+            selectors[threadIdx.x] = selector;
     }
-    x += size_t(blockIdx.y) * width + size_t(first / rows_per_group) * Inner;
-    for (int i = threadIdx.x; i < Inner; i += blockDim.x)
-        a[i / 32 * 33 + i % 32] = x[i];
+    x += size_t(blockIdx.y) * Tokens * width + size_t(first / rows_per_group) * Inner;
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+        for (int i = threadIdx.x; i < Inner; i += blockDim.x) {
+            const int slot = token * activation_stride + i / 32 * 33 + i % 32;
+            const float value = x[size_t(token) * width + i];
+            // The input has already been rounded to E4M3 and scaled by a
+            // normal power of two. Its low 16 FP32 bits are zero.
+            if constexpr (Tokens > 2) activation[slot] = __float_as_uint(value) >> 16;
+            else activation[slot] = value;
+        }
+    }
     __syncthreads();
     const int row = first + threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const auto* scales = weight.scales + size_t(row / 32) * groups;
-    float sum = 0.f;
+    const auto select = [&](unsigned flags) {
+        if constexpr (SelectorsInPadding) return uint32_t(activation[flags * 33 + 32]);
+        else return selectors[flags];
+    };
+    float sums[Tokens] = {};
 #pragma unroll
     for (int band = 0; band < bands; ++band) {
         const int g = band * 32 + lane;
@@ -417,13 +479,18 @@ __global__ __launch_bounds__(Warps * 32) void fp8_exponent_plane_gemm(
             if (lane >= stride) prefix += previous;
         }
         const uint32_t offset = weight.offsets[size_t(row) * bands + band] + prefix - bytes;
-        const float dot = fp8_exponent_plane_dot(weight, block, offset, tags, selectors, a + g * 33);
-        sum = fmaf(dot, detail::e8m0(scales[g]), sum);
+        fp8_exponent_plane_dot<Tokens, activation_stride>(weight, block, offset, tags, select,
+            activation + g * 33, detail::e8m0(scales[g]), sums);
     }
 #pragma unroll
-    for (int step = 16; step > 0; step /= 2)
-        sum += __shfl_down_sync(0xffffffffu, sum, step);
-    if (!lane) y[size_t(blockIdx.y) * rows + row] = Round ? detail::round_bf16(sum) : sum;
+    for (int token = 0; token < Tokens; ++token) {
+#pragma unroll
+        for (int step = 16; step > 0; step /= 2)
+            sums[token] += __shfl_down_sync(0xffffffffu, sums[token], step);
+        if (!lane)
+            y[(size_t(blockIdx.y) * Tokens + token) * rows + row] =
+                Round ? detail::round_bf16(sums[token]) : sums[token];
+    }
 }
 
 template <bool Round, int Warps = 8, bool QuantizeInput = false>
@@ -443,6 +510,39 @@ void launch_block32_gemm(const float* activation, Fp8Block32Matrix w, float* y, 
         activation, {w.codes, w.scales, y, rows}, {nullptr, nullptr, nullptr, 0}, k, tokens, stream, groups);
 }
 
+template <bool Round, int Tokens, int Warps>
+bool launch_block32_reuse(const float* activation, Block32Rows first, Block32Rows second,
+                          int k, cudaStream_t stream) {
+    const size_t bytes = size_t(k / 32) * 33 * Tokens * sizeof(uint16_t);
+    if (bytes > 48 * 1024 &&
+        cudaFuncSetAttribute(fp8_block32_gemm<Round, Warps, false, Tokens>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const int rows = first.rows + second.rows;
+    fp8_block32_gemm<Round, Warps, false, Tokens>
+        <<<dim3(1 + (rows - 1) / Warps), Warps * 32, bytes, stream>>>(activation, first, second, k, rows, k);
+    return true;
+}
+
+template <bool Round, int Warps = 16>
+void launch_block32_projection_rows(const float* activation, Block32Rows first, Block32Rows second,
+                                     int k, int tokens, cudaStream_t stream, bool reuse_weights) {
+    if (reuse_weights) {
+        bool launched = false;
+        switch (tokens) {
+            case 2: launched = launch_block32_reuse<Round, 2, Warps>(activation, first, second, k, stream); break;
+            case 3: launched = launch_block32_reuse<Round, 3, Warps>(activation, first, second, k, stream); break;
+            case 4: launched = launch_block32_reuse<Round, 4, Warps>(activation, first, second, k, stream); break;
+            case 5: launched = launch_block32_reuse<Round, 5, Warps>(activation, first, second, k, stream); break;
+            case 6: launched = launch_block32_reuse<Round, 6, Warps>(activation, first, second, k, stream); break;
+        }
+        if (launched) return;
+    }
+    launch_block32_rows<Round>(activation, first, second, k, tokens, stream);
+}
+
 bool block32_shape(int rows, int k, int tokens) {
     // The padded activation row (33 floats per 32) must fit in 48 KiB.
     return rows > 0 && k > 0 && k % 32 == 0 && (k / 32) * 33 <= 12288 && tokens > 0 && tokens <= 65535;
@@ -456,7 +556,8 @@ size_t fp8_block32_scratch(int inner, int tokens, int groups) {
 
 cudaError_t launch_fp8_block32_projection(const float* x, Fp8Block32Matrix weight, float* y, int rows,
                                           int inner, void* scratch, cudaStream_t stream, int tokens,
-                                          int groups, bool round_output, bool tune_decode) {
+                                          int groups, bool round_output, bool tune_decode,
+                                          bool reuse_weights) {
     if (!block32_shape(rows, inner, tokens) || !fp8_block32_scratch(inner, tokens, groups) ||
         rows % groups || (groups > 1 && (rows / groups) % 32) ||
         !x || !y || !scratch || !weight.codes || !weight.scales ||
@@ -475,6 +576,19 @@ cudaError_t launch_fp8_block32_projection(const float* x, Fp8Block32Matrix weigh
     auto* activation = static_cast<float*>(scratch);
     const int width = groups * inner;
     fp8_block32_activation<<<dim3(1 + (width - 1) / 128, tokens), 128, 0, stream>>>(x, width, activation);
+    // Query and Engram projections benefit from one weight scan per block.
+    // The smaller 512-row KV projection does better with the per-token kernel.
+    const bool query_projection = rows == 1280 && inner == 5120;
+    const bool engram_projection = rows == 25600 && inner == 6144;
+    if (reuse_weights && (query_projection || engram_projection) && groups == 1 && tokens >= 2 && tokens <= 6) {
+        const Block32Rows projection{weight.codes, weight.scales, y, rows};
+        const Block32Rows empty{nullptr, nullptr, nullptr, 0};
+        if (round_output)
+            launch_block32_projection_rows<true, 32>(activation, projection, empty, inner, tokens, stream, true);
+        else
+            launch_block32_projection_rows<false, 32>(activation, projection, empty, inner, tokens, stream, true);
+        return cudaGetLastError();
+    }
     if (tune_decode && tokens == 1 && inner >= 4096 && rows >= 512 && groups > 1) {
         // A wider block shares one staging load across more rows of the group.
         if (round_output)
@@ -521,32 +635,71 @@ cudaError_t launch_packed_fp8_block32_projection(const float* x, PackedFp8Block3
 
 cudaError_t launch_fp8_exponent_plane_projection(const float* x, Fp8ExponentPlaneMatrix weight,
     float* y, int rows, int inner, void* scratch, cudaStream_t stream, int tokens,
-    int groups, bool round_output) {
+    int groups, bool round_output, int shared_weight_rows) {
     if ((inner != 1280 && inner != 4096 && inner != 8192) ||
         !block32_shape(rows, inner, tokens) || !fp8_block32_scratch(inner, tokens, groups) ||
-        rows % groups || (rows / groups) % 32 || !x || !y || !scratch ||
+        rows % groups || (rows / groups) % 32 || shared_weight_rows < 1 || shared_weight_rows > 6 ||
+        !x || !y || !scratch ||
         !weight.codes || !weight.tags || !weight.offsets || !weight.corrections || !weight.scales)
         return cudaErrorInvalidValue;
     auto* activation = static_cast<float*>(scratch);
     const int width = groups * inner;
     fp8_block32_activation<<<dim3(1 + (width - 1) / 128, tokens), 128, 0, stream>>>(
         x, width, activation);
-    const size_t shared = size_t(inner / 32) * 33 * sizeof(float);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
     const int rows_per_group = rows / groups;
     auto launch = [&](auto k, auto warps, auto round) {
         constexpr int k_width = decltype(k)::value, count = decltype(warps)::value;
-        fp8_exponent_plane_gemm<k_width, count, decltype(round)::value>
-            <<<dim3(rows / count, tokens), count * 32, shared, stream>>>(
-                activation, weight, y, rows_per_group, rows, width);
+        constexpr bool rounded = decltype(round)::value;
+        constexpr int reuse_warps = k_width == 1280 ? 16 : count;
+        int done = 0;
+        auto launch_rows = [&](auto size) {
+            constexpr int chunk = decltype(size)::value;
+            constexpr int threads = (chunk == 1 ? count : reuse_warps) * 32;
+            constexpr int bytes = k_width / 32 * 33 * chunk * (chunk > 2 ? sizeof(uint16_t) : sizeof(float));
+            constexpr bool selectors_in_padding = k_width == 8192 && chunk == 6;
+            constexpr int selector_bytes = selectors_in_padding ? 0 : 16 * sizeof(uint32_t);
+            const int blocks = (tokens - done) / chunk;
+            if (shared_weight_rows < chunk || !blocks) return cudaSuccess;
+            if constexpr (bytes + selector_bytes > 48 * 1024) {
+                if (cudaFuncSetAttribute(
+                    fp8_exponent_plane_gemm<k_width, threads / 32, rounded, chunk, selectors_in_padding>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+                    cudaGetLastError();
+                    return cudaSuccess;
+                }
+            }
+            fp8_exponent_plane_gemm<k_width, threads / 32, rounded, chunk, selectors_in_padding>
+                <<<dim3(rows / (threads / 32), blocks), threads, bytes, stream>>>(
+                    activation + size_t(done) * width, weight, y + size_t(done) * rows,
+                    rows_per_group, rows, width);
+            done += chunk * blocks;
+            return cudaGetLastError();
+        };
+        if (tokens <= 6) {
+            if (const auto status = launch_rows(std::integral_constant<int, 6>{}); status != cudaSuccess)
+                return status;
+            // If the wide 8192 projection could not opt in to enough shared
+            // memory, its six rows can still share weights in two groups of three.
+            if (tokens != 6 || k_width != 8192 || shared_weight_rows < 6) {
+                if (const auto status = launch_rows(std::integral_constant<int, 5>{}); status != cudaSuccess)
+                    return status;
+                if (const auto status = launch_rows(std::integral_constant<int, 4>{}); status != cudaSuccess)
+                    return status;
+            }
+            if (const auto status = launch_rows(std::integral_constant<int, 3>{}); status != cudaSuccess)
+                return status;
+        }
+        if (const auto status = launch_rows(std::integral_constant<int, 2>{}); status != cudaSuccess)
+            return status;
+        return launch_rows(std::integral_constant<int, 1>{});
     };
     auto select = [&](auto round) {
-        if (inner == 1280) launch(std::integral_constant<int, 1280>{}, std::integral_constant<int, 8>{}, round);
-        else if (inner == 4096) launch(std::integral_constant<int, 4096>{}, std::integral_constant<int, 32>{}, round);
-        else launch(std::integral_constant<int, 8192>{}, std::integral_constant<int, 32>{}, round);
+        if (inner == 1280) return launch(std::integral_constant<int, 1280>{}, std::integral_constant<int, 8>{}, round);
+        if (inner == 4096) return launch(std::integral_constant<int, 4096>{}, std::integral_constant<int, 32>{}, round);
+        return launch(std::integral_constant<int, 8192>{}, std::integral_constant<int, 32>{}, round);
     };
-    if (round_output) select(std::true_type{});
-    else select(std::false_type{});
-    return cudaGetLastError();
+    return round_output ? select(std::true_type{}) : select(std::false_type{});
 }
 
 size_t fp8_block32_shared_scratch(int hidden, int intermediate, int tokens) {
@@ -557,17 +710,19 @@ size_t fp8_block32_shared_scratch(int hidden, int intermediate, int tokens) {
 cudaError_t launch_fp8_block32_shared_ffn(const float* x, Fp8Block32Matrix gate, Fp8Block32Matrix up,
                                           Fp8Block32Matrix down, float* output, int hidden,
                                           int intermediate, float limit, void* scratch,
-                                          cudaStream_t stream, int tokens, Fp8RouterStage router) {
+                                          cudaStream_t stream, int tokens, Fp8RouterStage router,
+                                          bool reuse_weights) {
     if (!fp8_block32_shared_scratch(hidden, intermediate, tokens) || !x || !output || !scratch ||
         !gate.codes || !gate.scales || !up.codes || !up.scales || !down.codes || !down.scales ||
-        (router.mapped_input && (!router.ready || tokens != 1)))
+        (router.mapped_input && !router.ready))
         return cudaErrorInvalidValue;
     auto* g = static_cast<float*>(scratch);
     auto* u = g + size_t(tokens) * intermediate;
     auto* activation = u + size_t(tokens) * intermediate;
     const int blocks = 1 + (hidden - 1) / 128;
     if (router.mapped_input) {
-        fp8_activation_and_router_input<<<blocks, 128, 0, stream>>>(x, hidden, activation, router.mapped_input);
+        fp8_activation_and_router_input<<<dim3(blocks, tokens), 128, 0, stream>>>(
+            x, hidden, activation, router.mapped_input);
         // The CPU may read the router input while the projections continue.
         const auto recorded = cudaEventRecord(router.ready, stream);
         if (recorded != cudaSuccess) return recorded;
@@ -575,12 +730,13 @@ cudaError_t launch_fp8_block32_shared_ffn(const float* x, Fp8Block32Matrix gate,
         fp8_block32_activation<<<dim3(blocks, tokens), 128, 0, stream>>>(x, hidden, activation);
     }
     // Gate and up read the same activation: one launch covers both.
-    launch_block32_rows<false>(activation, {gate.codes, gate.scales, g, intermediate},
-                               {up.codes, up.scales, u, intermediate}, hidden, tokens, stream);
+    launch_block32_projection_rows<false>(activation, {gate.codes, gate.scales, g, intermediate},
+        {up.codes, up.scales, u, intermediate}, hidden, tokens, stream, reuse_weights);
     // Preserve the BF16 gate, up, and SwiGLU boundaries before down-input quantization.
     shared_swiglu<true><<<dim3(1 + (intermediate - 1) / 128, tokens), 128, 0, stream>>>(
         g, u, intermediate, limit, activation);
-    launch_block32_gemm<true>(activation, down, output, hidden, intermediate, tokens, stream);
+    launch_block32_projection_rows<true>(activation, {down.codes, down.scales, output, hidden},
+        {nullptr, nullptr, nullptr, 0}, intermediate, tokens, stream, reuse_weights);
     return cudaGetLastError();
 }
 

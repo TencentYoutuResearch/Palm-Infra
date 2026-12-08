@@ -12,6 +12,7 @@
 #include "kernels/cuda/matmul.h"
 #include "kernels/cuda/recurrent.h"
 #include "kernels/cpu/ple.h"
+#include "kernels/cpu/models/deepseek_v41.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1403,11 +1404,14 @@ void CudaBackend::dispatch(const GraphNode& node,
         float* device_c = device_pointer<float>(*output);
         // cuBLAS may choose a different reduction tree for M>1. In an
         // indexer even a one-ULP change can replace a selected KV group.
-        // Match single-token projection for MTP-sized FP16 batches only.
+        // Match single-token projection for the short verification shapes.
+        const bool qsa_projection = matmul_weight->type == CUDA_R_16F &&
+            impl_->qsa_projection_graphs.count(&node);
+        const bool v41_projection = impl_->v41_verification && m <= 6 &&
+            matmul_weight->type == CUDA_R_32F && (n == 32 || n == 128 || n == 512);
         if (m >= 2 && m <= 8 && activation_kind == Activation::NONE &&
             matmul_weight->layout == Impl::WeightLayout::Dense &&
-            matmul_weight->type == CUDA_R_16F &&
-            impl_->qsa_projection_graphs.count(&node) &&
+            (qsa_projection || v41_projection) &&
             fp32_contiguous(a) && fp32_contiguous(*output) &&
             a.shape[2] == 1 && a.shape[3] == 1 &&
             output->shape[1] == m && output->shape[2] == 1 && output->shape[3] == 1 &&
@@ -2007,7 +2011,7 @@ void CudaBackend::dispatch(const GraphNode& node,
                 source, weight, destination, width, rows,
                 graph_params::get_f32(node.params, 0, 1e-6f),
                 inputs[0]->shape[1] > 1 ? inputs[0]->stride[1] / sizeof(float) : width,
-                impl_->reference_arithmetic, round_output);
+                impl_->reference_arithmetic, round_output, impl_->v41_verification);
             if (!mollm_cuda::report_cuda(cudaGetLastError(), "rms_norm_cuda")) {
                 impl_->failed = true;
                 return;
@@ -2216,6 +2220,42 @@ void CudaBackend::dispatch(const GraphNode& node,
         (!impl_->v41_decode_graph() || impl_->active_offload_attention->contains(node)))
         impl_->segment_disabled = true;
     impl_->segment_ready = false;
+    if (impl_->v41_verification && node.op_type == OpType::MOE && inputs.size() >= 4 &&
+        inputs[0] && inputs[2] && inputs[2]->prec == Precision::MXFP4 && output &&
+        graph_params::get_i32(node.params, 12, -1) < 0 &&
+        graph_params::get_i32(node.params, 13, -1) < 0 &&
+        inputs[0]->shape[1] > 1 && inputs[0]->shape[1] <= 6 && same_shape(*inputs[0], *output) &&
+        inputs[0]->shape[2] == 1 && inputs[0]->shape[3] == 1 &&
+        inputs[0]->data && output->data && inputs[0]->device.buffer && output->device.buffer &&
+        fp32_contiguous(*inputs[0]) && fp32_contiguous(*output)) {
+        if (impl_->v41_moe_verification != V41MoeVerification::PerToken && !logical_prefill_batch_active_ &&
+            impl_->operator_fallback != OperatorFallbackPolicy::REQUIRE_NATIVE &&
+            try_mxfp4_decode_moe(node, inputs, output, thread_pool)) {
+            if (!impl_->failed)
+                ++impl_->fallback_ops[static_cast<uint32_t>(node.op_type)];
+            return;
+        }
+        // Preserve single-token routing and scatter arithmetic, including the
+        // per-token cache-miss fallback. A later row's miss must not switch
+        // earlier rows of this block to the multi-token host path.
+        const auto& x = *inputs[0];
+        auto row_inputs = inputs;
+        const auto* request = impl_->bf16_output_request;
+        const bool round_output = request == output;
+        for (int64_t row = 0; row < x.shape[1] && !impl_->failed; ++row) {
+            const auto in = x.view_1d(x.shape[0], size_t(row) * x.stride[1]);
+            auto out = output->view_1d(output->shape[0], size_t(row) * output->stride[1]);
+            row_inputs[0] = &in;
+            if (round_output) {
+                if (!dispatch_bf16(node, row_inputs, out, thread_pool)) impl_->failed = true;
+            } else {
+                dispatch(node, row_inputs, &out, thread_pool);
+            }
+        }
+        impl_->bf16_output_request = request;
+        impl_->bf16_output_done = round_output && !impl_->failed;
+        return;
+    }
     if (impl_->operator_fallback ==
         OperatorFallbackPolicy::REQUIRE_NATIVE) {
         std::fprintf(
@@ -2409,7 +2449,31 @@ void CudaBackend::dispatch(const GraphNode& node,
     // operators within one device graph. Their contents have a new lifetime.
     impl_->cpu.begin_execution();
     impl_->cpu.clear_dispatch_error();
-    if (mxfp4_offload) {
+    const int prefix_tokens = impl_->state_prefix_tokens;
+    float* engram_prefixes = nullptr;
+    if (impl_->v41_verification && prefix_tokens > 0 &&
+        node.op_type == OpType::ENGRAM_LOOKUP && host_inputs.size() == 8 &&
+        std::all_of(host_inputs.begin(), host_inputs.end(), [](const Tensor* t) { return t && t->data; }) &&
+        host_inputs[3]->prec == Precision::INT32 && host_inputs[3]->nelements() == 1 &&
+        host_inputs[3]->ptr<int32_t>()[0] == prefix_tokens) {
+        engram_prefixes = impl_->state_prefix_output(device_pointer<int32_t>(*inputs[1]),
+                                                      inputs[1]->view_span_bytes(), prefix_tokens);
+    }
+    if (engram_prefixes) {
+        std::vector<int32_t> history_prefixes(size_t(prefix_tokens) * host_inputs[1]->nelements());
+        const auto& params = node.params;
+        if (!mollm::kernel_engram_lookup(*host_inputs[0], const_cast<Tensor&>(*host_inputs[1]),
+                *host_inputs[2], *host_inputs[3], *host_inputs[4], *host_inputs[5],
+                *host_inputs[6], *host_inputs[7], graph_params::get_i32(params, 0, 0),
+                graph_params::get_i32(params, 1, 0), graph_params::get_i32(params, 2, 0),
+                graph_params::get_i32(params, 3, -1), host_output, history_prefixes.data()) ||
+            !mollm_cuda::copy_memory(engram_prefixes, history_prefixes.data(),
+                                     history_prefixes.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                     "Engram history prefixes")) {
+            impl_->failed = true;
+            return;
+        }
+    } else if (mxfp4_offload) {
         impl_->mxfp4_group32_activations = inputs.size() >= 7 &&
             uses_group32_expert_activations(inputs[4]);
         const bool computed = dispatch_cpu_moe(node, host_inputs, &host_output, thread_pool, impl_.get());

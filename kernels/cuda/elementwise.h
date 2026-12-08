@@ -39,7 +39,8 @@ bool rms_norm_reference_host(float* values, const float* weight, int rows, int w
 // reference_order selects PyTorch's CUDA reduction order where the shape allows it.
 void launch_rms_norm(const float* input, const float* weight, float* output,
                      int width, int rows, float epsilon, size_t input_stride = 0,
-                     bool reference_order = false, bool round_output = false);
+                     bool reference_order = false, bool round_output = false,
+                     bool serial_reference_rows = false);
 void launch_group_rms_norm(const float* input, const float* weight,
                            float* output, int group_size, int groups,
                            int rows, float epsilon);

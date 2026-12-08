@@ -5,6 +5,7 @@
 #include "backends/cuda/device_runtime.h"
 #include "backends/cuda/state_prefix_plan.h"
 #include "kernels/cpu/models/deepseek_v4_attention.h"
+#include "kernels/cuda/dsv4_mix.h"
 #include "kernels/cuda/dsv4_sparse.h"
 #include "kernels/cuda/elementwise.h"
 #include "graph/hc_deferred_rms.h"
@@ -1149,6 +1150,55 @@ bool CudaBackend::copy_to_host(const Tensor& source, void* destination,
         impl_->failed = true;
         return false;
     }
+    return true;
+}
+
+std::optional<bool> CudaBackend::read_hc_means(const std::vector<Tensor>& residuals, int tokens,
+                                              int hidden, unsigned copies, float* destination) {
+    if (impl_->options.disable_v41_dspark_reduce || copies != 4 || residuals.empty() ||
+        residuals.size() > mollm_cuda::HcMeanSources::max_layers || tokens <= 0 ||
+        hidden <= 0 || !destination) return std::nullopt;
+    mollm_cuda::HcMeanSources sources;
+    const size_t residual_width = size_t(hidden) * copies;
+    for (size_t layer = 0; layer < residuals.size(); ++layer) {
+        const auto& source = residuals[layer];
+        sources.residuals[layer] = device_pointer_const<float>(source);
+        const auto mirror = impl_->persistent_host_mirrors.find(source.device.buffer);
+        if (!sources.residuals[layer] || !source.is_contiguous() ||
+            source.prec != Precision::FP32 || source.shape[0] != int64_t(residual_width) ||
+            source.shape[1] < tokens || source.shape[2] != 1 || source.shape[3] != 1 ||
+            (mirror != impl_->persistent_host_mirrors.end() && !mirror->second.device_coherent))
+            return std::nullopt;
+    }
+    finish_decode_segment();
+    for (size_t layer = 0; layer < residuals.size(); ++layer) {
+        const auto* data = sources.residuals[layer];
+        const size_t bytes = residuals[layer].view_span_bytes();
+        if (impl_->deferred_rms_overlaps(data, bytes, true) &&
+            !impl_->materialize_deferred_rms()) return false;
+        if (!impl_->restore_hc_compact(data, bytes)) return false;
+    }
+    constexpr int rows_per_read = 32;
+    const size_t output_width = residuals.size() * hidden;
+    const bool first_read = !impl_->hc_means;
+    if (!impl_->reserve(impl_->hc_means, impl_->hc_means_bytes,
+                        size_t(std::min(tokens, rows_per_read)) * output_width * sizeof(float))) return false;
+    auto* output = static_cast<float*>(impl_->hc_means);
+    for (int first = 0; first < tokens; first += rows_per_read) {
+        const int count = std::min(tokens - first, rows_per_read);
+        auto rows = sources;
+        for (size_t layer = 0; layer < residuals.size(); ++layer)
+            rows.residuals[layer] += size_t(first) * residual_width;
+        if (!mollm_cuda::report_cuda(mollm_cuda::launch_hc_means(
+                rows, int(residuals.size()), count, hidden, output, cudaStreamPerThread), "HC mean readback") ||
+            !mollm_cuda::copy_memory(destination + size_t(first) * output_width, output,
+                size_t(count) * output_width * sizeof(float), cudaMemcpyDeviceToHost, "cudaMemcpy HC means")) {
+            impl_->failed = true;
+            return false;
+        }
+    }
+    if (first_read && impl_->tracing_kernels())
+        std::fprintf(stderr, "CudaBackend: HC mean readback layers=%zu hidden=%d\n", residuals.size(), hidden);
     return true;
 }
 

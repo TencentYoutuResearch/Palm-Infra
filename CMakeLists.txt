@@ -728,6 +728,12 @@ if(MOLLM_BUILD_EXAMPLE)
     endif()
 endif()
 
+if(UNIX AND MOLLM_CUDA)
+    # Native target process for the official DSpark text runner.
+    add_executable(dspark_target EXCLUDE_FROM_ALL bench/deepseek_v41/dspark_target.cpp)
+    target_link_libraries(dspark_target PRIVATE mollm_lib)
+endif()
+
 add_executable(mollm-quantize tools/quantize_weight.cpp)
 target_include_directories(mollm-quantize PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mollm-quantize PRIVATE Threads::Threads)

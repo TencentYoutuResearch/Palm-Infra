@@ -145,6 +145,47 @@ bool check_v41_compact() {
         std::fprintf(stderr, "V4.1 compact scales changed the Group32 FFN result\n");
         return false;
     }
+    constexpr int tokens = Mxfp4V41Batch::max_tokens;
+    Managed<float> inputs(tokens * hidden), serial(tokens * hidden), grouped(tokens * hidden);
+    Managed<uint8_t> batch_scratch(mxfp4_v41_batch_scratch(tokens, 1));
+    Mxfp4Jobs rows[tokens];
+    for (int token = 0; token < tokens; ++token) {
+        rows[token] = jobs;
+        auto* x = inputs.data + token * hidden;
+        for (int i = 0; i < hidden; ++i)
+            x[i] = float((i * (5 + 2 * token) + token * 107) % 1021 - 510) / 1024.f;
+        rows[token].experts[0].down_input_weight = token == 0 ? 0.f : .2f * token;
+    }
+    for (int token = 0; token < tokens; ++token)
+        check_cuda(launch_mxfp4_ffn(rows[token], 1, inputs.data + token * hidden, hidden, intermediate, 10.f,
+                                    scratch.data, serial.data + token * hidden, stream, false, scale));
+    Mxfp4V41Batch batch;
+    if (!plan_mxfp4_v41_batch(rows, 3, 1, batch) || batch.counts[1] != 1 || batch.counts[0] != 1)
+        return false;
+    check_cuda(launch_mxfp4_v41_batch(batch, inputs.data, 10.f, batch_scratch.data, grouped.data, stream));
+    check_cuda(cudaStreamSynchronize(stream));
+    if (std::memcmp(serial.data, grouped.data, 3 * hidden * sizeof(float)) != 0) {
+        std::fprintf(stderr, "V4.1 paired expert batch changed the routed FFN result\n");
+        return false;
+    }
+    int device = 0, shared_limit = 0;
+    check_cuda(cudaGetDevice(&device));
+    check_cuda(cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    constexpr int gate_shared_per_token = 160 * 112;
+    for (int width = 3; width <= tokens; ++width) {
+        const int max_group = std::min(width, Mxfp4RouteGroup::max_slots);
+        if (!plan_mxfp4_v41_batch(rows, width, 1, batch, max_group)) return false;
+        if (width <= max_group && shared_limit >= width * gate_shared_per_token &&
+            batch.counts[width - 1] != 1) return false;
+        if (width == 6 && shared_limit >= 3 * gate_shared_per_token && batch.counts[2] != 2)
+            return false;
+        check_cuda(launch_mxfp4_v41_batch(batch, inputs.data, 10.f, batch_scratch.data, grouped.data, stream));
+        check_cuda(cudaStreamSynchronize(stream));
+        if (std::memcmp(serial.data, grouped.data, width * hidden * sizeof(float)) != 0) {
+            std::fprintf(stderr, "V4.1 grouped expert batch changed the routed FFN result at width %d\n", width);
+            return false;
+        }
+    }
     return true;
 }
 

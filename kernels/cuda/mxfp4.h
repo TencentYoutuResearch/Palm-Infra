@@ -22,6 +22,23 @@ struct Mxfp4Jobs {
     Mxfp4Expert experts[capacity];
 };
 
+// One layer of a V4.1 verification block. Share weight loads across routes
+// using the same matrices. Slots retain their original per-token order.
+struct Mxfp4RouteGroup {
+    static constexpr int max_slots = 5;
+    Mxfp4Matrix gate_up, down;
+    int slots[max_slots];
+    int count;
+};
+struct Mxfp4V41Batch {
+    static constexpr int max_tokens = 6;
+    static constexpr int max_routes = max_tokens * Mxfp4Jobs::capacity;
+    Mxfp4RouteGroup groups[max_routes];
+    float weights[max_routes];
+    int tokens, top_k;
+    int counts[Mxfp4RouteGroup::max_slots];
+};
+
 // DeepSeek V4.1 5120 x 2304 experts. Each row starts with a raw-scale flag
 // followed by one bit per group. Common scales 120 and 121 need only the bit.
 inline constexpr size_t mxfp4_v41_gate_scale_words = 4608 * (1 + 5120 / 1024);
@@ -45,5 +62,11 @@ cudaError_t launch_mxfp4_ffn(const Mxfp4Jobs& jobs, int count, const float* inpu
                              int hidden, int intermediate, float swiglu_limit,
                              void* scratch, float* output, cudaStream_t stream, bool separate_inputs = false,
                              Mxfp4ActivationScale scale = Mxfp4ActivationScale::Block128);
+
+size_t mxfp4_v41_batch_scratch(int tokens, int top_k);
+bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41Batch& batch,
+                         int max_group = 2);
+cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* input, float limit,
+                                   void* scratch, float* output, cudaStream_t stream);
 
 }  // namespace mollm_cuda

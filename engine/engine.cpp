@@ -5,6 +5,7 @@
 #include "engine/recurrent_checkpoint.h"
 #include "engine/mtp_draft_policy.h"
 #include "engine/sampler.h"
+#include "core/bf16.h"
 #include "core/fp16.h"
 #include "runtime/host_compute.h"
 #include "runtime/trace.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -287,6 +289,70 @@ bool copy_declared_mtp_state(Graph& graph, Backend* backend, int tokens,
     real_state.shape[1] = tokens;
     result = copy_tensor_contiguous(real_state, storage, backend);
     return result.data != nullptr;
+}
+
+bool copy_dspark_target_state(Graph& graph, Backend* backend, int tokens, int hidden,
+                             std::vector<float>& storage, Tensor& result) {
+    result = {};
+    const auto positions = graph.metadata.find("dspark_target_state_nodes");
+    const auto multiplicity = graph.metadata.find("dspark_target_state_copies");
+    if (positions == graph.metadata.end() || multiplicity == graph.metadata.end()) {
+        std::fprintf(stderr, "DSpark: target graph does not expose the draft inputs\n");
+        return false;
+    }
+    const auto parse = [](std::string_view text, unsigned& value) {
+        const auto* end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    unsigned copies;
+    if (tokens <= 0 || hidden <= 0 || !parse(multiplicity->second, copies) || !copies)
+        return false;
+    std::vector<Tensor> residuals;
+    const size_t residual_width = size_t(hidden) * copies;
+    std::string_view list = positions->second;
+    for (;;) {
+        const auto separator = list.find(',');
+        unsigned id;
+        if (!parse(list.substr(0, separator), id) || id >= graph.runtime.tensors.size() ||
+            std::find(graph.graph_outputs.begin(), graph.graph_outputs.end(), id) == graph.graph_outputs.end())
+            return false;
+        const Tensor& residual = graph.runtime.tensors[id];
+        if (residual.prec != Precision::FP32 || residual.shape[0] != int64_t(residual_width) ||
+            residual.shape[1] < tokens || residual.shape[2] != 1 || residual.shape[3] != 1)
+            return false;
+        residuals.push_back(residual);
+        if (separator == std::string_view::npos) break;
+        list.remove_prefix(separator + 1);
+    }
+    const size_t layer_stride = size_t(hidden) * residuals.size();
+    storage.resize(size_t(tokens) * layer_stride);
+    const auto device_read = backend
+        ? backend->read_hc_means(residuals, tokens, hidden, copies, storage.data()) : std::nullopt;
+    if (device_read) {
+        if (!*device_read) return false;
+    } else {
+        std::vector<uint8_t> raw;
+        for (size_t layer = 0; layer < residuals.size(); ++layer) {
+            Tensor residual = residuals[layer];
+            residual.shape[1] = tokens;
+            const Tensor copied = copy_tensor_contiguous(residual, raw, backend);
+            if (!copied.data) return false;
+            for (int token = 0; token < tokens; ++token) {
+                const float* src = copied.ptr<float>() + size_t(token) * residual_width;
+                float* dst = storage.data() + size_t(token) * layer_stride + layer * hidden;
+                for (int channel = 0; channel < hidden; ++channel) {
+                    float sum = 0.f;
+                    for (unsigned copy = 0; copy < copies; ++copy)
+                        sum += src[size_t(copy) * hidden + channel];
+                    dst[channel] = mollm_round_to_bf16(sum / float(copies));
+                }
+            }
+        }
+    }
+    result = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                            int64_t(layer_stride), tokens, 1, 1, storage.data());
+    return true;
 }
 
 } // namespace
@@ -1228,8 +1294,16 @@ int LLMEngine::prefill(const std::vector<int>& token_ids) {
 
 Tensor LLMEngine::prefill_hidden(const std::vector<int>& token_ids,
                                  std::vector<float>* all_logits,
-                                 std::vector<int>* all_top1) {
+                                 std::vector<int>* all_top1,
+                                 Tensor* dspark_target_state) {
     mollm_trace::ScopedEvent trace_prefill("inference", "prefill_hidden");
+    if (dspark_target_state) {
+        *dspark_target_state = {};
+        if (!graph_prefill_.metadata.count("dspark_target_state_nodes")) {
+            std::fprintf(stderr, "DSpark: prefill graph does not expose target states\n");
+            return {};
+        }
+    }
     int n = (int)token_ids.size();
     if (n == 0)
         return Tensor();
@@ -1393,6 +1467,10 @@ Tensor LLMEngine::prefill_hidden(const std::vector<int>& token_ids,
         if (has_mtp() && cfg_.mtp_draft_tokens > 0 &&
             !copy_declared_mtp_state(graph_prefill_, exec_ctx_prefill_.backend,
                                      n, target_mtp_state_copy_, target_mtp_state_))
+            copied = Tensor{};
+        if (copied.data && dspark_target_state &&
+            !copy_dspark_target_state(graph_prefill_, exec_ctx_prefill_.backend, n,
+                                      int(out.shape[0]), dspark_target_state_copy_, *dspark_target_state))
             copied = Tensor{};
     }
     release_pool_tensor(graph_prefill_.runtime.pool, h);
@@ -1995,15 +2073,172 @@ bool LLMEngine::speculative_decode(int token_id,
     return true;
 }
 
-Tensor LLMEngine::decode_hidden(int token_id) {
+bool LLMEngine::verify_dspark_greedy(const std::vector<int>& block, DsparkVerification& result,
+                                    bool batch, bool restore_prefix, V41MoeVerification moe, bool device_top1) {
+    result = {};
+    if (!lm_head_weight_ || block.empty() || past_len_ < 0 || past_len_ >= cfg_.n_ctx ||
+        block.size() > size_t(cfg_.n_ctx - past_len_) ||
+        !graph_prefill_.metadata.count("dspark_target_state_nodes") ||
+        !graph_decode_.metadata.count("dspark_target_state_nodes")) return false;
+    const size_t vocab = lm_head_weight_->shape[0];
+    if (!vocab || std::any_of(block.begin(), block.end(), [vocab](int id) {
+            return id < 0 || size_t(id) >= vocab;
+        })) return false;
+
+    using Clock = std::chrono::steady_clock;
+    const auto milliseconds = [](auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    const auto verify_start = Clock::now();
+    const int start_position = past_len_;
+    auto* backend = persistent_backend();
+    mollm::detail::RecurrentCheckpoint checkpoint;
+    struct PrefixScope {
+        Backend* backend = nullptr;
+        ~PrefixScope() { if (backend) backend->end_state_prefixes(); }
+    } prefixes;
+    if (batch && block.size() > 1) {
+        // V4.1 overwrites its sliding windows and partial compression state.
+        // Rewinding only the logical length cannot undo these writes.
+        std::vector<Tensor*> states;
+        for (const auto& state : auxiliary_states_)
+            if (state.second) states.push_back(state.second);
+        for (const auto& cache : caches_)
+            for (auto* state : {cache.k, cache.v, cache.latent, cache.gdn_state, cache.gdn_conv,
+                                cache.rwkv_state, cache.rwkv_att_shift, cache.rwkv_ffn_shift})
+                if (state) states.push_back(state);
+        if (!backend || !checkpoint.capture(*backend, states)) return false;
+        result.checkpoint_bytes = checkpoint.bytes();
+        if (restore_prefix && backend == exec_ctx_prefill_.backend &&
+            backend->begin_state_prefixes(states, int(block.size())))
+            prefixes.backend = backend;
+    }
+    const auto restore = [&] {
+        if (!backend || !checkpoint.restore(*backend)) return false;
+        past_len_ = start_position;
+        return set_cache_lengths(caches_, past_len_);
+    };
+    const auto predict = [&](const std::vector<int>& inputs, bool all_positions,
+                             std::vector<int>& predictions) {
+        if (inputs.size() == 1) {
+            int token = -1;
+            if (!decode_outputs(inputs.front(), nullptr, &result.target_state, &token, device_top1))
+                return false;
+            predictions.assign(1, token);
+            return true;
+        }
+        struct VerificationScope {
+            Backend* backend;
+            ~VerificationScope() { if (backend) backend->set_v41_verification(false); }
+        } scope{batch ? exec_ctx_prefill_.backend : nullptr};
+        if (scope.backend) scope.backend->set_v41_verification(true, moe);
+        Tensor hidden = prefill_hidden(inputs, nullptr, all_positions ? &predictions : nullptr, &result.target_state);
+        if (!hidden.data) return false;
+        const size_t count = all_positions ? inputs.size() : 1;
+        if (predictions.size() == count) return true;
+        const auto logits = run_lmhead_raw(hidden, int(inputs.size()), all_positions);
+        if (logits.size() != count * vocab) return false;
+        predictions.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto row = logits.begin() + i * vocab;
+            predictions[i] = int(std::max_element(row, row + vocab) - row);
+        }
+        return true;
+    };
+
+    std::vector<int> predictions;
+    const auto commit_serial = [&](const std::vector<int>& inputs) {
+        dspark_verified_state_copy_.clear();
+        int next = inputs.front();
+        int committed = 0;
+        for (const int id : inputs) {
+            if (id != next) break;
+            predictions.clear();
+            if (!predict({id}, false, predictions)) {
+                return false;
+            }
+            const auto* row = result.target_state.ptr<float>();
+            dspark_verified_state_copy_.insert(dspark_verified_state_copy_.end(), row,
+                                               row + result.target_state.shape[0]);
+            ++committed;
+            next = predictions.front();
+        }
+        result.target_state = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+            result.target_state.shape[0], committed, 1, 1, dspark_verified_state_copy_.data());
+        result.committed = committed;
+        result.next_token = next;
+        return true;
+    };
+    if (!batch) {
+        if (!commit_serial(block)) {
+            result = {};
+            return false;
+        }
+        result.verify_ms = milliseconds(verify_start);
+        return true;
+    }
+    if (!predict(block, true, predictions)) {
+        if (block.size() > 1) restore();
+        result = {};
+        return false;
+    }
+    size_t kept = 1;
+    while (kept < block.size() && block[kept] == predictions[kept - 1]) ++kept;
+    result.verify_ms = milliseconds(verify_start);
+    if (kept < block.size()) {
+        const auto rollback_start = Clock::now();
+        if (prefixes.backend && backend->state_prefixes_complete() &&
+            backend->restore_state_prefix(int(kept)) &&
+            set_cache_lengths(caches_, start_position + int(kept))) {
+            past_len_ = start_position + int(kept);
+            result.target_state.shape[1] = int(kept);
+            result.target_state.compute_strides();
+            result.committed = int(kept);
+            result.next_token = predictions[kept - 1];
+            result.restored_prefix = true;
+            result.rollback_ms = milliseconds(rollback_start);
+            return true;
+        }
+        if (!restore()) return false;
+        const std::vector<int> prefix(block.begin(), block.begin() + kept);
+        // Rebuild the accepted prefix with ordinary decode. The replay can
+        // shorten it if the short-block path predicted a different token.
+        if (!commit_serial(prefix)) {
+            restore();
+            result = {};
+            return false;
+        }
+        result.rollback_ms = milliseconds(rollback_start);
+        return true;
+    }
+    result.committed = int(kept);
+    result.next_token = predictions[kept - 1];
+    return true;
+}
+
+Tensor LLMEngine::decode_hidden(int token_id, Tensor* dspark_target_state) {
     mollm_trace::ScopedEvent trace_decode("inference", "decode_hidden");
+    Tensor hidden;
+    if (!decode_outputs(token_id, &hidden, dspark_target_state, nullptr, false)) return {};
+    return hidden;
+}
+
+bool LLMEngine::decode_outputs(int token_id, Tensor* hidden, Tensor* dspark_target_state,
+                               int* greedy_top1, bool device_top1) {
+    if (dspark_target_state) {
+        *dspark_target_state = {};
+        if (!graph_decode_.metadata.count("dspark_target_state_nodes")) {
+            std::fprintf(stderr, "DSpark: decode graph does not expose target states\n");
+            return false;
+        }
+    }
     auto expert_decode = scoped_expert_decode();
     if (past_len_ >= cfg_.n_ctx) {
         fprintf(stderr,
                 "decode_hidden: context full (past=%d >= n_ctx=%d). "
                 "Use /reset.\n",
                 past_len_, cfg_.n_ctx);
-        return Tensor();
+        return false;
     }
     Tensor h = embed({token_id});
     h.shape[1] = 1;
@@ -2024,27 +2259,56 @@ Tensor LLMEngine::decode_hidden(int token_id) {
     Tensor token_tensor = Tensor::create(
         Precision::INT32, MemoryType::EXTERNAL,
         1, 1, 1, 1, &graph_token_id);
+    const bool defer_head = device_top1 && greedy_top1 && cfg_.device == Device::CUDA &&
+        accelerator_backend_ && accelerator_backend_->is_device_resident() &&
+        exec_ctx_decode_.backend == accelerator_backend_.get() &&
+        lm_head_weight_ && (lm_head_weight_->prec == Precision::FP32 ||
+                           (lm_head_weight_->prec == Precision::FP16 && lm_head_weight_->bf16_values)) &&
+        accelerator_backend_->supports_lm_head_argmax(*lm_head_weight_);
     Tensor out = run_graph(
         graph_decode_, exec_ctx_decode_, h, mask, cos, sin,
-        &token_tensor);
+        &token_tensor, defer_head);
     host_set_matmul_profile_phase("unscoped");
+    bool ok = out.data;
     Tensor copied;
-    if (out.data)
+    if (defer_head) {
+        if (ok && out.device.buffer) {
+            *greedy_top1 = accelerator_backend_->lm_head_argmax_device_and_end_graph(
+                out, 0, *lm_head_weight_, int(lm_head_weight_->shape[0]), int(lm_head_weight_->shape[1]));
+            ok = *greedy_top1 >= 0 && !accelerator_backend_->dispatch_failed();
+        } else {
+            accelerator_backend_->end_graph();
+            ok = false;
+        }
+    }
+    if (ok && (hidden || !defer_head)) {
         copied = copy_tensor_contiguous(
             out, hidden_output_copy_, exec_ctx_decode_.backend);
+        ok = copied.data;
+    }
+    if (ok && greedy_top1 && !defer_head) {
+        const auto logits = run_lmhead_raw(copied);
+        ok = !logits.empty() && !exec_ctx_decode_.backend->dispatch_failed();
+        if (ok) *greedy_top1 = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    if (ok && dspark_target_state &&
+        !copy_dspark_target_state(graph_decode_, exec_ctx_decode_.backend, 1,
+                                  int(out.shape[0]), dspark_target_state_copy_, *dspark_target_state))
+        ok = false;
     release_pool_tensor(graph_prefill_.runtime.pool, h);
     release_pool_tensor(graph_prefill_.runtime.pool, mask);
     release_pool_tensor(graph_prefill_.runtime.pool, cos);
     release_pool_tensor(graph_prefill_.runtime.pool, sin);
 
-    if (copied.data) {
+    if (ok) {
         const int next_past = past_len_ + 1;
         if (set_cache_lengths(caches_, static_cast<uint64_t>(next_past)))
             past_len_ = next_past;
         else
-            copied = Tensor();
+            ok = false;
     }
 
     finish_graph_temporaries(graph_decode_, exec_ctx_decode_);
-    return copied;
+    if (ok && hidden) *hidden = copied;
+    return ok;
 }

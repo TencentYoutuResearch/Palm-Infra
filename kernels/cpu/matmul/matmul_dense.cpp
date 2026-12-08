@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -395,6 +396,29 @@ static void matmul_bf16_neon_gemm_range(
                     C[(m + row) * ldc + n + lane] = values[lane];
                 }
             }
+        }
+    }
+}
+
+template <int Rows>
+static void matmul_bf16_neon_router(const float* x, const uint16_t* packed, float* y,
+                                   int k_width, int lda, int ldc, int first, int last) {
+    for (int n = first; n < last; n += 8) {
+        float32x4_t low[Rows]{}, high[Rows]{};
+        const auto* tile = packed + size_t(n) * k_width;
+        for (int k = 0; k < k_width; ++k) {
+            const uint16x8_t bits = vld1q_u16(tile + k * 8);
+            const auto wlo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bits), 16));
+            const auto whi = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bits), 16));
+            for (int row = 0; row < Rows; ++row) {
+                const float value = x[size_t(row) * lda + k];
+                low[row] = vfmaq_n_f32(low[row], wlo, value);
+                high[row] = vfmaq_n_f32(high[row], whi, value);
+            }
+        }
+        for (int row = 0; row < Rows; ++row) {
+            vst1q_f32(y + size_t(row) * ldc + n, low[row]);
+            vst1q_f32(y + size_t(row) * ldc + n + 4, high[row]);
         }
     }
 }
@@ -1155,6 +1179,21 @@ void matmul_dispatch_dense(const Tensor& A, const Tensor& B, Tensor& C,
                     });
             } else {
                 run(0, N);
+            }
+        } else if (M <= 6 && N == 384 && K == 5120 && act == Activation::NONE && n_threads > 1) {
+            // The short router batch can share each weight tile without
+            // changing the ascending K accumulation used by decode.
+            auto run = [&](auto rows) {
+                thread_pool->parallel_for(0, N, 24, [&](int, int first, int last) {
+                    matmul_bf16_neon_router<decltype(rows)::value>(a_ptr, packed, c_ptr, K, lda, ldc, first, last);
+                });
+            };
+            switch (M) {
+            case 2: run(std::integral_constant<int, 2>{}); break;
+            case 3: run(std::integral_constant<int, 3>{}); break;
+            case 4: run(std::integral_constant<int, 4>{}); break;
+            case 5: run(std::integral_constant<int, 5>{}); break;
+            case 6: run(std::integral_constant<int, 6>{}); break;
             }
         } else {
             auto run = [&](int m_begin, int m_end,

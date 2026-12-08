@@ -30,8 +30,14 @@ struct alignas(4) CodeActivationBlock {
     float scale;
 };
 
-template <bool Down, typename Block>
-__global__ void quantize_input(Mxfp4Jobs jobs, const float* input, int k, float limit,
+template<typename Jobs>
+__device__ __forceinline__ float down_input_weight(const Jobs& jobs, int slot) {
+    if constexpr (std::is_same_v<Jobs, Mxfp4V41Batch>) return jobs.weights[slot];
+    else return jobs.experts[slot].down_input_weight;
+}
+
+template <bool Down, typename Block, typename Jobs = Mxfp4Jobs>
+__global__ void quantize_input(Jobs jobs, const float* input, int k, float limit,
                                Block* output) {
     __shared__ float reduction[128];
     const int index = blockIdx.x * 128 + threadIdx.x;
@@ -47,7 +53,7 @@ __global__ void quantize_input(Mxfp4Jobs jobs, const float* input, int k, float 
             }
             // SiLU as the reference evaluates it: a division, not a reciprocal.
             x = detail::round_bf16((gate / (1.0f + expf(-gate))) * up *
-                                   jobs.experts[job].down_input_weight);
+                                   down_input_weight(jobs, job));
         } else {
             x = input[size_t(job) * k + index];
         }
@@ -101,6 +107,15 @@ __device__ int coefficients(unsigned nibbles) {
     return __vsub4(magnitude ^ sign, sign);
 }
 
+__device__ __forceinline__ float scaled_exact_dot(int low, int mid, int high, float scale) {
+    // Match the checkpoint dot: truncate the integer sum toward zero to 24 bits.
+    const int total = low + mid * 128 + high * 16384;
+    unsigned magnitude = total < 0 ? unsigned(-total) : unsigned(total);
+    const int excess = 8 - __clz(magnitude);
+    if (excess > 0) magnitude = (magnitude >> excess) << excess;
+    return (total < 0 ? -float(magnitude) : float(magnitude)) * scale;
+}
+
 __device__ __forceinline__ float exact_block_dot(uint4 group, const ExactActivationBlock& a) {
     const unsigned words[] = {group.x, group.y, group.z, group.w};
     int primary = 0, residual = 0, high = 0;
@@ -115,12 +130,36 @@ __device__ __forceinline__ float exact_block_dot(uint4 group, const ExactActivat
         residual = __dp4a(w, r, residual);
         high = __dp4a(w, upper, high);
     }
-    // Match the checkpoint dot: truncate the integer sum toward zero to 24 bits.
-    const int total = primary + residual * 128 + high * 16384;
-    unsigned magnitude = total < 0 ? unsigned(-total) : unsigned(total);
-    const int excess = 8 - __clz(magnitude);
-    if (excess > 0) magnitude = (magnitude >> excess) << excess;
-    return (total < 0 ? -float(magnitude) : float(magnitude)) * a.scale;
+    return scaled_exact_dot(primary, residual, high, a.scale);
+}
+
+__device__ __forceinline__ int load_digits(const int8_t* digits) {
+    int value;
+    memcpy(&value, digits, sizeof(value));
+    return value;
+}
+
+template <int count>
+__device__ __forceinline__ void exact_block_dot_group(
+    uint4 group, const ExactActivationBlock* (&activation)[count], int index,
+    float weight_scale, float (&sums)[count]) {
+    const unsigned words[] = {group.x, group.y, group.z, group.w};
+    int low[count] = {}, middle[count] = {}, high[count] = {};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int w = coefficients(words[i / 2] >> (16 * (i % 2)));
+#pragma unroll
+        for (int token = 0; token < count; ++token) {
+            const auto& row = activation[token][index];
+            low[token] = __dp4a(w, load_digits(row.low + 4 * i), low[token]);
+            middle[token] = __dp4a(w, load_digits(row.middle + 4 * i), middle[token]);
+            high[token] = __dp4a(w, load_digits(row.high + 4 * i), high[token]);
+        }
+    }
+#pragma unroll
+    for (int token = 0; token < count; ++token)
+        sums[token] += scaled_exact_dot(low[token], middle[token], high[token],
+                                       activation[token][index].scale) * weight_scale;
 }
 
 template <bool Down, typename Block, bool CompactScales = false>
@@ -215,54 +254,83 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
     if (!lane) output[size_t(job) * rows + row] = detail::round_bf16(sum);
 }
 
-// The fixed V4.1 shapes use two outstanding weight reads per lane.
-template <bool Down>
-__global__ __launch_bounds__(Down ? 512 : 1024)
-void project_compact_v41(Mxfp4Jobs jobs, const ExactActivationBlock* input, float* output) {
+// Grouped verification can keep more weight groups in flight while reusing
+// each load across routes.
+template <bool Down, int count = 1, typename Jobs = Mxfp4Jobs>
+__global__ __launch_bounds__(count > 1 || Down ? 512 : 1024)
+void project_compact_v41(Jobs jobs, const ExactActivationBlock* input, float* output, int group_offset = 0) {
     constexpr int rows = Down ? 5120 : 4608;
     constexpr int groups = Down ? 72 : 160;
-    constexpr int warps = Down ? 16 : 32;
+    constexpr int warps = count > 1 || Down ? 16 : 32;
     constexpr int steps = (groups + 31) / 32;
     const int lane = threadIdx.x % 32;
     const int row = blockIdx.x * warps + threadIdx.x / 32;
     const int job = blockIdx.y;
     extern __shared__ uint4 staged[];
-    const auto* source = reinterpret_cast<const uint4*>(input + (Down ? job * groups : 0));
+    int slots[count] = {job};
+    int input_rows[count] = {Down ? job : 0};
+    Mxfp4Matrix matrix;
+    if constexpr (std::is_same_v<Jobs, Mxfp4V41Batch>) {
+        const auto& entry = jobs.groups[group_offset + job];
+        matrix = Down ? entry.down : entry.gate_up;
+#pragma unroll
+        for (int token = 0; token < count; ++token) {
+            slots[token] = entry.slots[token];
+            input_rows[token] = Down ? slots[token] : slots[token] / jobs.top_k;
+        }
+    } else {
+        matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
+    }
     constexpr int words = groups * (sizeof(ExactActivationBlock) / sizeof(uint4));
-    for (int i = threadIdx.x; i < words; i += blockDim.x) staged[i] = source[i];
+    const ExactActivationBlock* activation[count];
+#pragma unroll
+    for (int token = 0; token < count; ++token) {
+        const auto* source = reinterpret_cast<const uint4*>(input + input_rows[token] * groups);
+        for (int i = threadIdx.x; i < words; i += blockDim.x)
+            staged[token * words + i] = source[i];
+        activation[token] = reinterpret_cast<const ExactActivationBlock*>(staged + token * words);
+    }
     __syncthreads();
-    const auto* activation = reinterpret_cast<const ExactActivationBlock*>(staged);
 
-    const auto matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
     const auto* codes = reinterpret_cast<const uint4*>(matrix.codes) + size_t(row) * groups;
     const auto* scales = matrix.scales + size_t(row) * groups;
     const auto* compact = matrix.compact_scales + size_t(row) * (1 + steps);
     const bool use_raw = compact[0];
-    uint4 prefetched[2];
-    unsigned prefetched_scale[2];
+    constexpr int read_depth = std::is_same_v<Jobs, Mxfp4V41Batch> ? 4 : 2;
+    uint4 prefetched[read_depth];
+    unsigned prefetched_scale[read_depth];
     auto load = [&](int index, int slot) {
         prefetched[slot] = codes[index];
         prefetched_scale[slot] = use_raw ? scales[index] : 120u + ((compact[1 + index / 32] >> lane) & 1u);
     };
     load(lane, 0);
     load(lane + 32, 1);
+    if constexpr (read_depth > 2) {
+        if (lane + 64 < groups) load(lane + 64, 2);
+        if constexpr (!Down) load(lane + 96, 3);
+    }
 
-    float sum = 0;
+    float sums[count] = {};
 #pragma unroll
     for (int step = 0; step < steps; ++step) {
         const int index = step * 32 + lane;
         if (index >= groups) break;
-        const int slot = step % 2;
+        const int slot = step % read_depth;
         const uint4 group = prefetched[slot];
         const unsigned scale = prefetched_scale[slot];
-        if (index + 64 < groups) load(index + 64, slot);
-        const float dot = exact_block_dot(group, activation[index]);
-        const float scaled = dot * (0.5f * detail::e8m0(scale));
-        sum += scaled;
+        const int next = index + 32 * read_depth;
+        if (next < groups) load(next, slot);
+        const float weight_scale = 0.5f * detail::e8m0(scale);
+        if constexpr (count == 1) sums[0] += exact_block_dot(group, activation[0][index]) * weight_scale;
+        else exact_block_dot_group(group, activation, index, weight_scale, sums);
     }
 #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    if (!lane) output[size_t(job) * rows + row] = detail::round_bf16(sum);
+    for (int token = 0; token < count; ++token) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+            sums[token] += __shfl_down_sync(0xffffffffu, sums[token], offset);
+        if (!lane) output[size_t(slots[token]) * rows + row] = detail::round_bf16(sums[token]);
+    }
 }
 
 __device__ void pack_scale_row(const uint8_t* source, uint32_t* destination, int groups, int lane) {
@@ -487,6 +555,142 @@ size_t mxfp4_ffn_scratch_bytes(int hidden, int intermediate, int jobs, bool sepa
                                    : sizeof(ActivationBlock);
     return (size_t(separate_inputs ? jobs : 1) * (hidden / 32) + size_t(jobs) * (intermediate / 32)) * block_bytes +
            size_t(jobs) * 2 * intermediate * sizeof(float);
+}
+
+size_t mxfp4_v41_batch_scratch(int tokens, int top_k) {
+    if (tokens < 2 || tokens > Mxfp4V41Batch::max_tokens || top_k < 1 || top_k > Mxfp4Jobs::capacity)
+        return 0;
+    const size_t routes = size_t(tokens) * top_k;
+    return (size_t(tokens) * 160 + routes * 72) * sizeof(ExactActivationBlock) +
+           routes * 4608 * sizeof(float);
+}
+
+template <int width>
+static bool can_stage_v41_group() {
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    struct TripleSupport { int device = -1; bool supported = false; };
+    static thread_local TripleSupport cached;
+    if (cached.device != device) {
+        constexpr int shared = width * 160 * sizeof(ExactActivationBlock);
+        const auto status = cudaFuncSetAttribute(project_compact_v41<false, width, Mxfp4V41Batch>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+        cached = {device, status == cudaSuccess};
+        if (status != cudaSuccess) cudaGetLastError();
+    }
+    return cached.supported;
+}
+
+bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41Batch& batch, int max_group) {
+    if (!rows || !mxfp4_v41_batch_scratch(tokens, top_k) || max_group < 2 ||
+        max_group > Mxfp4RouteGroup::max_slots) return false;
+    if (max_group >= 5 && (tokens < 5 || !can_stage_v41_group<5>())) max_group = 4;
+    if (max_group >= 4 && (tokens < 4 || !can_stage_v41_group<4>())) max_group = 3;
+    if (max_group >= 3 && (tokens < 3 || !can_stage_v41_group<3>())) max_group = 2;
+    batch = {};
+    batch.tokens = tokens;
+    batch.top_k = top_k;
+    const int routes = tokens * top_k;
+    Mxfp4RouteGroup groups[Mxfp4V41Batch::max_routes];
+    int group_count = 0;
+    uint64_t assigned = 0;
+    const auto expert = [&](int slot) -> const Mxfp4Expert& {
+        return rows[slot / top_k].experts[slot % top_k];
+    };
+    const auto supports = [](const Mxfp4Matrix& m) {
+        return m.codes && m.scales && m.compact_scales &&
+               !(reinterpret_cast<uintptr_t>(m.codes) & 15u);
+    };
+    const auto same = [](const Mxfp4Matrix& a, const Mxfp4Matrix& b) {
+        return a.codes == b.codes && a.scales == b.scales && a.compact_scales == b.compact_scales;
+    };
+    for (int first = 0; first < routes; ++first) {
+        const auto& a = expert(first);
+        if (!supports(a.gate_up) || !supports(a.down)) return false;
+        batch.weights[first] = a.down_input_weight;
+        if ((assigned >> first) & 1u) continue;
+        int slots[Mxfp4V41Batch::max_tokens] = {first};
+        int matches = 1;
+        for (int row = first / top_k + 1; row < tokens; ++row) {
+            for (int candidate = row * top_k; candidate < (row + 1) * top_k; ++candidate) {
+                if ((assigned >> candidate) & 1u) continue;
+                const auto& b = expert(candidate);
+                if (same(a.gate_up, b.gate_up) && same(a.down, b.down)) {
+                    slots[matches++] = candidate;
+                    break;
+                }
+            }
+            if (max_group == 2 && matches == 2) break;
+        }
+        // Prefer smaller balanced groups when the largest supported group
+        // would still require two scans.
+        int count = std::min(matches, max_group);
+        if (matches == 4 && count == 3) count = 2;
+        if ((matches == 5 && count == 4) || (matches == 6 && count > 3)) count = 3;
+        auto& group = groups[group_count++];
+        group = {a.gate_up, a.down, {}, count};
+        for (int i = 0; i < count; ++i) {
+            group.slots[i] = slots[i];
+            assigned |= uint64_t(1) << slots[i];
+        }
+        ++batch.counts[count - 1];
+    }
+    int offsets[Mxfp4RouteGroup::max_slots] = {};
+    for (int i = 1; i < Mxfp4RouteGroup::max_slots; ++i)
+        offsets[i] = offsets[i - 1] + batch.counts[i - 1];
+    for (int i = 0; i < group_count; ++i) {
+        const auto& group = groups[i];
+        batch.groups[offsets[group.count - 1]++] = group;
+    }
+    return batch.counts[1] || batch.counts[2] || batch.counts[3] || batch.counts[4];
+}
+
+template <bool down, int count>
+static void project_v41_group(const Mxfp4V41Batch& batch, int offset,
+                              const ExactActivationBlock* activation, float* output, cudaStream_t stream) {
+    constexpr int rows = down ? 5120 : 4608;
+    constexpr int threads = count > 1 || down ? 512 : 1024;
+    constexpr int shared = (down ? 72 : 160) * sizeof(ExactActivationBlock) * count;
+    if (batch.counts[count - 1])
+        project_compact_v41<down, count><<<dim3(rows / (threads / 32), batch.counts[count - 1]), threads,
+                                             shared, stream>>>(batch, activation, output, offset);
+}
+
+cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* input, float limit,
+                                   void* scratch, float* output, cudaStream_t stream) {
+    if (!input || !scratch || !output || !mxfp4_v41_batch_scratch(batch.tokens, batch.top_k))
+        return cudaErrorInvalidValue;
+    constexpr int hidden = 5120, intermediate = 2304;
+    const int routes = batch.tokens * batch.top_k;
+    int group_offsets[Mxfp4RouteGroup::max_slots] = {};
+    int total_groups = 0, total_slots = 0;
+    for (int i = 0; i < Mxfp4RouteGroup::max_slots; ++i) {
+        const int count = batch.counts[i];
+        const int width = i + 1;
+        if (count < 0 || count > routes / width) return cudaErrorInvalidValue;
+        group_offsets[i] = total_groups;
+        total_groups += count;
+        total_slots += count * width;
+    }
+    if (total_slots != routes) return cudaErrorInvalidValue;
+    auto* x = static_cast<ExactActivationBlock*>(scratch);
+    auto* activation = x + size_t(batch.tokens) * (hidden / 32);
+    auto* gate_up = reinterpret_cast<float*>(activation + size_t(routes) * (intermediate / 32));
+    quantize_input<false, ExactActivationBlock><<<dim3(hidden / 128, batch.tokens), 128, 0, stream>>>(
+        batch, input, hidden, limit, x);
+    project_v41_group<false, 1>(batch, group_offsets[0], x, gate_up, stream);
+    project_v41_group<false, 2>(batch, group_offsets[1], x, gate_up, stream);
+    project_v41_group<false, 3>(batch, group_offsets[2], x, gate_up, stream);
+    project_v41_group<false, 4>(batch, group_offsets[3], x, gate_up, stream);
+    project_v41_group<false, 5>(batch, group_offsets[4], x, gate_up, stream);
+    quantize_input<true, ExactActivationBlock><<<dim3(intermediate / 128, routes), 128, 0, stream>>>(
+        batch, gate_up, intermediate, limit, activation);
+    project_v41_group<true, 1>(batch, group_offsets[0], activation, output, stream);
+    project_v41_group<true, 2>(batch, group_offsets[1], activation, output, stream);
+    project_v41_group<true, 3>(batch, group_offsets[2], activation, output, stream);
+    project_v41_group<true, 4>(batch, group_offsets[3], activation, output, stream);
+    project_v41_group<true, 5>(batch, group_offsets[4], activation, output, stream);
+    return cudaGetLastError();
 }
 
 cudaError_t launch_mxfp4_ffn(const Mxfp4Jobs& jobs, int count, const float* input, int hidden,

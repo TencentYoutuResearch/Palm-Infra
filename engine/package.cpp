@@ -582,16 +582,32 @@ bool LLMEngine::load_package(const std::string& path, std::string& pf_path,
                                                 kMetalCpuPrefillCacheBytes);
                 const bool prefetch = !resident_experts && cfg_.expert_cache_global_pool &&
                                       cfg_.expert_cache_cross_layer_prefetch;
-                if (cfg_.moe_expert_transport && cfg_.moe_expert_transport->size() != file_size) {
-                    std::fprintf(stderr, "Engine: expert transport size differs from package\n");
+                if (cfg_.moe_expert_transport && cfg_.moe_expert_transport->size() < ph.w_off + ph.w_len) {
+                    std::fprintf(stderr, "Engine: expert transport does not cover the package weights\n");
                     return false;
                 }
                 const bool paired_demand = paired_experts && !resident_experts;
-                const bool opened = cfg_.moe_expert_transport
-                    ? cache->open(cfg_.moe_expert_transport, host_cache_bytes, cfg_.expert_cache_io_workers,
-                                  prefetch, cfg_.lock_expert_cache, paired_demand)
+                const auto mxfp4 = static_cast<uint32_t>(Precision::MXFP4);
+                const bool mapped_mxfp4_aio = cfg_.ssd_mxfp4_aio && !resident_experts &&
+                    cfg_.device == Device::CUDA && accelerator_backend_ &&
+                    accelerator_backend_->expert_cache_memory(Precision::MXFP4) == ExpertCacheMemory::CudaMappedHost &&
+                    std::all_of((*storage_it)["layers"].begin(), (*storage_it)["layers"].end(),
+                                [mxfp4](const json& layer) {
+                                    return layer.contains("gate_up") && layer.contains("down") &&
+                                           layer["gate_up"].value("precision", 99u) == mxfp4 &&
+                                           layer["down"].value("precision", 99u) == mxfp4;
+                                });
+                auto transport = cfg_.moe_expert_transport;
+                if (mapped_mxfp4_aio && !transport)
+                    transport = mollm::FileRangeTransport::open(path, mollm::FileReadMode::Direct);
+                const bool queued_demand = paired_demand ||
+                    (mapped_mxfp4_aio && std::dynamic_pointer_cast<mollm::FileRangeTransport>(transport) &&
+                     transport->direct_alignment());
+                const bool opened = transport
+                    ? cache->open(transport, host_cache_bytes, cfg_.expert_cache_io_workers,
+                                  prefetch, cfg_.lock_expert_cache, queued_demand)
                     : cache->open(path, host_cache_bytes, cfg_.expert_cache_io_workers,
-                                  prefetch, cfg_.lock_expert_cache, paired_demand);
+                                  prefetch, cfg_.lock_expert_cache, queued_demand);
                 if (!opened) return false;
                 if(native_expert_provider_) {
                     auto allocate=accelerator_backend_->weight_storage_allocator(resident_experts?

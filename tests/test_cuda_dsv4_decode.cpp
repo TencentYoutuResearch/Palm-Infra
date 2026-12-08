@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -62,6 +63,37 @@ Tensor mat(float* f, int n, int k = 1) {
     return Tensor::create(Precision::FP32, MemoryType::EXTERNAL, n, k, 1, 1, f);
 }
 
+void check_hc_means() {
+    constexpr int layers = 3, tokens = 5, hidden = 257, copies = 4;
+    Array<float> first(tokens * copies * hidden), second(first.size), third(first.size);
+    Array<float> result(layers * tokens * hidden);
+    std::vector<float> expected(result.size);
+    float* residuals[] = {first.data, second.data, third.data};
+    const float tiny = std::numeric_limits<float>::denorm_min() * 65536.f;
+    for (int layer = 0; layer < layers; ++layer) {
+        for (int row = 0; row < tokens; ++row) {
+            auto* input = residuals[layer] + row * copies * hidden;
+            for (int channel = 0; channel < hidden; ++channel) {
+                float values[] = {1e8f, 1.f, -1e8f, float(layer + row + channel)};
+                if (channel == 0) std::fill_n(values, copies, -0.f);
+                if (channel == 1) std::fill_n(values, copies, 1.00390625f);
+                if (channel == 2) std::fill_n(values, copies, tiny);
+                float sum = 0.f;
+                for (int copy = 0; copy < copies; ++copy) {
+                    input[copy * hidden + channel] = values[copy];
+                    sum += values[copy];
+                }
+                expected[(row * layers + layer) * hidden + channel] = mollm_round_to_bf16(sum / copies);
+            }
+        }
+    }
+    mollm_cuda::HcMeanSources sources{{first.data, second.data, third.data}};
+    cuda_check(mollm_cuda::launch_hc_means(sources, layers, tokens, hidden, result.data, cudaStreamPerThread));
+    cuda_check(cudaStreamSynchronize(cudaStreamPerThread));
+    check(std::memcmp(expected.data(), result.data, expected.size() * sizeof(float)) == 0,
+          "HC means match host accumulation order, BF16 rounding and output layout");
+}
+
 void check_packed_bf16_gemv() {
     constexpr int rows = 11, inner = 768, groups = rows * inner / 256;
     Array<float> x(inner), weight(rows * inner), plain(rows), packed_out(rows);
@@ -99,6 +131,19 @@ void check_packed_bf16_gemv() {
     cuda_check(cudaStreamSynchronize(stream));
     check(std::memcmp(plain.data, packed_out.data, rows * sizeof(float)) == 0,
           "native BF16 packing preserves output bits");
+    constexpr int max_tokens = 6;
+    Array<float> batch_input(max_tokens * inner), batch_output(max_tokens * rows), batch_reference(max_tokens * rows);
+    fill(batch_input);
+    for (int token = 0; token < max_tokens; ++token)
+        cuda_check(mollm_cuda::launch_packed_bf16_gemv(batch_input.data + token * inner,
+            packed, batch_reference.data + token * rows, rows, inner, stream));
+    for (int tokens = 2; tokens <= max_tokens; ++tokens) {
+        cuda_check(mollm_cuda::launch_packed_bf16_gemv_batch(batch_input.data, packed, batch_output.data,
+                                                            tokens, rows, inner, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(batch_output.data, batch_reference.data, tokens * rows * sizeof(float)) == 0,
+              "batched BF16 verification preserves scalar results");
+    }
     cuda_check(cudaFree(packed.payload));
     cuda_check(cudaFree(packed.groups));
     packed = {};
@@ -154,6 +199,59 @@ void check_lossless_fp8_gemv() {
     }
 }
 
+void check_raw_fp8_weight_reuse(int rows, int inner) {
+    constexpr int max_tokens = 6;
+    Array<float> x(max_tokens * inner), scratch(x.size), scalar(max_tokens * rows), reused(max_tokens * rows);
+    Array<uint8_t> codes(rows * inner), scales(rows * inner / 1024);
+    for (int i = 0; i < x.size; ++i)
+        x.data[i] = std::ldexp(float((i * 17 % 257) - 128) / 128.f, ((i / 32) % 11 - 5) * 8);
+    for (int i = 0; i < codes.size; ++i) codes.data[i] = (i & 128) | (i * 17 % 127);
+    for (int i = 0; i < scales.size; ++i) scales.data[i] = 120 + i % 3;
+    const mollm_cuda::Fp8Block32Matrix weight{codes.data, scales.data};
+    const auto stream = cudaStreamPerThread;
+    for (bool round : {false, true}) {
+        for (int tokens : {2, 3, 4, 5, 6}) {
+            cuda_check(mollm_cuda::launch_fp8_block32_projection(x.data, weight, scalar.data,
+                rows, inner, scratch.data, stream, tokens, 1, round));
+            cuda_check(mollm_cuda::launch_fp8_block32_projection(x.data, weight, reused.data,
+                rows, inner, scratch.data, stream, tokens, 1, round, false, true));
+            cuda_check(cudaStreamSynchronize(stream));
+            check(std::memcmp(scalar.data, reused.data, size_t(tokens) * rows * sizeof(float)) == 0,
+                  "raw FP8 verification reuses weights without changing per-token results");
+        }
+    }
+}
+
+void check_grouped_fp8_exponent_planes(int inner, int groups, int tokens) {
+    constexpr int rows = 64;
+    const int blocks = rows * inner / 32;
+    Array<float> x(tokens * groups * inner), scratch(x.size), scalar(tokens * rows), paired(tokens * rows);
+    Array<uint32_t> codes(blocks * 6), offsets(rows * ((inner / 32 + 31) / 32)), corrections(2);
+    Array<uint8_t> tags(blocks), scales(rows * inner / 1024);
+    fill(x);
+    for (int i = 0; i < x.size; ++i)
+        x.data[i] = std::ldexp(x.data[i], ((i / 32) % 11 - 5) * 8);
+    for (int i = 0; i < codes.size; ++i) codes.data[i] = uint32_t(i) * 2654435761u;
+    for (int i = 0; i < scales.size; ++i) scales.data[i] = 120 + i % 3;
+    const mollm_cuda::Fp8ExponentPlaneMatrix weight{codes.data, tags.data, offsets.data,
+                                                  corrections.data, scales.data};
+    const auto stream = cudaStreamPerThread;
+    for (bool round : {false, true}) {
+        cuda_check(mollm_cuda::launch_fp8_exponent_plane_projection(x.data, weight, scalar.data,
+            rows, inner, scratch.data, stream, tokens, groups, round));
+        cuda_check(mollm_cuda::launch_fp8_exponent_plane_projection(x.data, weight, paired.data,
+            rows, inner, scratch.data, stream, tokens, groups, round, 2));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(scalar.data, paired.data, scalar.size * sizeof(float)) == 0,
+              "paired FP8 verification preserves scalar results and the odd tail");
+        cuda_check(mollm_cuda::launch_fp8_exponent_plane_projection(x.data, weight, paired.data,
+            rows, inner, scratch.data, stream, tokens, groups, round, 6));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(scalar.data, paired.data, scalar.size * sizeof(float)) == 0,
+              "grouped FP8 verification preserves scalar results");
+    }
+}
+
 void check_q8() {
     constexpr int n = 17, k = 160, g = k / 32, tokens = 3;
     Array<float> x(tokens * k), scales(n * g), y(tokens * n);
@@ -188,12 +286,15 @@ void check_shared_router_stage() {
     int can_map = 0;
     cuda_check(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0));
     if (!can_map) return;
-    constexpr int hidden = 96, intermediate = 64;
+    constexpr int hidden = 96, intermediate = 64, max_tokens = 5;
     constexpr int matrix_size = hidden * intermediate;
-    Array<float> input(hidden), baseline(hidden), staged(hidden);
+    Array<float> input(max_tokens * hidden), baseline(max_tokens * hidden), staged(max_tokens * hidden);
     Array<uint8_t> codes(3 * matrix_size), scales(3 * matrix_size / 1024);
-    Array<uint8_t> scratch(mollm_cuda::fp8_block32_shared_scratch(hidden, intermediate, 1));
-    fill(input);
+    Array<uint8_t> scratch(mollm_cuda::fp8_block32_shared_scratch(hidden, intermediate, max_tokens));
+    for (int i = 0; i < hidden; ++i)
+        input.data[i] = (static_cast<int>(rng() % 1025) - 512) / 512.f;
+    for (int i = hidden; i < input.size; ++i)
+        input.data[i] = float((i * 17 % 257) - 128) / 128.f;
     input.data[1] = -0.f;
     for (int i = 0; i < codes.size; ++i) codes.data[i] = (i & 128) | (i * 17 % 127);
     for (int i = 0; i < scales.size; ++i) scales.data[i] = 120 + i % 3;
@@ -204,20 +305,48 @@ void check_shared_router_stage() {
     void* host = nullptr;
     void* mapped = nullptr;
     cudaEvent_t ready = nullptr;
-    cuda_check(cudaHostAlloc(&host, hidden * sizeof(float), cudaHostAllocMapped));
+    cuda_check(cudaHostAlloc(&host, max_tokens * hidden * sizeof(float), cudaHostAllocMapped));
     cuda_check(cudaHostGetDevicePointer(&mapped, host, 0));
     cuda_check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
     const auto stream = cudaStreamPerThread;
-    cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
-        baseline.data, hidden, intermediate, 8.f, scratch.data, stream));
-    cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
-        staged.data, hidden, intermediate, 8.f, scratch.data, stream, 1, {static_cast<float*>(mapped), ready}));
-    cuda_check(cudaEventSynchronize(ready));
-    check(std::memcmp(input.data, host, hidden * sizeof(float)) == 0, "mapped router input is exact");
-    cuda_check(cudaStreamSynchronize(stream));
-    check(std::memcmp(baseline.data, staged.data, hidden * sizeof(float)) == 0, "shared FFN output is exact");
+    for (int tokens : {1, max_tokens}) {
+        cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
+            baseline.data, hidden, intermediate, 8.f, scratch.data, stream, tokens));
+        cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
+            staged.data, hidden, intermediate, 8.f, scratch.data, stream, tokens, {static_cast<float*>(mapped), ready}));
+        cuda_check(cudaEventSynchronize(ready));
+        const size_t bytes = size_t(tokens) * hidden * sizeof(float);
+        check(std::memcmp(input.data, host, bytes) == 0, "mapped router input is exact");
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(baseline.data, staged.data, bytes) == 0, "shared FFN output is exact");
+    }
     cuda_check(cudaEventDestroy(ready));
     cuda_check(cudaFreeHost(host));
+}
+
+void check_shared_fp8_weight_reuse() {
+    constexpr int hidden = 5120, intermediate = 2304, max_tokens = 6;
+    constexpr int matrix_size = hidden * intermediate;
+    Array<float> input(max_tokens * hidden), baseline(max_tokens * hidden), reused(max_tokens * hidden);
+    Array<uint8_t> codes(3 * matrix_size), scales(3 * matrix_size / 1024);
+    Array<uint8_t> scratch(mollm_cuda::fp8_block32_shared_scratch(hidden, intermediate, max_tokens));
+    fill(input, .125f);
+    for (int i = 0; i < codes.size; ++i) codes.data[i] = (i & 128) | (i * 17 % 127);
+    for (int i = 0; i < scales.size; ++i) scales.data[i] = 111 + i % 3;
+    const auto matrix = [&](int index) {
+        return mollm_cuda::Fp8Block32Matrix{codes.data + index * matrix_size,
+                                           scales.data + index * (matrix_size / 1024)};
+    };
+    const auto stream = cudaStreamPerThread;
+    for (int tokens : {2, 3, 4, 5, 6}) {
+        cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
+            baseline.data, hidden, intermediate, 8.f, scratch.data, stream, tokens));
+        cuda_check(mollm_cuda::launch_fp8_block32_shared_ffn(input.data, matrix(0), matrix(1), matrix(2),
+            reused.data, hidden, intermediate, 8.f, scratch.data, stream, tokens, {}, true));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(std::memcmp(baseline.data, reused.data, size_t(tokens) * hidden * sizeof(float)) == 0,
+              "shared FP8 weight reuse preserves per-token FFN results");
+    }
 }
 
 void check_grouped() {
@@ -332,6 +461,18 @@ void check_engram_injection(int tokens, int seed, int copy, int column, float ex
     for (int token = 0; token < tokens; ++token) {
         const float* value = out.data + token * residual_width + copy * width + column;
         close("V4.1 Engram FP32 injection", value, &expected, 1, 0.f);
+    }
+    if (tokens > 1) {
+        Array<float> serial(tokens * residual_width);
+        for (int token = 0; token < tokens; ++token)
+            cuda_check(mollm_cuda::launch_engram_inject(
+                residual.data + token * residual_width, projection.data + token * projection_width,
+                q.data, k.data, serial.data + token * residual_width, 1, 1e-20f, nullptr));
+        cuda_check(mollm_cuda::launch_engram_inject(
+            residual.data, projection.data, q.data, k.data, out.data, tokens, 1e-20f, nullptr, true));
+        cuda_check(cudaDeviceSynchronize());
+        close("V4.1 Engram verification matches decode", out.data, serial.data,
+              tokens * residual_width, 0.f);
     }
 }
 
@@ -754,7 +895,14 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     check_packed_bf16_gemv();
     check_lossless_fp8_gemv();
+    check_grouped_fp8_exponent_planes(1280, 2, 5);
+    check_raw_fp8_weight_reuse(1280, 5120);
+    check_raw_fp8_weight_reuse(25600, 6144);
+    check_grouped_fp8_exponent_planes(4096, 2, 6);
+    check_grouped_fp8_exponent_planes(8192, 1, 5);
+    check_grouped_fp8_exponent_planes(8192, 1, 6);
     check_shared_router_stage();
+    check_shared_fp8_weight_reuse();
 #if HAS_NEON && defined(__ARM_FEATURE_DOTPROD)
     check_shared_ffn();
 #endif
@@ -764,6 +912,7 @@ int main() {
     check_engram_injection(15, 12, 2, 3941, 0.08984375f);
     check_hc(192);
     check_hc(4096);
+    check_hc_means();
     check_carried_hc_rounding();
     check_sparse(false, 0, 0);
     check_sparse(false, 4, 64);

@@ -176,6 +176,63 @@ __global__ void packed_bf16_gemv(const float* x, const uint2* significands, cons
     for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
     if (!lane) y[row] = sum;
 }
+
+template <int tokens>
+__global__ void packed_bf16_gemv_batch(const float4* x, const uint2* significands,
+                                      const uint32_t* exponents, const uint4* fallback,
+                                      const uint32_t* descriptors, float* y, int rows, int inner) {
+    extern __shared__ float4 activation[];
+    const int vectors = inner / 4, chunks = inner / 8;
+    // Keep the old shared-memory pair path. Wider batches use cached global
+    // activation loads to avoid reserving up to 120 KiB of shared memory per block.
+    if constexpr (tokens == 2) {
+        for (int i = threadIdx.x; i < tokens * vectors; i += blockDim.x)
+            activation[i] = x[i];
+        __syncthreads();
+    }
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const size_t start = size_t(row) * chunks;
+    const uint32_t* row_descriptors = descriptors + start / chunks_per_group;
+    float sums[tokens] = {};
+    for (int c = lane; c < chunks; c += 32) {
+        const uint32_t descriptor = row_descriptors[c / chunks_per_group];
+        float weights[8];
+        if (descriptor & bf16_group_fallback) {
+            const uint4 raw = fallback[size_t(descriptor & ~bf16_group_fallback) * chunks_per_group + lane];
+            weights[0] = bf16_low(raw.x); weights[1] = bf16_high(raw.x);
+            weights[2] = bf16_low(raw.y); weights[3] = bf16_high(raw.y);
+            weights[4] = bf16_low(raw.z); weights[5] = bf16_high(raw.z);
+            weights[6] = bf16_low(raw.w); weights[7] = bf16_high(raw.w);
+        } else {
+            const uint2 packed = significands[start + c];
+            const unsigned deltas = exponents[start + c];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const unsigned sm = i < 4 ? packed.x >> (i * 8) : packed.y >> ((i - 4) * 8);
+                const unsigned delta = (deltas >> (i * 4)) & 15;
+                const unsigned exponent = delta == 15 ? 0 : descriptor + delta;
+                weights[i] = __uint_as_float(((sm & 128) << 24) | (exponent << 23) | ((sm & 127) << 16));
+            }
+        }
+#pragma unroll
+        for (int token = 0; token < tokens; ++token) {
+            const auto* input = (tokens == 2 ? activation : x) + token * vectors;
+            const float4 a0 = input[2 * c];
+            const float4 a1 = input[2 * c + 1];
+            const float values[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sums[token] = fmaf(values[i], weights[i], sums[token]);
+        }
+    }
+#pragma unroll
+    for (int token = 0; token < tokens; ++token) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+            sums[token] += __shfl_down_sync(0xffffffffu, sums[token], offset);
+        if (!lane) y[size_t(token) * rows + row] = sums[token];
+    }
+}
 } // namespace
 
 cudaError_t convert_fp32_to_bf16_checked(const float* input, void* output, size_t elements, int* exact,
@@ -273,5 +330,34 @@ cudaError_t launch_packed_bf16_gemv(const float* x, const PackedBf16GemvWeight& 
         x, reinterpret_cast<const uint2*>(payload), reinterpret_cast<const uint32_t*>(payload + elements),
         reinterpret_cast<const uint4*>(payload + elements + elements / 2), weights.groups, y, rows, inner);
     return cudaGetLastError();
+}
+
+template <int tokens>
+static cudaError_t launch_packed_bf16_batch(const float* x, const PackedBf16GemvWeight& weights,
+                                          float* y, int rows, int inner, cudaStream_t stream) {
+    const size_t elements = size_t(rows) * inner;
+    const auto* payload = static_cast<const uint8_t*>(weights.payload);
+    const size_t shared_bytes = tokens == 2 ? size_t(inner) * 2 * sizeof(float) : 0;
+    packed_bf16_gemv_batch<tokens><<<1 + (rows - 1) / 8, 256, shared_bytes, stream>>>(
+        reinterpret_cast<const float4*>(x), reinterpret_cast<const uint2*>(payload),
+        reinterpret_cast<const uint32_t*>(payload + elements),
+        reinterpret_cast<const uint4*>(payload + elements + elements / 2), weights.groups, y, rows, inner);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_packed_bf16_gemv_batch(const float* x, const PackedBf16GemvWeight& weights,
+                                        float* y, int tokens, int rows, int inner, cudaStream_t stream) {
+    if (!x || !y || !weights.payload || !weights.groups || rows <= 0 || inner <= 0 ||
+        inner > max_inner || (tokens == 2 && inner > max_inner / 2) ||
+        inner % values_per_group || reinterpret_cast<uintptr_t>(x) % 16)
+        return cudaErrorInvalidValue;
+    switch (tokens) {
+        case 2: return launch_packed_bf16_batch<2>(x, weights, y, rows, inner, stream);
+        case 3: return launch_packed_bf16_batch<3>(x, weights, y, rows, inner, stream);
+        case 4: return launch_packed_bf16_batch<4>(x, weights, y, rows, inner, stream);
+        case 5: return launch_packed_bf16_batch<5>(x, weights, y, rows, inner, stream);
+        case 6: return launch_packed_bf16_batch<6>(x, weights, y, rows, inner, stream);
+        default: return cudaErrorInvalidValue;
+    }
 }
 } // namespace mollm_cuda

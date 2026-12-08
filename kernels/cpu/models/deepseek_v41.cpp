@@ -78,7 +78,8 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
                           const Tensor& position, const Tensor& count,
                           const Tensor& codes, const Tensor& scales,
                           const Tensor& token_map, const Tensor& layout,
-                          int width, int heads, int ngram, int padding_id, Tensor& output) {
+                          int width, int heads, int ngram, int padding_id, Tensor& output,
+                          int32_t* history_prefixes) {
     auto flat = [](const Tensor& t, Precision precision) {
         return t.data && t.prec == precision && t.is_contiguous();
     };
@@ -133,6 +134,8 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
                 return false;
         }
         std::move(window.begin() + 1, window.end(), window.begin());
+        if (history_prefixes)
+            std::copy_n(window.data(), ngram - 1, history_prefixes + size_t(token) * (ngram - 1));
     }
     std::copy_n(window.data(), ngram - 1, saved);
     std::fill(output.ptr<float>() + size_t(length) * row_width,

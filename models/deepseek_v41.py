@@ -165,7 +165,8 @@ def append_engram(graph, streamed, checkpoint: V41TextCheckpoint, metadata,
     return graph.engram_residual(residual, projection, *weights, hidden, copies, cfg["rms_norm_eps"])
 
 
-def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ctx: int):
+def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ctx: int,
+                     dspark_target_layers=()):
     from deepseek_v4 import _add_hc_branch, _add_moe_branch, _fp32_graph_weight, _ref
     from safetensors_stream import fp32_streamed_weight
     from transpile import DimExpr, GraphBuilder, Precision
@@ -266,9 +267,17 @@ def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ct
             attended, weight(layer, "wo_a.weight", (groups * o_rank, heads * dim // groups)), groups)
         return g.matmul(projected, weight(layer, "wo_b.weight", (h, groups * o_rank)))
 
+    target_layers = tuple(dspark_target_layers)
+    if target_layers != tuple(sorted(set(target_layers))) or any(
+            not 0 <= layer < cfg["num_hidden_layers"] for layer in target_layers):
+        raise ValueError("DSpark target layers must be unique backbone layers in order")
+    target_nodes = []
     for layer in range(cfg["num_hidden_layers"]):
         if layer in cfg["engram_layer_ids"]:
             state = append_engram(g, streamed, checkpoint, metadata, layer, state, tokens, pos, count)
+        if layer in target_layers:
+            # The drafter sees the HC residual entering the layer, after Engram.
+            target_nodes.append(g.contiguous(state))
         for branch in ("attn", "ffn"):
             norm = _fp32_graph_weight(g, streamed, checkpoint.index, f"layer_{layer}_{branch}_norm",
                                      f"layers.{layer}.{branch}_norm.weight", (h,))
@@ -280,12 +289,16 @@ def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ct
             state, prior_mix = _add_hc_branch(
                 g, streamed, checkpoint.index, cfg, layer, branch, state, compute,
                 carry_pre_mix=True, previous=prior_mix)
+    if target_nodes:
+        g.set_metadata("dspark_target_state_nodes", ",".join(map(str, target_nodes)))
+        g.set_metadata("dspark_target_state_copies", copies)
     final_norm = _fp32_graph_weight(g, streamed, checkpoint.index, "final_norm", "norm.weight", (h,))
     g.rms_norm(g.hc_collapse(state, prior_mix, h, copies), final_norm, eps)
     return g, streamed
 
 
-def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024):
+def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024,
+                 dspark_target_state=False):
     import tempfile
     from deepseek_v4 import _add_engine_boundary_weights, _ref
     from safetensors_stream import fp32_streamed_weight
@@ -296,8 +309,9 @@ def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024):
     checkpoint = V41TextCheckpoint(model_dir)
     cfg = checkpoint.config
     metadata = build_engram_metadata(checkpoint)
-    prefill, streamed = build_text_graph(checkpoint, metadata, prefill_seq_len, n_ctx)
-    decode, decoded = build_text_graph(checkpoint, metadata, 1, n_ctx)
+    target_layers = cfg["dspark_target_layer_ids"] if dspark_target_state else ()
+    prefill, streamed = build_text_graph(checkpoint, metadata, prefill_seq_len, n_ctx, target_layers)
+    decode, decoded = build_text_graph(checkpoint, metadata, 1, n_ctx, target_layers)
     streamed.update(decoded)
     _add_engine_boundary_weights((prefill, decode), streamed, checkpoint.index, cfg)
     # Store both BF16 boundary weights bit for bit. The head still accumulates in FP32.
@@ -343,7 +357,10 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--prefill-seq-len", type=int, default=32)
     parser.add_argument("--n-ctx", type=int, default=1024)
+    parser.add_argument("--dspark-target-state", action="store_true",
+                        help="export the target hidden inputs required by the official DSpark drafter")
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
-    convert_text(args.model_dir, args.output, prefill_seq_len=args.prefill_seq_len, n_ctx=args.n_ctx)
+    convert_text(args.model_dir, args.output, prefill_seq_len=args.prefill_seq_len, n_ctx=args.n_ctx,
+                 dspark_target_state=args.dspark_target_state)

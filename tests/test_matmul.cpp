@@ -1927,6 +1927,25 @@ int main() {
         kernel_matmul_fp32(a, w, out, &pool);
         CHECK(std::memcmp(output.data(), reference.data(), N * sizeof(float)) == 0,
               "paired BF16 router tiles preserve FP32 accumulation bits");
+
+        constexpr int batch = 6;
+        std::vector<float> batch_input(batch * K), batch_reference(batch * N), batch_output(batch * N);
+        for (int i = 0; i < batch * K; ++i)
+            batch_input[i] = float((i * 179) % 1009 - 504) * (1.0f / 1024);
+        for (int row = 0; row < batch; ++row) {
+            auto x = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, K, 1, 1, 1,
+                                    batch_input.data() + row * K);
+            auto y = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, N, 1, 1, 1,
+                                    batch_reference.data() + row * N);
+            kernel_matmul_fp32(x, w, y, &pool);
+        }
+        for (int rows = 2; rows <= batch; ++rows) {
+            auto x = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, K, rows, 1, 1, batch_input.data());
+            auto y = Tensor::create(Precision::FP32, MemoryType::EXTERNAL, N, rows, 1, 1, batch_output.data());
+            kernel_matmul_fp32(x, w, y, &pool);
+            CHECK(std::memcmp(batch_output.data(), batch_reference.data(), rows * N * sizeof(float)) == 0,
+                  "shared BF16 router weights preserve one-row FP32 results");
+        }
     }
 
     // BG32 uses the same batched-GEMV API with one embedded scale per

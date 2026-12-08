@@ -5,6 +5,8 @@
 #include "kernels/cpu/matmul/matmul_config.h"
 #include "kernels/cpu/moe/moe_routing.h"
 #include "runtime/trace.h"
+#include "runtime/threading.h"
+#include <cstdlib>
 
 namespace {
 bool mxfp4_pair(const ExpertLease& lease, int hidden, int intermediate) {
@@ -140,16 +142,22 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
     const auto* gate_source = inputs[2]->expert_source;
     const auto* down_source = inputs[3]->expert_source;
     const auto* bias = bias_slot >= 0 && size_t(bias_slot) < inputs.size() ? inputs[bias_slot] : nullptr;
-    const auto is_vector = [&](const Tensor& tensor, int width) {
+    const int64_t tokens = x.shape[1];
+    const bool batch = tokens > 1;
+    if (tokens < 1 || (batch && (impl_->v41_moe_verification == V41MoeVerification::PerToken || tokens > 6))) return false;
+    const bool ready_mode = batch && impl_->v41_moe_verification == V41MoeVerification::ReadyExperts;
+    const bool paired_mode = ready_mode ||
+        (batch && impl_->v41_moe_verification == V41MoeVerification::PairedExperts);
+    const auto is_matrix = [](const Tensor& tensor, int width, int64_t rows) {
         return tensor.prec == Precision::FP32 && tensor.is_contiguous() &&
-            tensor.shape[0] == width && tensor.shape[1] == 1 &&
+            tensor.shape[0] == width && tensor.shape[1] == rows &&
             tensor.shape[2] == 1 && tensor.shape[3] == 1;
     };
-    if (!impl_->coherent_host_weights || !is_vector(x, hidden) || !is_vector(*output, hidden) ||
+    if (!impl_->coherent_host_weights || !is_matrix(x, hidden, tokens) || !is_matrix(*output, hidden, tokens) ||
         !impl_->find_weight(router) || !router.data || router.prec != Precision::FP32 ||
         router.shape[0] != experts || router.shape[1] != hidden ||
         router.shape[2] != 1 || router.shape[3] != 1 ||
-        (bias_slot >= 0 && (!bias || !bias->data || !is_vector(*bias, experts) ||
+        (bias_slot >= 0 && (!bias || !bias->data || !is_matrix(*bias, experts, 1) ||
                             (bias->device.buffer && !impl_->find_weight(*bias)))) ||
         inputs[2]->prec != Precision::MXFP4 || inputs[3]->prec != Precision::MXFP4 ||
         !gate_source || !down_source || !gate_source->provider ||
@@ -161,7 +169,7 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
     const auto* up = impl_->find_fp8(*inputs[5], false);
     const auto* down = impl_->find_fp8(*inputs[6], false);
     constexpr auto scale = Mxfp4ActivationScale::Group32;
-    const size_t shared_bytes = fp8_block32_shared_scratch(hidden, shared_inter, 1);
+    const size_t shared_bytes = fp8_block32_shared_scratch(hidden, shared_inter, int(tokens));
     const size_t routed_bytes = mxfp4_ffn_scratch_bytes(hidden, intermediate, top_k, false, scale);
     const auto* source = device_pointer_const<float>(x);
     auto* destination = device_pointer<float>(*output);
@@ -174,11 +182,12 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
         return true;
     };
     const size_t input_bytes = size_t(hidden) * sizeof(float);
-    if (impl_->mxfp4_router_input_bytes < input_bytes) {
+    const size_t batch_bytes = size_t(tokens) * input_bytes;
+    if (impl_->mxfp4_router_input_bytes < batch_bytes) {
         void* replacement = nullptr;
         float* mapped = nullptr;
         if (impl_->policy.fuse_fp8_router_staging) {
-            if (cudaHostAlloc(&replacement, input_bytes, cudaHostAllocMapped) != cudaSuccess) {
+            if (cudaHostAlloc(&replacement, batch_bytes, cudaHostAllocMapped) != cudaSuccess) {
                 replacement = nullptr;
                 (void)cudaGetLastError();
             } else if (cudaHostGetDevicePointer(&mapped, replacement, 0) != cudaSuccess) {
@@ -186,13 +195,13 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
                 (void)cudaGetLastError();
             }
         }
-        if (!replacement && !report_cuda(cudaMallocHost(&replacement, input_bytes), "MXFP4 router staging"))
+        if (!replacement && !report_cuda(cudaMallocHost(&replacement, batch_bytes), "MXFP4 router staging"))
             return fail();
         if (impl_->mxfp4_router_input)
             cudaFreeHost(impl_->mxfp4_router_input);
         impl_->mxfp4_router_input = replacement;
         impl_->mxfp4_router_input_device = mapped;
-        impl_->mxfp4_router_input_bytes = input_bytes;
+        impl_->mxfp4_router_input_bytes = batch_bytes;
     }
     if (!impl_->mxfp4_router_input_ready &&
         !report_cuda(cudaEventCreateWithFlags(&impl_->mxfp4_router_input_ready, cudaEventDisableTiming),
@@ -202,20 +211,27 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
         !report_cuda(cudaEventCreateWithFlags(&impl_->mxfp4_leases_ready, cudaEventDisableTiming),
                      "MXFP4 lease completion event"))
         return fail();
-    impl_->mxfp4_pending_leases.reserve(Mxfp4Jobs::capacity);
-    const size_t scratch_bytes = std::max(shared_bytes, routed_bytes);
+    impl_->mxfp4_pending_leases.reserve(size_t(tokens) * top_k);
+    static const bool tensor_core = std::getenv("MOLLM_CUDA_MXFP4_TENSOR_CORE") != nullptr;
+    const bool pair_experts = paired_mode && hidden == 5120 && intermediate == 2304 &&
+        impl_->options.v41_pack_expert_scales && !tensor_core;
+    const size_t grouped_bytes = pair_experts ? mxfp4_v41_batch_scratch(int(tokens), top_k) : 0;
+    const size_t scratch_bytes = std::max({shared_bytes, routed_bytes, grouped_bytes});
     const size_t result_offset = (scratch_bytes + 255) & ~size_t(255);
+    const size_t routed_rows = pair_experts ? size_t(tokens) * top_k : top_k;
+    const bool ready_rows = ready_mode && hidden == 5120 && intermediate == 2304 && !tensor_core;
+    const size_t staged_rows = ready_rows ? top_k : 0;
     if (!impl_->reserve(impl_->moe_scratch, impl_->moe_scratch_bytes,
-                        result_offset + size_t(top_k + 1) * input_bytes))
+                        result_offset + (routed_rows + tokens + staged_rows) * input_bytes))
         return fail();
     auto* shared = reinterpret_cast<float*>(static_cast<uint8_t*>(impl_->moe_scratch) + result_offset);
-    auto* routed = shared + hidden;
+    auto* routed = shared + size_t(tokens) * hidden;
     const auto stream = cudaStreamPerThread;
     const float limit = graph_params::get_f32(p, 1, 0.0f);
     const float shared_limit = graph_params::get_f32(p, 2, limit);
     const Fp8RouterStage router_stage{impl_->mxfp4_router_input_device, impl_->mxfp4_router_input_ready};
     if (!router_stage.mapped_input &&
-        (!report_cuda(cudaMemcpyAsync(impl_->mxfp4_router_input, source, input_bytes,
+        (!report_cuda(cudaMemcpyAsync(impl_->mxfp4_router_input, source, batch_bytes,
                                     cudaMemcpyDeviceToHost, stream), "MXFP4 router input") ||
          !report_cuda(cudaEventRecord(router_stage.ready, stream), "MXFP4 router input event")))
         return fail();
@@ -225,7 +241,8 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
     if (!report_cuda(launch_fp8_block32_shared_ffn(source, {gate->data, gate->scales()},
                     {up->data, up->scales()}, {down->data, down->scales()}, shared,
                     hidden, shared_inter, shared_limit < 0.0f ? limit : shared_limit,
-                    impl_->moe_scratch, stream, 1, router_stage), "MXFP4 shared FFN") ||
+                    impl_->moe_scratch, stream, int(tokens), router_stage, impl_->v41_verification),
+                    "MXFP4 shared FFN") ||
         !report_cuda(cudaEventSynchronize(impl_->mxfp4_router_input_ready), "MXFP4 router input ready"))
         return fail();
     // On the decode stream the previous batch has finished before this input
@@ -235,78 +252,230 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
             return fail();
         impl_->mxfp4_pending_leases.clear();
     }
-    std::vector<float> logits(experts), weights;
+    std::vector<float> logits(size_t(tokens) * experts), weights;
     std::vector<int> ranked;
-    const auto host_x = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
-                                        hidden, 1, 1, 1, impl_->mxfp4_router_input);
-    auto host_logits = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
-                                     experts, 1, 1, 1, logits.data());
     {
         mollm_trace::ScopedEvent trace("compute", "moe.router");
-        mollm::detail::project_moe_router(host_x, router, host_logits, thread_pool);
+        auto* router_input = static_cast<float*>(impl_->mxfp4_router_input);
+        int rows_per_projection = 1;
+#if defined(__aarch64__)
+        if (batch && (impl_->v41_moe_verification == V41MoeVerification::SharedRouter || paired_mode) &&
+            router.fp32_bf16_data && experts == 384 && hidden == 5120 &&
+            thread_pool && thread_pool->num_threads() > 1) {
+            rows_per_projection = int(tokens);
+            ++impl_->mxfp4_verification_shared_routers;
+        }
+#endif
+        for (int row = 0; row < tokens; row += rows_per_projection) {
+            auto host_x = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                                         hidden, rows_per_projection, 1, 1,
+                                         router_input + size_t(row) * hidden);
+            auto host_logits = Tensor::create(Precision::FP32, MemoryType::EXTERNAL,
+                                             experts, rows_per_projection, 1, 1,
+                                             logits.data() + size_t(row) * experts);
+            mollm::detail::project_moe_router(host_x, router, host_logits, thread_pool);
+        }
     }
     {
         mollm_trace::ScopedEvent trace("compute", "moe.topk");
         const mollm::detail::MoeRoutingParams routing{
-            experts, top_k, graph_params::get_i32(p, 5, 0),
-            graph_params::get_i32(p, 6, 1) != 0, graph_params::get_i32(p, 8, 1),
-            graph_params::get_i32(p, 9, 1), graph_params::get_f32(p, 0, 1.0f)};
-        if (!mollm::detail::select_moe_routes(logits.data(), 1, bias ? bias->ptr<float>() : nullptr,
-                                               routing, ranked, weights))
+            experts, top_k, graph_params::get_i32(p, 5, 0), graph_params::get_i32(p, 6, 1) != 0,
+            graph_params::get_i32(p, 8, 1), graph_params::get_i32(p, 9, 1),
+            graph_params::get_f32(p, 0, 1.0f)};
+        if (!mollm::detail::select_moe_routes(logits.data(), int(tokens), bias ? bias->ptr<float>() : nullptr,
+                                             routing, ranked, weights))
             return fail();
     }
 
     auto& provider = *gate_source->provider;
+    const bool round_output = impl_->bf16_output_request == output;
+    const auto finish_rows = [&](auto& leases) {
+        if (!report_cuda(cudaEventRecord(impl_->mxfp4_leases_ready, stream), "MXFP4 lease completion")) {
+            cudaStreamSynchronize(stream);
+            return fail();
+        }
+        for (size_t job = 0; job < size_t(tokens) * top_k; ++job)
+            impl_->mxfp4_pending_leases.push_back(std::move(leases[job]));
+        if (round_output) impl_->bf16_output_done = true;
+        if (batch) ++impl_->mxfp4_verification_moe_batches;
+        impl_->mxfp4_decode_moe_calls += tokens;
+        impl_->mxfp4_ffn_batches += tokens;
+        impl_->mxfp4_ffn_experts += size_t(tokens) * top_k;
+        return true;
+    };
     if (!std::all_of(ranked.begin(), ranked.end(), [&](int id) {
             return provider.is_ready(gate_source, down_source, id);
-        }))
+        })) {
+        if (paired_mode) {
+            // Every route in this layer is already known. Submit the missing
+            // weights together so the existing row fallback can use the
+            // in-flight reads without waiting for each row to route again.
+            auto demand = ranked;
+            const bool requested = [&] {
+                mollm_trace::ScopedEvent trace("compute", "moe.verify_demand");
+                std::sort(demand.begin(), demand.end());
+                demand.erase(std::unique(demand.begin(), demand.end()), demand.end());
+                return provider.request_many(gate_source, down_source, demand);
+            }();
+            // Deferred requests can need slots freed by earlier rows. Use the
+            // ordinary refill path rather than pin a partially admitted layer.
+            if (ready_rows && requested &&
+                provider.resident_count(gate_source, down_source, demand) == demand.size()) {
+                mollm_trace::ScopedEvent trace("compute", "moe.verify_ready_rows");
+                std::array<ExpertLease, 6 * Mxfp4Jobs::capacity> leases;
+                uint64_t ready_batches = 0;
+                auto* staged = routed + routed_rows * hidden;
+                const auto abort_partial = [&] {
+                    if (!report_cuda(cudaStreamSynchronize(stream), "V4.1 partial row synchronization"))
+                        return fail();
+                    return false;
+                };
+                for (int row = 0; row < tokens; ++row) {
+                    const auto first = ranked.begin() + row * top_k;
+                    const auto last = first + top_k;
+                    std::vector<int> ids(first, last);
+                    provider.retain_for_next_forward(gate_source, down_source, ids, true);
+                    std::sort(ids.begin(), ids.end());
+                    if (!provider.request_many(gate_source, down_source, ids)) {
+                        abort_partial();
+                        return fail();
+                    }
+                    auto queue = provider.ready_queue(gate_source, down_source, ids);
+                    if (!queue) return abort_partial();
+                    int delivered = 0;
+                    const size_t offset = size_t(row) * hidden;
+                    while (delivered < top_k) {
+                        auto ready = queue->take(true, true);
+                        if (ready.status != ExpertBatchStatus::Ready || ready.experts.empty())
+                            return abort_partial();
+                        Mxfp4Jobs subset{};
+                        std::vector<int> subset_ids;
+                        std::array<int, Mxfp4Jobs::capacity> slots{};
+                        for (int slot = 0; slot < top_k; ++slot) {
+                            const int id = ids[slot];
+                            const auto found = std::find(ready.experts.begin(), ready.experts.end(), id);
+                            if (found == ready.experts.end()) continue;
+                            auto& holder = leases[size_t(row) * top_k + slot];
+                            holder = std::move(ready.leases[found - ready.experts.begin()]);
+                            if (!mxfp4_pair(holder, hidden, intermediate)) return abort_partial();
+                            const size_t index = subset_ids.size();
+                            slots[index] = slot;
+                            const auto rank = std::find(first, last, id) - ranked.begin();
+                            subset.experts[index] = expert_job(holder, weights[rank]);
+                            subset_ids.push_back(id);
+                        }
+                        if (subset_ids.size() != ready.experts.size()) return abort_partial();
+                        if (impl_->options.v41_pack_expert_scales)
+                            impl_->prepare_mxfp4_decode_scales(subset, gate_source, down_source, subset_ids, stream);
+                        const int count = int(subset_ids.size());
+                        const bool contiguous = slots[count - 1] - slots[0] == count - 1;
+                        float* result = contiguous ? routed + size_t(slots[0]) * hidden : staged;
+                        if (!report_cuda(launch_mxfp4_ffn(subset, count, source + offset, hidden, intermediate,
+                                                         limit, impl_->moe_scratch, result, stream, false, scale),
+                                         "V4.1 ready subset")) {
+                            abort_partial();
+                            return fail();
+                        }
+                        if (!contiguous) {
+                            for (int i = 0; i < count; ++i) {
+                                if (!report_cuda(cudaMemcpyAsync(routed + size_t(slots[i]) * hidden,
+                                                     staged + size_t(i) * hidden, input_bytes,
+                                                     cudaMemcpyDeviceToDevice, stream), "V4.1 ready subset output")) {
+                                    abort_partial();
+                                    return fail();
+                                }
+                            }
+                        }
+                        ++ready_batches;
+                        delivered += count;
+                    }
+                    launch_moe_combine(routed, shared + offset, nullptr, destination + offset,
+                                       1, hidden, top_k, stream, round_output);
+                    if (!report_cuda(cudaGetLastError(), "V4.1 ready subset combine")) {
+                        abort_partial();
+                        return fail();
+                    }
+                }
+                ++impl_->mxfp4_verification_ready_layers;
+                impl_->mxfp4_verification_ready_batches += ready_batches;
+                return finish_rows(leases);
+            }
+        }
         return false;
-    auto ordered = ranked;
-    std::sort(ordered.begin(), ordered.end());
-    provider.retain_for_next_forward(gate_source, down_source, ranked, true);
-    if (!provider.request_many(gate_source, down_source, ordered))
-        return fail();
-    std::array<ExpertLease, Mxfp4Jobs::capacity> leases;
-    Mxfp4Jobs jobs{};
-    for (int job = 0; job < top_k; ++job) {
-        const int id = ordered[job];
-        if (!provider.borrow_native(gate_source, down_source, id, leases[job], false) ||
-            !mxfp4_pair(leases[job], hidden, intermediate))
-            return false;
-        const auto rank = std::find(ranked.begin(), ranked.end(), id) - ranked.begin();
-        jobs.experts[job] = expert_job(leases[job], weights[rank]);
     }
-    if (impl_->options.v41_pack_expert_scales && hidden == 5120 && intermediate == 2304)
-        impl_->prepare_mxfp4_decode_scales(jobs, gate_source, down_source, ordered, stream);
-    const auto launched = launch_mxfp4_ffn(jobs, top_k, source, hidden, intermediate, limit,
-                                          impl_->moe_scratch, routed, stream, false, scale);
-    const bool round_output = impl_->bf16_output_request == output;
-    cudaError_t combined = cudaSuccess;
-    if (launched == cudaSuccess) {
-        auto* post = impl_->mxfp4_hc_post;
-        if (post && post->branch == output && round_output && hidden == 5120) {
-            mollm_trace::ScopedEvent trace("compute", "moe.hc_post");
-            combined = launch_hc_post4_moe(routed, shared, top_k, destination, post->residual,
-                                            post->coefficients, hidden, post->output, stream);
-            post->done = combined == cudaSuccess;
-        } else {
-            launch_moe_combine(routed, shared, nullptr, destination, 1, hidden, top_k, stream, round_output);
-            combined = cudaGetLastError();
+    std::array<ExpertLease, 6 * Mxfp4Jobs::capacity> leases;
+    std::array<Mxfp4Jobs, 6> jobs{};
+    std::array<std::vector<int>, 6> ordered;
+    // Acquire every row before enqueueing routed work. If a lease is
+    // unavailable, the caller still has the single-token miss path.
+    for (int row = 0; row < tokens; ++row) {
+        const size_t first = size_t(row) * top_k;
+        const auto begin = ranked.begin() + first;
+        const auto end = begin + top_k;
+        auto& ids = ordered[row];
+        ids.assign(begin, end);
+        auto ranked_ids = ids;
+        std::sort(ids.begin(), ids.end());
+        provider.retain_for_next_forward(gate_source, down_source, ranked_ids, true);
+        if (!provider.request_many(gate_source, down_source, ids))
+            return fail();
+        for (int job = 0; job < top_k; ++job) {
+            const int id = ids[job];
+            auto& lease = leases[first + job];
+            if (!provider.borrow_native(gate_source, down_source, id, lease, false) ||
+                !mxfp4_pair(lease, hidden, intermediate))
+                return false;
+            const auto rank = std::find(begin, end, id) - ranked.begin();
+            jobs[row].experts[job] = expert_job(lease, weights[rank]);
         }
     }
-    if (!report_cuda(launched, "MXFP4 routed FFN") || !report_cuda(combined, "MXFP4 FFN combine") ||
-        !report_cuda(cudaEventRecord(impl_->mxfp4_leases_ready, stream), "MXFP4 lease completion")) {
-        // A partial launch may still be using the weights.
-        cudaStreamSynchronize(stream);
-        return fail();
+    if (impl_->options.v41_pack_expert_scales && hidden == 5120 && intermediate == 2304)
+        for (int row = 0; row < tokens; ++row)
+            impl_->prepare_mxfp4_decode_scales(jobs[row], gate_source, down_source, ordered[row], stream);
+    Mxfp4V41Batch routed_batch;
+    if (pair_experts &&
+        plan_mxfp4_v41_batch(jobs.data(), int(tokens), top_k, routed_batch, Mxfp4RouteGroup::max_slots)) {
+        if (!report_cuda(launch_mxfp4_v41_batch(routed_batch, source, limit, impl_->moe_scratch,
+                                               routed, stream), "V4.1 grouped experts")) {
+            cudaStreamSynchronize(stream);
+            return fail();
+        }
+        launch_moe_combine(routed, shared, nullptr, destination, int(tokens), hidden, top_k, stream, round_output);
+        if (!report_cuda(cudaGetLastError(), "V4.1 grouped expert combine")) {
+            cudaStreamSynchronize(stream);
+            return fail();
+        }
+        ++impl_->mxfp4_verification_paired_layers;
+        impl_->mxfp4_verification_expert_pairs += routed_batch.counts[1];
+        impl_->mxfp4_verification_expert_triples += routed_batch.counts[2];
+        impl_->mxfp4_verification_expert_fours += routed_batch.counts[3];
+        impl_->mxfp4_verification_expert_fives += routed_batch.counts[4];
+    } else {
+        for (int row = 0; row < tokens; ++row) {
+            const size_t offset = size_t(row) * hidden;
+            const auto launched = launch_mxfp4_ffn(jobs[row], top_k, source + offset, hidden, intermediate, limit,
+                                                  impl_->moe_scratch, routed, stream, false, scale);
+            cudaError_t combined = cudaSuccess;
+            if (launched == cudaSuccess) {
+                auto* post = impl_->mxfp4_hc_post;
+                if (!batch && post && post->branch == output && round_output && hidden == 5120) {
+                    mollm_trace::ScopedEvent trace("compute", "moe.hc_post");
+                    combined = launch_hc_post4_moe(routed, shared, top_k, destination, post->residual,
+                                                    post->coefficients, hidden, post->output, stream);
+                    post->done = combined == cudaSuccess;
+                } else {
+                    launch_moe_combine(routed, shared + offset, nullptr, destination + offset, 1,
+                                       hidden, top_k, stream, round_output);
+                    combined = cudaGetLastError();
+                }
+            }
+            if (!report_cuda(launched, "MXFP4 routed FFN") || !report_cuda(combined, "MXFP4 FFN combine")) {
+                cudaStreamSynchronize(stream);
+                return fail();
+            }
+        }
     }
-    for (int job = 0; job < top_k; ++job)
-        impl_->mxfp4_pending_leases.push_back(std::move(leases[job]));
-    if (round_output) impl_->bf16_output_done = true;
-    ++impl_->mxfp4_decode_moe_calls;
-    ++impl_->mxfp4_ffn_batches;
-    impl_->mxfp4_ffn_experts += top_k;
-    return true;
+    return finish_rows(leases);
 }
 
 HostFfnResult CudaBackend::Impl::run_ready_batch(ExpertProvider&, const std::vector<ExpertLease>& leases,

@@ -776,8 +776,9 @@ bool rms_norm_reference_host(float* values, const float* weight, int rows, int w
 
 void launch_rms_norm(const float* input, const float* weight, float* output,
                      int width, int rows, float epsilon, size_t input_stride,
-                     bool reference_order, bool round_output) {
-    if (const int reference_threads = reference_order ? rms_norm_reference_threads(width, rows) : 0) {
+                     bool reference_order, bool round_output, bool serial_reference_rows) {
+    if (const int reference_threads = reference_order
+            ? rms_norm_reference_threads(width, serial_reference_rows ? 1 : rows) : 0) {
         rms_norm_reference_cuda<<<rows, reference_threads>>>(
             input, weight, output, width, epsilon, input_stride ? input_stride : size_t(width), round_output);
         return;

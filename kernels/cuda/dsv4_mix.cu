@@ -14,6 +14,16 @@
 
 namespace mollm_cuda {
 namespace {
+__global__ void hc_means(HcMeanSources sources, int layers, int hidden, float* output) {
+    const int channel = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (channel >= hidden) return;
+    const auto* input = sources.residuals[blockIdx.z] + size_t(blockIdx.y) * 4 * hidden + channel;
+    // Match the host loop, including the first addition to positive zero.
+    float sum = 0.f;
+    for (int copy = 0; copy < 4; ++copy) sum = __fadd_rn(sum, input[size_t(copy) * hidden]);
+    output[(size_t(blockIdx.y) * layers + blockIdx.z) * hidden + channel] =
+        detail::round_bf16(__fmul_rn(sum, 0.25f));
+}
 template<bool Carry>
 __device__ float hc_reduce_value(const float* x, const float* pre, int h, int i) {
     if (!pre) return detail::round_bf16(x[i]);
@@ -578,12 +588,13 @@ __global__ void engram_inject(const float* hidden, const float* projection,
 
 cudaError_t launch_engram_inject(const float* residual, const float* projection, const float* q,
                                   const float* k, float* out, int tokens, float epsilon,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, bool single_row_reduction) {
     constexpr int width = 5120;
     constexpr int copies = 4;
     // For the 5120-column reduction, the reference assigns a power-of-two
-    // number of lanes per (token, copy), with a 32-lane lower bound.
-    const int threads = tokens == 1 ? 128 : tokens < 4 ? 64 : 32;
+    // number of lanes per (token, copy), with a 32-lane lower bound. Target
+    // verification uses the decode tree for each row of the candidate block.
+    const int threads = single_row_reduction || tokens == 1 ? 128 : tokens < 4 ? 64 : 32;
     const float scale = static_cast<float>(1.0 / std::sqrt(double(width)));
     engram_inject<<<dim3(tokens, copies), threads, 0, stream>>>(
         residual, projection, q, k, out, width, copies, epsilon, scale);
@@ -782,6 +793,16 @@ cudaError_t launch_v41_compressor_decode(const V41CompressorDecode& p, const flo
         p.position < 0 || p.rotary < 0 || p.rotary > 64 || p.rotary % 2 || !(p.epsilon > 0))
         return cudaErrorInvalidValue;
     v41_compressor_token<<<1, p.width, 0, stream>>>(p, projected, gates, norm, partial, cache, latent);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_hc_means(HcMeanSources sources, int layers, int tokens, int hidden,
+                           float* output, cudaStream_t stream) {
+    constexpr int threads = 256;
+    if (!output || layers <= 0 || layers > HcMeanSources::max_layers ||
+        tokens <= 0 || tokens > 65535 || hidden <= 0) return cudaErrorInvalidValue;
+    hc_means<<<dim3((unsigned(hidden) + threads - 1) / threads, tokens, layers), threads, 0, stream>>>(
+        sources, layers, hidden, output);
     return cudaGetLastError();
 }
 

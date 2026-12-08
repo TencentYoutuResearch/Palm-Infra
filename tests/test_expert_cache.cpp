@@ -441,6 +441,101 @@ void test_cuda_demand_slots(ExpertCacheMemory memory) {
           cache.clear_resident() && !gate->resident_device_views, "CUDA slots respect capacity and teardown");
     if (mapped) check(registration->releases == 1, "the transport releases the mapped slab before cudaFreeHost");
 }
+
+void test_cuda_mapped_mxfp4_reads() {
+    int devices = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices ||
+        cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        !prop.canMapHostMemory || !prop.unifiedAddressing) return;
+
+    class PatternReads final : public mollm::RangeTransport {
+        class Queue final : public mollm::RangeReadQueue {
+        public:
+            explicit Queue(PatternReads& owner) : owner_(owner) {}
+
+            bool submit(size_t slot, uint64_t offset, void* dst, size_t count) override {
+                pending_.push_back({slot, offset, dst, count});
+                ++owner_.submissions;
+                return true;
+            }
+
+            Completion wait() override {
+                if (pending_.empty()) std::abort();
+                const auto read = pending_.back();
+                pending_.pop_back();
+                return {read.slot, owner_.read(read.offset, read.dst, read.count)};
+            }
+
+        private:
+            struct Job { size_t slot; uint64_t offset; void* dst; size_t count; };
+            PatternReads& owner_;
+            std::vector<Job> pending_;
+        };
+
+    public:
+        size_t submissions = 0;
+        uint64_t size() const override { return 512; }
+        size_t direct_alignment() const override { return 64; }
+        const char* kind() const override { return "pattern"; }
+        std::unique_ptr<mollm::RangeReadQueue> open_read_queue(size_t) override {
+            return std::make_unique<Queue>(*this);
+        }
+        ReadResult do_read(uint64_t offset, void* dst, size_t count) override {
+            if (offset % 64 || count % 64 || reinterpret_cast<uintptr_t>(dst) % 64)
+                return {false, 0};
+            auto* data = static_cast<uint8_t*>(dst);
+            for (size_t i = 0; i < count; ++i)
+                data[i] = static_cast<uint8_t>(offset + i);
+            return {true, count, count, 0};
+        }
+    };
+
+    const auto source = [](const char* name, uint64_t offset, uint64_t scale) {
+        MoeExpertTensorSpec s;
+        s.weight_ref = name;
+        s.layer = 0;
+        s.num_experts = 1;
+        s.rows = 1;
+        s.cols = 32;
+        s.precision = Precision::MXFP4;
+        s.group_size = 32;
+        s.groups_per_row = 1;
+        s.data_offset = offset;
+        s.data_bytes = 16;
+        s.scales_offset = scale;
+        s.scales_bytes = 1;
+        return s;
+    };
+    const auto check_layout = [&](bool adjacent, bool queued) {
+        const uint64_t gate_scale = adjacent ? 83 : 89;
+        auto transport = std::make_shared<PatternReads>();
+        MoeExpertCache cache;
+        check(cache.open(transport, 512, 2, false, false, queued) &&
+              cache.add_source(source("gate", 67, gate_scale)) &&
+              cache.add_source(source("down", 195, 211)), "open mapped MXFP4 fixture");
+        const auto* gate = cache.find_source("gate");
+        const auto* down = cache.find_source("down");
+        check(cache.prepare_demand_slots({{gate, down}}, ExpertCacheMemory::CudaMappedHost),
+              "prepare mapped MXFP4 layout");
+        ExpertLease lease;
+        if (!cache.borrow(gate, down, 0, lease)) {
+            check(false, "read mapped MXFP4 expert");
+            return;
+        }
+        check(lease.gate_up.e8m0_scales && lease.down.e8m0_scales &&
+              lease.gate_up.ptr<uint8_t>()[0] == 67 && lease.down.ptr<uint8_t>()[0] == 195 &&
+              lease.gate_up.e8m0_scales[0] == gate_scale && lease.down.e8m0_scales[0] == 211,
+              "mapped MXFP4 weights and scales use the correct unaligned payload");
+        check(transport->stats().completed == (adjacent ? 2 : 4),
+              "mapped MXFP4 reads only coalesce adjacent weight and scale ranges");
+        check(transport->submissions == (queued && adjacent ? 2 : 0),
+              "only complete mapped MXFP4 projection windows go to the read queue");
+    };
+    for (bool queued : {false, true})
+        for (bool adjacent : {true, false})
+            check_layout(adjacent, queued);
+}
 #endif
 
 void test_demand_slots() {
@@ -638,6 +733,7 @@ int main() {
 #if defined(MOLLM_CUDA)
     test_cuda_demand_slots(ExpertCacheMemory::CudaDevice);
     test_cuda_demand_slots(ExpertCacheMemory::CudaMappedHost);
+    test_cuda_mapped_mxfp4_reads();
 #endif
 #endif
     test_readiness_counters();
