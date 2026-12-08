@@ -405,15 +405,19 @@ void test_cuda_demand_slots(ExpertCacheMemory memory) {
           "create one-slot CUDA cache");
     auto* gate = cache.find_source("gate");
     auto* down = cache.find_source("down");
-    check(cache.prepare_demand_slots({{gate, down}}, memory), "prepare CUDA demand slots");
-    check(gate->resident_device_views == !mapped && !cache.stats().slot_pool_bytes, "empty CUDA cache commits no slab");
     if (mapped) {
         registration->fail_registration = true;
-        ExpertLease failed;
-        check(!cache.borrow(gate, down, 0, failed) && !cache.stats().slot_pool_bytes,
-              "failed mapped slab registration leaves the cache empty and retryable");
+        check(!cache.prepare_demand_slots({{gate, down}}, memory) && !cache.stats().slot_pool_bytes,
+              "failed mapped pool registration leaves the cache empty and retryable");
         registration->fail_registration = false;
     }
+    const bool prepared = cache.prepare_demand_slots({{gate, down}}, memory);
+    check(prepared, "prepare CUDA demand slots");
+    if (!prepared) return;
+    const auto initial = cache.stats();
+    check(gate->resident_device_views == !mapped && initial.slot_pool_bytes == (mapped ? 128 : 0) &&
+          !initial.occupied_slots && !initial.bytes_read, "mapped backing is ready before any expert load");
+    if (mapped) check(registration->registrations == 1, "register mapped backing at preparation");
     void* address = nullptr;
     for (int id : {0, 2, 1, 0}) {
         auto queue = cache.ready_queue(gate, down, {id});

@@ -713,7 +713,13 @@ bool MoeExpertCache::prepare_demand_slots(const std::vector<std::pair<
         if (cudaGetDevice(&pool->device_id) != cudaSuccess) return false;
         pool->mapping.capacity = bytes;
         if (mapped) {
-            host_bytes = 0; // Register and pin each slab when its first slot is requested.
+            // Prefill and decode borrow the same fixed slots. Commit their
+            // backing while loading the model, before any expert is requested.
+            if (!pool->mapping.create_mapped(bytes, alignment, *transport_)) {
+                std::fprintf(stderr, "MoE: could not prepare the %zu-byte mapped expert pool\n", bytes);
+                return false;
+            }
+            host_bytes = 0;
         } else {
             host_arena = &pool->staging;
             const size_t align = std::max({size_t(getpagesize()), transport_->direct_alignment(),
@@ -1120,7 +1126,7 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     if (demand_slots_) {
 #if defined(__linux__)
         if (!entry->slot) {
-            entry->slot = demand_slots_->acquire(*transport_);
+            entry->slot = demand_slots_->acquire();
             if (!entry->slot) return nullptr;
             entry->pool = demand_slots_.get();
         }
@@ -1874,8 +1880,8 @@ MoeExpertCache::Stats MoeExpertCache::stats() const {
     result.cross_layer_rejected = cross_layer_rejected_;
     result.resident_bytes = resident_bytes_;
     if (demand_slots_) {
-        result.slot_pool_bytes = demand_slots_->device_id >= 0
-            ? demand_slots_->mapping.used : demand_slots_->mapping.capacity;
+        result.slot_pool_bytes = demand_slots_->mapping.base
+            ? demand_slots_->mapping.capacity : demand_slots_->mapping.used;
         result.occupied_slots = entries_.size();
     }
     result.cross_layer_rank_attempts = cross_layer_rank_attempts_;

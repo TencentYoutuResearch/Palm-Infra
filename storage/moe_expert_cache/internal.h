@@ -434,7 +434,7 @@ struct MoeExpertCache::ByteBuffer {
 
 // Entry lifetime and slot allocation are serialized by the cache mutex.
 struct MoeExpertCache::DemandSlots {
-    ResidentArena mapping; // Host arena, or logical capacity of device slabs.
+    ResidentArena mapping; // Host backing, or a budget and committed bytes for device slabs.
     ResidentArena staging;
     std::unique_ptr<mollm::DestinationRegistration> registration;
     int device_id = -1;
@@ -457,13 +457,13 @@ struct MoeExpertCache::DemandSlots {
     std::array<size_t, 4> offsets{};
     std::vector<uint8_t*> returned;
 
-    uint8_t* acquire(mollm::RangeTransport& transport) {
+    uint8_t* acquire() {
         if (!returned.empty()) {
             auto* slot = returned.back();
             returned.pop_back();
             return slot;
         }
-        if (device_id < 0) return mapping.allocate(stride);
+        if (mapping.base) return mapping.allocate(stride);
 #if defined(MOLLM_CUDA)
         if (!slabs.empty()) {
             if (auto* slot = slabs.back()->allocate(stride)) return slot;
@@ -474,8 +474,7 @@ struct MoeExpertCache::DemandSlots {
         auto slab = std::make_unique<ResidentArena>();
         MoeCudaDeviceScope scope(device_id);
         if (!count) return nullptr;
-        if (!scope.ok || !(mapped_host ? slab->create_mapped(count * stride, file_alignment, transport)
-                                      : slab->create(count * stride, true))) {
+        if (!scope.ok || !slab->create(count * stride, true)) {
             allocation_failed = true;
             std::fprintf(stderr, "MoE: CUDA demand allocation failed (%zu bytes)\n", count * stride);
             return nullptr;
