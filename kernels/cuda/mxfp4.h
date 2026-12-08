@@ -54,6 +54,7 @@ struct Mxfp4ScalePackJobs {
 cudaError_t pack_mxfp4_v41_scales(const Mxfp4ScalePackJobs& jobs, int count, cudaStream_t stream);
 
 enum class Mxfp4ActivationScale { Block128, Group32 };
+bool mxfp4_tensor_core_enabled();
 size_t mxfp4_ffn_scratch_bytes(int hidden, int intermediate, int jobs, bool separate_inputs = false,
                               Mxfp4ActivationScale scale = Mxfp4ActivationScale::Block128);
 

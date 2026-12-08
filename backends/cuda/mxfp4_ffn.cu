@@ -212,7 +212,7 @@ bool CudaBackend::try_mxfp4_decode_moe(const GraphNode& node, const std::vector<
                      "MXFP4 lease completion event"))
         return fail();
     impl_->mxfp4_pending_leases.reserve(size_t(tokens) * top_k);
-    static const bool tensor_core = std::getenv("MOLLM_CUDA_MXFP4_TENSOR_CORE") != nullptr;
+    const bool tensor_core = mxfp4_tensor_core_enabled();
     const bool pair_experts = paired_mode && hidden == 5120 && intermediate == 2304 &&
         impl_->options.v41_pack_expert_scales && !tensor_core;
     const size_t grouped_bytes = pair_experts ? mxfp4_v41_batch_scratch(int(tokens), top_k) : 0;

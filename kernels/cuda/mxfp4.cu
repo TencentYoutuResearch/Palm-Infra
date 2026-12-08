@@ -403,6 +403,7 @@ __global__ void pack_v41_scales_aligned(Mxfp4ScalePackJobs jobs) {
 }
 
 // ---- Tensor-core projection ----
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 // Four E2M1 nibbles (low nibble first) to four E4M3 codes. Every E2M1 value
 // is an E4M3 value, so the weights lose nothing.
 __device__ __forceinline__ unsigned e2m1_to_e4m3(unsigned nibbles) {
@@ -419,6 +420,7 @@ __device__ __forceinline__ void mma_e4m3(float* c, const unsigned* a, const unsi
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
                    "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
+#endif
 
 // y[row] = sum over 32-wide blocks of (weights . activation) * scales, one
 // m16n8k32 instruction per block and 16 rows: weights are the instruction's
@@ -428,6 +430,7 @@ __device__ __forceinline__ void mma_e4m3(float* c, const unsigned* a, const unsi
 template <bool Down>
 __global__ void project_tensor_core(Mxfp4Jobs jobs, const CodeActivationBlock* input, int k, int rows,
                                     float* output, bool separate_inputs) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     extern __shared__ unsigned char shared[];
     const int job = blockIdx.y, groups = k / 32;
     auto* scales_a = reinterpret_cast<float*>(shared);
@@ -474,6 +477,7 @@ __global__ void project_tensor_core(Mxfp4Jobs jobs, const CodeActivationBlock* i
         if (low_valid) output[size_t(job) * rows + row] = detail::round_bf16(sum_low);
         if (high_valid) output[size_t(job) * rows + row + 8] = detail::round_bf16(sum_high);
     }
+#endif
 }
 
 bool valid_shape(int hidden, int intermediate, int jobs) {
@@ -693,6 +697,17 @@ cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* inpu
     return cudaGetLastError();
 }
 
+bool mxfp4_tensor_core_enabled() {
+    static const bool requested = std::getenv("MOLLM_CUDA_MXFP4_TENSOR_CORE") != nullptr;
+    if (!requested) return false;
+
+    // The selected kernel image must contain the FP8 instructions. A newer
+    // device may still be running code compiled from sm_80 PTX.
+    cudaFuncAttributes attributes{};
+    return cudaFuncGetAttributes(&attributes, project_tensor_core<false>) == cudaSuccess &&
+           attributes.ptxVersion >= 89;
+}
+
 cudaError_t launch_mxfp4_ffn(const Mxfp4Jobs& jobs, int count, const float* input, int hidden,
                              int intermediate, float limit, void* scratch, float* output,
                              cudaStream_t stream, bool separate_inputs, Mxfp4ActivationScale scale) {
@@ -706,8 +721,7 @@ cudaError_t launch_mxfp4_ffn(const Mxfp4Jobs& jobs, int count, const float* inpu
         // instructions of the DP4A kernel and none of them contiguous. It needs
         // the weights staged through shared memory with wide loads first, and
         // then pays off mainly when several tokens share one expert.
-        static const bool tensor_core = std::getenv("MOLLM_CUDA_MXFP4_TENSOR_CORE") != nullptr;
-        if (tensor_core)
+        if (mxfp4_tensor_core_enabled())
             return launch_projections<CodeActivationBlock>(jobs, count, input, hidden, intermediate,
                                                            limit, scratch, output, stream, separate_inputs);
         if (hidden == 5120 && intermediate == 2304 &&
