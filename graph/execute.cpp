@@ -1565,7 +1565,8 @@ int execute_graph_moe_pair(ExecContext& a, ExecContext& b, int index) {
     };
     if (&a == &b || a.graph == b.graph || index <= 0 || a.backend != b.backend ||
         !a.backend || a.moe_backend || b.moe_backend || a.static_padded || b.static_padded ||
-        a.profile_enabled || b.profile_enabled || a.emulate_bf16_activations || b.emulate_bf16_activations ||
+        a.profile_enabled || b.profile_enabled || a.thread_pool != b.thread_pool ||
+        a.emulate_bf16_activations != b.emulate_bf16_activations ||
         a.runtime_seq_len < 1 || a.runtime_seq_len > 1024 ||
         b.runtime_seq_len < 1 || b.runtime_seq_len > 1024 ||
         !validate_graph_segment(a, index, index + 1) ||
@@ -1589,7 +1590,8 @@ int execute_graph_moe_pair(ExecContext& a, ExecContext& b, int index) {
     }
     a.backend->clear_dispatch_error(); a.backend->begin_execution();
     const bool merged = a.backend->dispatch_moe_pair(na, a.resolved_inputs[index],
-        b.resolved_inputs[index], &a.graph->runtime.tensors[na.id], &b.graph->runtime.tensors[nb.id]);
+        b.resolved_inputs[index], &a.graph->runtime.tensors[na.id], &b.graph->runtime.tensors[nb.id],
+        a.thread_pool);
     if (a.backend->dispatch_failed()) return reject();
     for (ExecContext* c : {&a, &b}) {
         execute_graph_impl(*c, index, index, true, merged ? index : -1);

@@ -164,29 +164,38 @@ bool CudaBackend::try_dense_moe(const GraphNode& node,
 
 bool CudaBackend::dispatch_moe_pair(const GraphNode& node,
     const std::vector<const Tensor*>& a, const std::vector<const Tensor*>& b,
-    Tensor* output_a, Tensor* output_b) {
-    if (impl_->segment_enabled ||
-        node.op_type != OpType::MOE || a.size() != 8 || b.size() != 8 ||
+    Tensor* output_a, Tensor* output_b, ThreadPool* pool) {
+    if (node.op_type != OpType::MOE || a.size() < 7 || a.size() != b.size() ||
         !output_a || !output_b || !a[0] || !b[0] ||
         !fp32_contiguous(*a[0]) || !fp32_contiguous(*b[0]) ||
         !fp32_contiguous(*output_a) || !fp32_contiguous(*output_b) ||
         !same_shape(*a[0], *output_a) || !same_shape(*b[0], *output_b) ||
-        a[0]->shape[0] != 2560 || b[0]->shape[0] != 2560 ||
+        a[0]->shape[0] != b[0]->shape[0] ||
         a[0]->shape[2] != 1 || a[0]->shape[3] != 1 ||
         b[0]->shape[2] != 1 || b[0]->shape[3] != 1 ||
         a[0]->shape[1] < 1 || a[0]->shape[1] > 1024 ||
         b[0]->shape[1] < 1 || b[0]->shape[1] > 1024) return false;
-    for (int i = 1; i < 8; ++i) {
+    for (size_t i = 1; i < a.size(); ++i) {
         if (!a[i] || !b[i] || a[i]->data != b[i]->data ||
             a[i]->device.buffer != b[i]->device.buffer ||
             a[i]->device.offset != b[i]->device.offset ||
             a[i]->expert_source != b[i]->expert_source ||
             a[i]->prec != b[i]->prec || !same_shape(*a[i], *b[i])) return false;
     }
-    if (a[2]->prec != Precision::NVFP4 || a[3]->prec != Precision::NVFP4 ||
-        graph_params::get_i32(node.params, 0, 0) != 2560 ||
-        graph_params::get_i32(node.params, 1, 0) != 512 ||
-        graph_params::get_i32(node.params, 2, 0) != 10 ||
+    const int hidden = graph_params::get_i32(node.params, 0, 0);
+    const bool mxfp4 = !impl_->options.disable_mxfp4_ffn && impl_->coherent_host_weights &&
+        a[2]->prec == Precision::MXFP4 && a[3]->prec == Precision::MXFP4 &&
+        a[2]->expert_source && a[3]->expert_source &&
+        graph_params::get_i32(node.params, 12, -1) < 0 &&
+        graph_params::get_i32(node.params, 13, -1) < 0 &&
+        a[0]->shape[1] + b[0]->shape[1] > 6 &&
+        impl_->segment_mode == Impl::SegmentMode::NONE && !impl_->active_offload_attention;
+    const bool nvfp4 = !impl_->segment_enabled && a.size() == 8 &&
+        a[2]->prec == Precision::NVFP4 && a[3]->prec == Precision::NVFP4 &&
+        hidden == 2560 &&
+        graph_params::get_i32(node.params, 1, 0) == 512 &&
+        graph_params::get_i32(node.params, 2, 0) == 10;
+    if ((!nvfp4 && !mxfp4) || hidden != a[0]->shape[0] ||
         !device_pointer_const<float>(*a[0]) || !device_pointer_const<float>(*b[0]) ||
         !device_pointer<float>(*output_a) || !device_pointer<float>(*output_b)) return false;
     for(const auto* group:{&a,&b})for(const auto* input:*group) {
@@ -205,9 +214,9 @@ bool CudaBackend::dispatch_moe_pair(const GraphNode& node,
             if (input.device.buffer) backend.free_output(input, nullptr);
             if (output.device.buffer) backend.free_output(output, nullptr);
         }
-    } temp{*this, Tensor::create(Precision::FP32, MemoryType::NONE, 2560,
+    } temp{*this, Tensor::create(Precision::FP32, MemoryType::NONE, hidden,
         a[0]->shape[1] + b[0]->shape[1], 1, 1), Tensor::create(Precision::FP32,
-        MemoryType::NONE, 2560, a[0]->shape[1] + b[0]->shape[1], 1, 1)};
+        MemoryType::NONE, hidden, a[0]->shape[1] + b[0]->shape[1], 1, 1)};
     if (!alloc_output(temp.input, temp.input.nbytes(), nullptr) ||
         !alloc_output(temp.output, temp.output.nbytes(), nullptr)) {
         impl_->failed = true; return true;
@@ -227,13 +236,19 @@ bool CudaBackend::dispatch_moe_pair(const GraphNode& node,
         ~MergeScope() { active = previous; }
     } scope{moe_window_merge_active_, moe_window_merge_active_};
     moe_window_merge_active_ = true;
-    if (!try_nvfp4_moe(node, inputs, &temp.output)) return false;
+    if (mxfp4) {
+        // One router pass submits the deduplicated expert union. The routed
+        // FFN still runs bounded batches of rows under each expert lease.
+        dispatch(node, inputs, &temp.output, pool);
+    } else if (!try_nvfp4_moe(node, inputs, &temp.output)) {
+        return false;
+    }
     if (impl_->failed) return true;
     const auto* output = device_pointer_const<float>(temp.output);
     if (!copy(device_pointer<float>(*output_a), output, output_a->nbytes()) ||
         !copy(device_pointer<float>(*output_b), reinterpret_cast<const uint8_t*>(output) +
             output_a->nbytes(), output_b->nbytes())) return true;
-    ++impl_->native_ops[static_cast<uint32_t>(OpType::MOE)];
+    if (nvfp4) ++impl_->native_ops[static_cast<uint32_t>(OpType::MOE)];
     return true;
 }
 

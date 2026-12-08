@@ -198,6 +198,9 @@ public:
                           std::vector<float>* all_logits = nullptr,
                           std::vector<int>* all_top1 = nullptr,
                           Tensor* dspark_target_state = nullptr);
+    /// Experimental V4.1 CUDA text prefill. Advance two causal tiles to each
+    /// layer's router, then execute a single MoE over their combined rows.
+    Tensor prefill_hidden_paired(const std::vector<int>& token_ids, int first_tile);
 
     /// Like decode() but returns the raw hidden state instead of the sampled token.
     /// Optional DSpark target states use the same storage as prefill_hidden().

@@ -146,7 +146,7 @@ public:
     // executes each window normally. Caller owns begin_graph/end_graph.
     virtual bool dispatch_moe_pair(const GraphNode&,
         const std::vector<const Tensor*>&, const std::vector<const Tensor*>&,
-        Tensor*, Tensor*) { return false; }
+        Tensor*, Tensor*, ThreadPool*) { return false; }
 
     // Opt-in stateful lifetime contract. -1 means unknown: retain everything.
     // A nonnegative index names the ONLY mutated/persistent input. The output

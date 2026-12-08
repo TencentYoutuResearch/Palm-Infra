@@ -1292,6 +1292,143 @@ int LLMEngine::prefill(const std::vector<int>& token_ids) {
     return last_token;
 }
 
+Tensor LLMEngine::prefill_hidden_paired(const std::vector<int>& token_ids, int first_tile) {
+    const auto variant = package_metadata_.find("model_variant");
+    // Match the frame executor's supported tile size before touching state.
+    if (token_ids.size() > 2048) return {};
+    const int rows = static_cast<int>(token_ids.size());
+    if (variant == package_metadata_.end() || variant->second != "deepseek-v4.1" ||
+        cfg_.device != Device::CUDA || !accelerator_backend_ || !expert_cache_ ||
+        !cfg_.expert_cache_bytes ||
+        cfg_.static_padded || cfg_.cuda_prefill_logical_batch || cfg_.mtp_draft_tokens > 0 ||
+        exec_ctx_prefill_.profile_enabled || active_vision_ || !caches_.empty() ||
+        first_tile < 1 || first_tile >= rows || first_tile > 1024 || rows - first_tile > 1024 ||
+        rows < 7 || rows > cfg_.n_ctx - past_len_ ||
+        graph_prefill_.graph_outputs.empty()) {
+        std::fprintf(stderr, "prefill pair: requires two tiles in the V4.1 CUDA text offload graph\n");
+        return {};
+    }
+    auto* backend = accelerator_backend_.get();
+    backend->clear_dispatch_error();
+    if (!prepare_prefill_phase(graph_prefill_, exec_ctx_prefill_)) return {};
+    prepare_accelerator_prefill_weights();
+    if (backend->dispatch_failed()) return {};
+
+    std::vector<uint32_t> boundaries;
+    std::vector<int> moe_nodes;
+    uint32_t hidden_id = UINT32_MAX, token_id = UINT32_MAX;
+    uint32_t position_id = UINT32_MAX, count_id = UINT32_MAX;
+    for (size_t i = 0; i < graph_prefill_.nodes.size(); ++i) {
+        const auto& node = graph_prefill_.nodes[i];
+        if (node.op_type == OpType::MOE) moe_nodes.push_back(static_cast<int>(i));
+        if (node.op_type != OpType::INPUT || node.params.str.empty()) continue;
+        const auto& name = node.params.str[0];
+        uint32_t* id = name == "hidden" ? &hidden_id : name == "token_ids" ? &token_id :
+            name == "position" ? &position_id : name == "n_tokens" ? &count_id : nullptr;
+        if (id) {
+            *id = node.id;
+            boundaries.push_back(node.id);
+        }
+    }
+    if (boundaries.size() != 4 || hidden_id == UINT32_MAX || token_id == UINT32_MAX ||
+        position_id == UINT32_MAX || count_id == UINT32_MAX || moe_nodes.empty()) return {};
+
+    struct Tile {
+        Graph graph;
+        ExecContext ctx;
+        AcceleratorBackend& backend;
+        uint32_t hidden_id, token_id;
+        int32_t position, count;
+        ~Tile() {
+            if (graph.nodes.empty()) return;
+            backend.release_graph_plan(graph);
+            release_graph_temporaries(graph, &backend);
+            for (uint32_t id : {hidden_id, token_id}) {
+                auto& input = graph.runtime.tensors[id];
+                if (input.device.buffer) backend.free_output(input, &graph.runtime.pool);
+            }
+        }
+    };
+    Tile a{{}, {}, *backend, hidden_id, token_id, past_len_, first_tile};
+    Tile b{{}, {}, *backend, hidden_id, token_id, past_len_ + first_tile, rows - first_tile};
+    const auto initialize = [&](Tile& tile, int offset) {
+        if (!initialize_execution_frame(graph_prefill_, tile.graph, boundaries)) return false;
+        tile.ctx.graph = &tile.graph;
+        tile.ctx.pool = &tile.graph.runtime.pool;
+        tile.ctx.backend = backend;
+        tile.ctx.thread_pool = &thread_pool_;
+        tile.ctx.runtime_seq_len = tile.count;
+        tile.ctx.conservative_stateful_liveness = true;
+        tile.ctx.segment_fusions_enabled = true;
+        prepare_execution(tile.ctx);
+        inject_runtime_shapes(tile.ctx);
+        const auto bind = [&](uint32_t id, const Tensor& source) {
+            auto& out = tile.graph.runtime.tensors[id];
+            out = Tensor::create(source.prec, MemoryType::NONE,
+                source.shape[0], source.shape[1], source.shape[2], source.shape[3]);
+            return source.data && backend->alloc_output(out, source.nbytes(), tile.ctx.pool) &&
+                backend->copy_from_host(source.data, out, source.nbytes());
+        };
+        const std::vector<int> ids(token_ids.begin() + offset, token_ids.begin() + offset + tile.count);
+        std::vector<int32_t> tokens(ids.begin(), ids.end());
+        Tensor hidden = embed(ids);
+        const Tensor token = Tensor::create(Precision::INT32, MemoryType::EXTERNAL,
+            tile.count, 1, 1, 1, tokens.data());
+        const bool bound = bind(hidden_id, hidden) && bind(token_id, token);
+        release_pool_tensor(graph_prefill_.runtime.pool, hidden);
+        return bound;
+    };
+    if (!initialize(a, 0) || !initialize(b, first_tile)) return {};
+
+    // Only token-position scalars are rebound when switching tiles. V4.1
+    // recurrent state uses explicit positions and causal prefix lengths;
+    // candidate buffers and intermediate cross-layer indices live per tile.
+    const auto segment = [&](Tile& tile, int first, int end) {
+        for (auto [id, value] : {std::pair{position_id, &tile.position},
+                                std::pair{count_id, &tile.count}}) {
+            auto& scalar = tile.graph.runtime.tensors[id];
+            scalar = Tensor::create(Precision::INT32, MemoryType::EXTERNAL, 1, 1, 1, 1, value);
+            backend->upload_input(scalar, id == position_id ? "position" : "n_tokens",
+                value, sizeof(*value));
+        }
+        if (backend->dispatch_failed()) return false;
+        execute_graph_segment(tile.ctx, first, end);
+        return !tile.ctx.execution_failed && !backend->dispatch_failed();
+    };
+    expert_cache_->begin_forward_pass(false);
+    backend->begin_graph();
+    const bool completed = [&] {
+        int first = 0;
+        for (int moe : moe_nodes) {
+            if (!segment(a, first, moe) || !segment(b, first, moe) ||
+                execute_graph_moe_pair(a.ctx, b.ctx, moe) != 1) return false;
+            first = moe + 1;
+        }
+        const int end = static_cast<int>(graph_prefill_.nodes.size());
+        return segment(a, first, end) && segment(b, first, end);
+    }();
+    backend->end_graph();
+    if (!completed || backend->dispatch_failed()) {
+        std::fprintf(stderr, "prefill pair: layer schedule did not complete\n");
+        return {};
+    }
+    const uint32_t output = graph_prefill_.graph_outputs.back();
+    const auto& left = a.graph.runtime.tensors[output];
+    const auto& right = b.graph.runtime.tensors[output];
+    if (!left.data || !right.data || !left.is_contiguous() || !right.is_contiguous() ||
+        left.prec != right.prec || left.shape[0] != right.shape[0] ||
+        left.shape[1] != first_tile || right.shape[1] != rows - first_tile ||
+        left.shape[2] != 1 || left.shape[3] != 1 || right.shape[2] != 1 || right.shape[3] != 1)
+        return {};
+    hidden_output_copy_.resize(left.nbytes() + right.nbytes());
+    if (!backend->copy_to_host(left, hidden_output_copy_.data(), left.nbytes()) ||
+        !backend->copy_to_host(right, hidden_output_copy_.data() + left.nbytes(), right.nbytes()))
+        return {};
+    past_len_ += rows;
+    return Tensor::create(left.prec, MemoryType::EXTERNAL, left.shape[0], rows, 1, 1,
+        hidden_output_copy_.data());
+}
+
 Tensor LLMEngine::prefill_hidden(const std::vector<int>& token_ids,
                                  std::vector<float>* all_logits,
                                  std::vector<int>* all_top1,

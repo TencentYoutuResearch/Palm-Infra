@@ -1196,7 +1196,7 @@ void test_paired_moe_execution() {
             else CPUBackend::dispatch(n, inputs, out, pool);
         }
         bool dispatch_moe_pair(const GraphNode&, const std::vector<const Tensor*>& a,
-            const std::vector<const Tensor*>& b, Tensor* oa, Tensor* ob) override {
+            const std::vector<const Tensor*>& b, Tensor* oa, Tensor* ob, ThreadPool*) override {
             if (!merge) return false;
             ++pairs; calculate(a, oa); calculate(b, ob); return true;
         }
