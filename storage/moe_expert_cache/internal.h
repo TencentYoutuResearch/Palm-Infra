@@ -539,6 +539,10 @@ struct MoeExpertCache::Entry {
     const MoeExpertTensorSource* down = nullptr;
     int expert = -1;
     uint64_t used_at = 0;
+    // How often this expert was asked for. Within one eviction rank the less
+    // popular entry goes first: the router picks the same experts of a layer
+    // on every token, and recency alone does not see that.
+    uint32_t access_count = 0;
     uint64_t consumed_at = 0;  // used_at captured by the last confirmed lease.
     bool raw_view = false;  // An unleased acquire cannot confirm its final use.
     State state = State::Loading;

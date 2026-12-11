@@ -1012,6 +1012,10 @@ std::unique_ptr<MoeExpertCache::Entry> MoeExpertCache::remove_entry_locked(
             (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) |
             static_cast<uint32_t>(entry->expert);
         last_evicted_epoch_[key] = forward_epoch_;
+        // The popularity outlives the entry: the router keeps choosing the
+        // same experts, and a count that restarts at every residency cannot
+        // tell a popular expert from a one-off.
+        popularity_[key] += entry->access_count;
     }
     return removed;
 }
@@ -1072,6 +1076,8 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
                     const bool a_busy = a->is_loading() || a->pins != 0;
                     const bool b_busy = b->is_loading() || b->pins != 0;
                     if (a_busy != b_busy) return !a_busy;
+                    if (a->access_count != b->access_count)
+                        return a->access_count < b->access_count;
                     return a->used_at < b->used_at;
                 });
             if (victim != layer_entries.end()) victim_entry = *victim;
@@ -1127,6 +1133,8 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     entry->down = down;
     entry->expert = expert;
     entry->used_at = ++clock_;
+    const auto popular = popularity_.find(eviction_key);
+    entry->access_count = popular == popularity_.end() ? 1 : popular->second + 1;
     entry->state = Entry::State::Loading;
     entry->consumed_at = 0;
     entry->raw_view = false;
@@ -1276,6 +1284,12 @@ bool MoeExpertCache::global_victim_before_locked(
         candidate->prediction_confidence != current->prediction_confidence) {
         return candidate->prediction_confidence < current->prediction_confidence;
     }
+    // Within one rank the less popular entry goes first. The layer rules
+    // already keep the entries this pass needs; among the rest, popularity is
+    // a better signal than recency, because the router picks the same experts
+    // of a layer on every token.
+    if (candidate->access_count != current->access_count)
+        return candidate->access_count < current->access_count;
     return candidate->used_at < current->used_at;
 }
 
@@ -1547,6 +1561,7 @@ bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const Mo
             // still represents real demand for I/O in this pass.
             if (!entry->is_ready() || entry->speculative) all_hot = false;
             entry->used_at = ++clock_;
+            ++entry->access_count;
             entry->forward_epoch = forward_epoch_;
             if (entry->is_loading() && !low_priority_io_jobs_.empty()) demanded_loading_entries.push_back(entry);
         }
@@ -1819,6 +1834,7 @@ bool MoeExpertCache::acquire_impl(const MoeExpertTensorSource* gate_up,
     const bool fresh_miss = entry->fresh_miss;
     expert_bytes_acquired_ += entry->bytes();
     entry->used_at = ++clock_;
+    ++entry->access_count;
     entry->forward_epoch = forward_epoch_;
     if (entry->speculative) {
         ++cross_layer_used_;

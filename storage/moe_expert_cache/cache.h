@@ -536,6 +536,10 @@ private:
     static constexpr size_t kPrefetchWindow = 2;
     std::unordered_map<int, LayerCounters> layer_stats_;
     std::unordered_map<uint64_t, uint64_t> last_evicted_epoch_;
+    // How often each expert was asked for, kept across evictions: an expert
+    // the router keeps choosing is worth keeping resident, and a count that
+    // dies with the entry forgets that.
+    std::unordered_map<uint64_t, uint32_t> popularity_;
 };
 
 // Source compatibility for clients built against the original local-SSD API.
