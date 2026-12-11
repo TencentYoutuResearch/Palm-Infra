@@ -9,10 +9,12 @@
 #include "kernels/cpu/tensor_core.h"
 #include "runtime/expert_provider.h"
 #include "runtime/host_moe_ffn.h"
+#include "runtime/expert_stream.h"
 #include "runtime/trace.h"
 #include "runtime/threading.h"
 
 #include <algorithm>
+#include <optional>
 #include <cassert>
 #include <atomic>
 #include <chrono>
@@ -828,6 +830,10 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
 
     std::vector<int> selected_experts;
     bool stream_expert_window = false;
+    // The acquisition pipeline: it owns the order in which this layer's
+    // weights are asked for. The bridge consumes it one expert at a time,
+    // because the routed reduction below runs in ascending expert id order.
+    std::optional<ExpertStream> expert_stream;
     if (use_provider) {
         selected_experts.reserve((size_t)seq_len * (size_t)top_k);
         for (int t = 0; t < seq_len; t++) {
@@ -850,10 +856,14 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         }
         // Queue all cache misses before shared-expert work. The I/O workers
         // can now fill them while this CPU thread executes the independent
-        // shared MLP below; acquire() only waits for a particular expert when
-        // its routed matmul is about to run.
-        if (!gate_up_source->provider->request_many(gate_up_source, down_source,
-                                                  selected_experts)) {
+        // shared MLP below; the stream only waits for a particular expert
+        // when its routed matmul is about to run.
+        expert_stream.emplace(*gate_up_source->provider);
+        const bool native_experts = seq_len > 1 && host_moe_ffn &&
+            host_moe_ffn->prefers_native_experts();
+        if (!expert_stream->begin(gate_up_source, down_source, selected_experts,
+                                   {}, {}, {}, {}, /*with_shared=*/false,
+                                   /*native=*/native_experts)) {
             std::fprintf(stderr, "MOE: failed to request expert weights\n");
             return false;
         }
@@ -1082,17 +1092,27 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         std::vector<int> eligible;
         for (int id : selected_experts)
             if (counts[id] == 1) eligible.push_back(id);
-        auto queue = gate_up_source->provider->ready_queue(gate_up_source, down_source, eligible);
+        // A second view on the demand the layer already submitted: the batch
+        // path hands out the experts that are resident, one group at a time.
         const bool native = host_moe_ffn && host_moe_ffn->prefers_native_experts();
+        ExpertStream batch_stream(*gate_up_source->provider);
+        batch_stream.begin(gate_up_source, down_source, eligible, {}, {}, {}, {},
+                           /*with_shared=*/false, native, /*submit=*/false);
         for (;;) {
-            auto ready = queue->take(false, native);
-            if (ready.status == ExpertBatchStatus::Pending && !stream_expert_window) {
+            ExpertUnit unit = batch_stream.poll();
+            if (unit.kind == ExpertUnitKind::Empty) {
+                if (stream_expert_window) break;
                 thread_pool->park();
-                ready = queue->take(true, native);
+                unit = batch_stream.next();
                 thread_pool->resume();
             }
-            if (ready.status == ExpertBatchStatus::Failed) return false;
-            if (ready.status != ExpertBatchStatus::Ready) break;
+            if (unit.kind == ExpertUnitKind::Failed) return false;
+            if (unit.kind == ExpertUnitKind::Done) break;
+            if (unit.kind != ExpertUnitKind::Routed) break;
+            ReadyExpertBatch ready;
+            ready.status = ExpertBatchStatus::Ready;
+            ready.experts = unit.experts;
+            ready.leases = std::move(unit.leases);
             if (!process_ready_batch(ready)) return false;
             if (!stream_expert_window && !host_moe_ffn) {
                 for (auto& lease : ready.leases) lease.finish_use();
@@ -1170,22 +1190,17 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         if (use_provider) {
             bool borrowed = false;
             const bool native = seq_len > 1 && host_moe_ffn && host_moe_ffn->prefers_native_experts();
-            if (native) {
-                borrowed = gate_up_source->provider->borrow_native(gate_up_source, down_source, e, lease, true);
-            } else if (seq_len == 1 && thread_pool && thread_pool->num_threads() > 1) {
-                borrowed = gate_up_source->provider->borrow(
-                    gate_up_source, down_source, e, lease, false);
+            if (!native && seq_len == 1 && thread_pool && thread_pool->num_threads() > 1) {
+                borrowed = expert_stream->take_expert(e, lease, false);
                 if (!borrowed) {
                     // Previous matmuls have joined. Let idle compute workers
                     // sleep while the provider waits for missing weights.
                     thread_pool->park();
-                    borrowed = gate_up_source->provider->borrow(
-                        gate_up_source, down_source, e, lease);
+                    borrowed = expert_stream->take_expert(e, lease, true);
                     thread_pool->resume();
                 }
             } else {
-                borrowed = gate_up_source->provider->borrow(
-                    gate_up_source, down_source, e, lease);
+                borrowed = expert_stream->take_expert(e, lease, true);
             }
             if (!borrowed) {
                 std::fprintf(stderr, "MOE: failed to borrow expert %d\n", e);

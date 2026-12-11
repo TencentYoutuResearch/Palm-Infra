@@ -1,4 +1,5 @@
 #include "engine/engine.h"
+#include "kernels/cpu/models/deepseek_v41.h"
 #include "engine/logical_prefill.h"
 #include "engine/routed_expert_weight.h"
 #include "engine/qsa_companion.h"
@@ -1165,6 +1166,12 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     wref.compare(0, sizeof("./engram_table_") - 1, "./engram_table_") == 0) {
                     mmap_weight_exclusion_ranges_.push_back(
                         {pit->second.first, pit->second.second});
+                    // The lookup reads a few scattered rows at a time; through
+                    // the mapping those are 39 serial page faults. The pointer
+                    // minus its file offset locates the table in the package.
+                    // Offsets in the weight map are relative to the weights
+                    // section; the transport needs them relative to the file.
+                    mollm::engram_use_transport(cfg_.package_path, package_mmap_);
                 }
                 finalize_accelerator_weight();
                 continue;

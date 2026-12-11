@@ -265,12 +265,23 @@ bool MoeExpertCache::open(std::shared_ptr<mollm::RangeTransport> transport, size
         layer_stats_.clear();
         last_evicted_epoch_.clear();
     }
+    // The in-flight depth belongs to the storage backend: each one has its own
+    // sweet spot. A local NVMe saturates after a couple of reads, a network
+    // path needs more to cover its latency, and a multiplexed queue splits it
+    // between its sources. The transports cap what they get; this override
+    // exists for a measurement on one deployment.
+    size_t queue_depth = static_cast<size_t>(io_workers);
+    if (const char* depth_option = std::getenv("MOLLM_SSD_IO_DEPTH")) {
+        const int value = std::atoi(depth_option);
+        if (value > 0) queue_depth = size_t(value);
+    }
     if (paired_demand)
-        read_queue_ = transport_->open_read_queue(static_cast<size_t>(io_workers));
-    const int worker_threads = read_queue_ ? 1 : io_workers;
+        read_queue_ = transport_->open_read_queue(queue_depth);
+    const int worker_threads = read_queue_ ? 1 : int(std::min(size_t(io_workers), queue_depth));
     if (read_queue_)
-        std::fprintf(stderr, "Expert cache: %s read queue, one submitter, depth=%zu\n",
-                     transport_->direct_alignment() ? "direct" : "range", std::min(size_t(io_workers), read_queue_->max_depth()));
+        std::fprintf(stderr, "Expert cache: %s read queue, one submitter, depth=%zu (requested %zu)\n",
+                     transport_->direct_alignment() ? "direct" : "range",
+                     std::min(queue_depth, read_queue_->max_depth()), queue_depth);
     if (read_queue_ && read_queue_->supports_worker_decode_poll())
         std::fprintf(stderr, "Expert cache: decode polling: %s\n", poll_file_worker_ ? "I/O worker only" : "disabled");
     io_workers_.reserve(static_cast<size_t>(worker_threads));

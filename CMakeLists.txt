@@ -71,6 +71,7 @@ set(SOURCES
     # runtime
     runtime/host_buffer_pool.cpp
     runtime/expert_ready_queue.cpp
+    runtime/expert_stream.cpp
     runtime/threading.cpp
     runtime/trace.cpp
     # storage
@@ -796,6 +797,7 @@ if(MOLLM_BUILD_TESTS)
     add_mollm_test(test_moe           tests/test_moe.cpp)
     add_mollm_test(test_expert_cache       tests/test_expert_cache.cpp)
     add_mollm_test(test_expert_provider tests/test_expert_provider.cpp)
+    add_mollm_test(test_expert_stream   tests/test_expert_stream.cpp)
     add_mollm_test(test_range_transport tests/test_range_transport.cpp)
     add_mollm_test(test_hyper_connection tests/test_hyper_connection.cpp)
     add_mollm_test(test_gated_residual tests/test_gated_residual.cpp)

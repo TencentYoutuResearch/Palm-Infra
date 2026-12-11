@@ -4,14 +4,17 @@
 #include "kernels/cpu/models/deepseek_v4_attention.h"
 #include "core/tensor.h"
 #include "kernels/cpu/matmul/matmul.h"
-#include "storage/range_transport.h"
 #include "runtime/threading.h"
+#include "storage/range_transport.h"
 
 #include <climits>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <numeric>
+#include <vector>
 
 namespace mollm {
 
@@ -50,6 +53,140 @@ bool engram_hash(const EngramHashLayout& layout, const int32_t* history,
     }
     return hash_engram_window(window.data(), layout.multipliers.data(), layout.moduli.data(),
                               ngram, layout.heads, rows);
+}
+
+static bool decode_engram_row(const uint8_t* data, const uint8_t* scale,
+                              size_t groups, float* output);
+
+// The Engram tables are random-access and far larger than memory, so a
+// lookup's scattered rows are page faults, one after another: 24 rows cost 39
+// serial faults and 7.7 ms. The same rows as queued 4 KiB reads cost one
+// device round trip and 0.5 ms. A row is read as the page it starts in, plus
+// the page after it when the row runs past the page boundary: the row widths
+// divide the page size, but the tables' base does not, so one row in sixteen
+// straddles.
+class EngramRowReader {
+    // A direct read must be aligned to the page size, so a row is fetched as
+    // the page it starts in - and the page after it when the row straddles the
+    // boundary. The table's base is not page aligned, so every sixteenth row
+    // does straddle.
+    static constexpr size_t kWindow = 4096;
+    static constexpr size_t kSpan = 2 * kWindow;
+    static constexpr size_t kDepth = 64;
+
+    std::mutex mutex;
+    std::shared_ptr<mollm::FileRangeTransport> transport_;
+    std::unique_ptr<mollm::RangeReadQueue> queue_;
+    // A tensor pointer minus this is its offset in the package file.
+    const uint8_t* package_base_ = nullptr;
+    uint8_t* buffers_ = nullptr;
+    bool verified_ = false;
+
+public:
+    ~EngramRowReader() { std::free(buffers_); }
+
+    void open(const std::string& package_path, const void* package_base) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (queue_) return;
+        package_base_ = static_cast<const uint8_t*>(package_base);
+        transport_ = mollm::FileRangeTransport::open(package_path, mollm::FileReadMode::Direct);
+        if (!transport_) { package_base_ = nullptr; return; }
+        queue_ = transport_->open_read_queue(kDepth);
+        if (!queue_) { transport_.reset(); package_base_ = nullptr; return; }
+        void* aligned = nullptr;
+        if (posix_memalign(&aligned, kWindow, size_t(kDepth) * kSpan) != 0) {
+            queue_.reset(); transport_.reset(); package_base_ = nullptr;
+            return;
+        }
+        buffers_ = static_cast<uint8_t*>(aligned);
+    }
+
+    bool ready() const { return queue_ && buffers_; }
+
+    // Decode `count` rows of `width` codes, each with its scales, into out.
+    bool read(const uint8_t* codes, const uint8_t* scales, size_t width,
+              const uint32_t* rows, size_t count, float* out) {
+        if (!ready() || !codes || !scales || !width || width % 32 || !rows || !out) return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        const size_t scale_width = width / 32;
+        if (!verified_) {
+            // A wrong offset would read plausible-looking garbage, and a row
+            // that straddles a page boundary would be read short. Check every
+            // row of this lookup against the mapping once, at the cost of one
+            // extra set of reads.
+            verified_ = true;
+            std::vector<float> via_mapping(count * width), via_transport(count * width);
+            bool mapping_ok = true;
+            for (size_t i = 0; i < count; ++i)
+                mapping_ok = mapping_ok &&
+                    decode_engram_row(codes + uint64_t(rows[i]) * width,
+                                      scales + uint64_t(rows[i]) * scale_width,
+                                      scale_width, via_mapping.data() + i * width);
+            const bool transport_ok = read_rows(codes, scales, width, rows, count,
+                                               via_transport.data());
+            if (!transport_ok || !mapping_ok || via_mapping != via_transport) {
+                std::fprintf(stderr, "Engram: transport reads disagree with the "
+                             "mapping; keeping the mapped path\n");
+                queue_.reset();
+                transport_.reset();
+                return false;
+            }
+        }
+        return read_rows(codes, scales, width, rows, count, out);
+    }
+
+private:
+    // The bytes one direct read has to cover: the page the row starts in, and
+    // the next one when the row runs past that page.
+    static size_t span_for(uint64_t offset, size_t bytes) {
+        return (offset % kWindow) + bytes > kWindow ? kSpan : kWindow;
+    }
+
+    bool read_rows(const uint8_t* codes, const uint8_t* scales, size_t width,
+                   const uint32_t* rows, size_t count, float* out) {
+        const size_t scale_width = width / 32;
+        const uint64_t codes_base = uint64_t(codes - package_base_);
+        const uint64_t scales_base = uint64_t(scales - package_base_);
+        // Two windows per row, so a batch keeps each row's pair together.
+        const size_t per_batch = kDepth / 2;
+        for (size_t start = 0; start < count; start += per_batch) {
+            const size_t n = std::min(per_batch, count - start);
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t row = rows[start + i];
+                const uint64_t codes_at = codes_base + row * width;
+                const uint64_t scales_at = scales_base + row * scale_width;
+                const size_t codes_bytes = span_for(codes_at, width);
+                const size_t scales_bytes = span_for(scales_at, scale_width);
+                if (!queue_->submit(2 * i, codes_at & ~(kWindow - 1),
+                                    buffers_ + (2 * i) * kSpan, codes_bytes) ||
+                    !queue_->submit(2 * i + 1, scales_at & ~(kWindow - 1),
+                                    buffers_ + (2 * i + 1) * kSpan, scales_bytes))
+                    return false;
+            }
+            for (size_t i = 0; i < 2 * n; ++i) {
+                if (!queue_->wait().ok) return false;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t row = rows[start + i];
+                const size_t codes_in = size_t((codes_base + row * width) & (kWindow - 1));
+                const size_t scales_in = size_t((scales_base + row * scale_width) & (kWindow - 1));
+                if (!decode_engram_row(buffers_ + (2 * i) * kSpan + codes_in,
+                                       buffers_ + (2 * i + 1) * kSpan + scales_in,
+                                       scale_width, out + (start + i) * width))
+                    return false;
+            }
+        }
+        return true;
+    }
+};
+
+static EngramRowReader& engram_row_reader() {
+    static EngramRowReader instance;
+    return instance;
+}
+
+void engram_use_transport(const std::string& package_path, const void* package_base) {
+    engram_row_reader().open(package_path, package_base);
 }
 
 static bool decode_engram_row(const uint8_t* data, const uint8_t* scale,
@@ -126,13 +263,21 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
         if (!hash_engram_window(window.data(), multipliers.data(), moduli.data(),
                                 ngram, heads, rows.data())) return false;
         auto* out = output.ptr<float>() + size_t(token) * row_width;
-        for (size_t j = 0; j < buckets; ++j) {
-            const uint64_t row = rows[j];
-            if (row >= table_rows ||
-                !decode_engram_row(codes.ptr<uint8_t>() + row * width,
-                                   scales.ptr<uint8_t>() + row * (width / 32),
-                                   width / 32, out + j * width))
+        for (size_t j = 0; j < buckets; ++j)
+            if (rows[j] >= table_rows) return false;
+        auto& reader = engram_row_reader();
+        if (reader.ready()) {
+            if (!reader.read(codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
+                             size_t(width), rows.data(), buckets, out))
                 return false;
+        } else {
+            for (size_t j = 0; j < buckets; ++j) {
+                const uint64_t row = rows[j];
+                if (!decode_engram_row(codes.ptr<uint8_t>() + row * width,
+                                       scales.ptr<uint8_t>() + row * (width / 32),
+                                       width / 32, out + j * width))
+                    return false;
+            }
         }
         std::move(window.begin() + 1, window.end(), window.begin());
         if (history_prefixes)

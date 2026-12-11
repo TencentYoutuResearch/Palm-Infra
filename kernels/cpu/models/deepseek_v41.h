@@ -2,11 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 struct Tensor;
-class ThreadPool;
 struct Dsv4RopeConfig;
+class ThreadPool;
 
 namespace mollm {
 class RangeTransport;
@@ -30,6 +31,17 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
                           const Tensor& token_map, const Tensor& layout,
                           int width, int heads, int ngram, int padding_id, Tensor& output,
                           int32_t* history_prefixes = nullptr);
+
+// Read the Engram table rows through the transport layer instead of taking
+// mmap page faults.
+//
+// The tables are random-access and far larger than memory, so a lookup's 24
+// scattered rows cost 39 serial faults and 7.7 ms; the same rows as queued
+// 4 KiB reads cost 0.5 ms. package_base is a tensor pointer minus its offset
+// in the package file, so any Engram tensor yields its offset. Without this
+// call - and when the transport cannot be opened - the lookup keeps reading
+// the mapping directly.
+void engram_use_transport(const std::string& package_path, const void* package_base);
 
 bool read_engram_row(RangeTransport& codes, uint64_t codes_offset,
                      RangeTransport& scales, uint64_t scales_offset,

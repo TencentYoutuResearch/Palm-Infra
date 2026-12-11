@@ -4,7 +4,9 @@
 #include "kernels/cuda/fp16_expert_palette.h"
 #include "kernels/cpu/moe/moe_routing.h"
 #include "runtime/expert_provider.h"
+#include "runtime/expert_stream.h"
 #include <cmath>
+#include <optional>
 #include <cstdlib>
 
 size_t CudaBackend::demand_decode_batches_submitted() const { return impl_->moe_demand_batches; }
@@ -425,6 +427,30 @@ bool CudaBackend::try_nvfp4_moe(
         if (!shared_branch()) return fail();
         return combine(synchronous);
     };
+    // The shared expert is independent of every routed read, so it runs on its
+    // own stream and joins only at the final reduction. It is launched as soon
+    // as the pipeline offers it, which is before the first wait for a routed
+    // expert, so its compute overlaps the reads that were just submitted.
+    bool parallel_shared = impl_->moe_shared_stream && rows == 1;
+    for (int index : {4, 5, 6, 7})
+        parallel_shared = parallel_shared &&
+            impl_->find_weight(*inputs[index])->layout == Impl::WeightLayout::Q4Bg32Biased;
+    bool shared_launched = false;
+    const auto launch_shared = [&]() -> bool {
+        if (shared_launched || !parallel_shared) return true;
+        shared_launched = true;
+        const cudaStream_t parent = execution_stream;
+        if (!mollm_cuda::report_cuda(cudaEventRecord(impl_->moe_shared_ready, parent), "shared expert fork") ||
+            !mollm_cuda::report_cuda(cudaStreamWaitEvent(impl_->moe_shared_stream, impl_->moe_shared_ready, 0),
+                "shared expert input dependency")) return false;
+        execution_stream = impl_->moe_shared_stream;
+        const bool shared_ok = shared_branch();
+        const cudaError_t recorded = cudaEventRecord(impl_->moe_shared_done, execution_stream);
+        execution_stream = parent;
+        if (!shared_ok || !mollm_cuda::report_cuda(recorded, "shared expert completion")) return false;
+        ++impl_->moe_shared_overlap_enqueues;
+        return true;
+    };
     // Demand-cached experts: route on the host, since the provider has to be
     // told which experts to fetch, then hold a lease on each distinct one.
     // The leases keep the weights in place until the GPU work has finished.
@@ -443,8 +469,13 @@ bool CudaBackend::try_nvfp4_moe(
     const auto lease_of = [&](int expert) -> const ExpertLease& {
         return leases[lease_slot(expert)];
     };
-    ReadyExpertBatch wave;
-    std::shared_ptr<ExpertReadyQueue> wave_queue;
+    // The demand path runs on the shared acquisition pipeline: it submits the
+    // layer's whole demand at once and then hands out experts as their
+    // weights arrive. The shared expert is its first unit, so it overlaps the
+    // reads that were just submitted instead of waiting for them.
+    std::optional<ExpertStream> stream;
+    // The unit currently being launched, or null outside the pipeline.
+    const ExpertUnit* wave_unit = nullptr;
     const auto valid_lease = [&](const ExpertLease& lease) {
         return valid(lease.gate_up, 2 * inter, hidden) && valid(lease.down, hidden, inter);
     };
@@ -481,43 +512,57 @@ bool CudaBackend::try_nvfp4_moe(
         wanted.assign(indices.begin(), indices.begin() + routes);
         std::sort(wanted.begin(), wanted.end());
         wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
-        if (wait_for_experts) {
-            // Queue every miss at once so the reads overlap, then wait for each
-            // expert below. The cache must be able to hold all of this call's
-            // experts together, because each stays pinned until the projections
-            // have run; when it cannot, the CPU kernel streams them in a window.
-            if (!provider->request_many(gate_source, down_source, wanted) ||
-                provider->resident_count(gate_source, down_source, wanted) < wanted.size())
-                return false;
-        }
         // One lease per distinct expert. Without waiting, a miss or an
         // unsupported provider leaves the whole operator to the CPU bridge.
         leases = std::vector<ExpertLease>(wanted.size());
         if (rows == 1 && wait_for_experts) {
-            auto queue = provider->ready_queue(gate_source, down_source, wanted);
-            for (;;) {
-                auto batch = queue->take(true, true);
-                if (batch.status == ExpertBatchStatus::Done) break;
-                if (batch.status != ExpertBatchStatus::Ready) {
-                    fail();
-                    acquisition_failed = true;
-                    return false;
-                }
-                if (allow_waves && batch.experts.size() < wanted.size()) {
-                    if (!std::all_of(batch.leases.begin(), batch.leases.end(), valid_lease))
+            // The acquisition pipeline submits the whole demand and then hands
+            // out experts as their weights arrive. Its first unit is the
+            // shared expert, which is always resident and independent of every
+            // routed read, so it overlaps the reads instead of waiting for them.
+            stream.emplace(*provider);
+            std::vector<int> route_expert(indices.begin(), indices.begin() + routes);
+            std::vector<float> route_weight(weights.begin(), weights.begin() + routes);
+            std::vector<int> route_token(routes, 0);
+            // The submission comes first: the cache must be able to hold all
+            // of this call's experts together, because each stays pinned until
+            // the projections have run; when it cannot, the CPU kernel streams
+            // them in a window.
+            if (!stream->begin(gate_source, down_source, wanted, route_expert,
+                               route_weight, route_token, {}, true, true))
+                return false;
+            if (provider->resident_count(gate_source, down_source, wanted) < wanted.size())
+                return false;
+            if (!allow_waves) {
+                // The caller wants every expert at once.
+                for (;;) {
+                    ExpertUnit unit = stream->poll();
+                    if (unit.kind == ExpertUnitKind::Empty) unit = stream->next();
+                    if (unit.kind == ExpertUnitKind::Shared) continue;
+                    if (unit.kind == ExpertUnitKind::Done) break;
+                    if (unit.kind != ExpertUnitKind::Routed) {
+                        fail();
+                        acquisition_failed = true;
                         return false;
-                    wave = std::move(batch);
-                    wave_queue = std::move(queue);
-                    return true;
+                    }
+                    for (size_t i = 0; i < unit.experts.size(); ++i)
+                        leases[lease_slot(unit.experts[i])] = std::move(unit.leases[i]);
+                    stream->retire(unit);
                 }
-                for (size_t i = 0; i < batch.experts.size(); ++i)
-                    leases[lease_slot(batch.experts[i])] = std::move(batch.leases[i]);
+                return std::all_of(leases.begin(), leases.end(), valid_lease);
             }
-        } else {
-            for (size_t i = 0; i < wanted.size(); ++i) {
-                if (!provider->borrow_native(gate_source, down_source, wanted[i], leases[i], wait_for_experts))
-                    return false;
-            }
+            return true;
+        }
+        if (wait_for_experts) {
+            // Queue every miss at once so the reads overlap, then wait for each
+            // expert below.
+            if (!provider->request_many(gate_source, down_source, wanted) ||
+                provider->resident_count(gate_source, down_source, wanted) < wanted.size())
+                return false;
+        }
+        for (size_t i = 0; i < wanted.size(); ++i) {
+            if (!provider->borrow_native(gate_source, down_source, wanted[i], leases[i], wait_for_experts))
+                return false;
         }
         return std::all_of(leases.begin(), leases.end(), valid_lease);
     };
@@ -821,50 +866,40 @@ bool CudaBackend::try_nvfp4_moe(
             std::vector<mollm_cuda::Nvfp4Projection> host_gate, host_down;
             std::vector<float> wave_weights;
             const auto enqueue = [&]() {
-                const size_t routes = wave_queue ? wave.experts.size() : total_routes;
-                if (wave_queue) {
-                    demand_layer.gate_pair_layout = std::all_of(wave.leases.begin(), wave.leases.end(),
+                const size_t routes = wave_unit ? wave_unit->route_slot.size() : total_routes;
+                if (wave_unit) {
+                    demand_layer.gate_pair_layout = std::all_of(wave_unit->leases.begin(), wave_unit->leases.end(),
                         [](const ExpertLease& lease) { return lease.gate_up.nvfp4_q8_pair_data != nullptr; });
-                    demand_layer.down_pair_layout = std::all_of(wave.leases.begin(), wave.leases.end(),
+                    demand_layer.down_pair_layout = std::all_of(wave_unit->leases.begin(), wave_unit->leases.end(),
                         [](const ExpertLease& lease) { return lease.down.nvfp4_q8_pair_data != nullptr; });
                 }
                 // Demand routing already computed the logits to choose leases.
                 if (!demand && !matmul(x, 1, logits, experts, hidden)) return fail();
-                // Only canonical single-token Q4 projections are scratch-free
-                // on a non-default stream. Batched/FP16/other layouts stay serial.
-                bool parallel_shared = impl_->moe_shared_stream && rows == 1;
-                for (int index : {4, 5, 6, 7})
-                    parallel_shared = parallel_shared &&
-                        impl_->find_weight(*inputs[index])->layout == Impl::WeightLayout::Q4Bg32Biased;
-                if (parallel_shared && completed_routes == 0) {
-                    const cudaStream_t parent = execution_stream;
-                    if (!mollm_cuda::report_cuda(cudaEventRecord(impl_->moe_shared_ready, parent), "shared expert fork") ||
-                        !mollm_cuda::report_cuda(cudaStreamWaitEvent(impl_->moe_shared_stream, impl_->moe_shared_ready, 0), "shared expert input dependency")) return fail();
-                    execution_stream = impl_->moe_shared_stream;
-                    const bool shared_ok = shared_branch();
-                    const cudaError_t recorded = cudaEventRecord(impl_->moe_shared_done, execution_stream);
-                    execution_stream = parent;
-                    if (!shared_ok || !mollm_cuda::report_cuda(recorded, "shared expert completion")) return fail();
-                    ++impl_->moe_shared_overlap_enqueues;
-                }
+                // The shared expert may already have run on its own stream, as
+                // the pipeline's first unit.
+                if (!launch_shared()) return fail();
                 if (demand) {
                     // Gate and activation scratch use batch order. Down writes directly
                     // to the original route slot so the final reduction keeps its order.
                     host_gate.resize(routes);
                     host_down.resize(routes);
-                    if (wave_queue) wave_weights.resize(routes);
+                    if (wave_unit) wave_weights.resize(routes);
                     for (size_t i = 0; i < routes; ++i) {
-                        const int expert = wave_queue ? wave.experts[i] : indices[i];
-                        const size_t slot = wave_queue ? lease_slot(expert) : i;
-                        const ExpertLease& lease = wave_queue ? wave.leases[i] : lease_of(expert);
-                        if (wave_queue) wave_weights[i] = weights[slot];
+                        // slot is the layer's own route numbering, so every batch
+                        // writes its results to the same fixed slots.
+                        const size_t slot = wave_unit ? size_t(wave_unit->route_slot[i]) : i;
+                        const int expert = wave_unit ? wave_unit->route_expert[i] : indices[i];
+                        const ExpertLease& lease = wave_unit
+                            ? wave_unit->leases[size_t(wave_unit->route_lease[i])]
+                            : lease_of(expert);
+                        if (wave_unit) wave_weights[i] = weights[slot];
                         float* gate_output = gate_output_bf16
                             ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(gate_up) + i * 2 * inter)
                             : gate_up + i * 2 * inter;
                         float* down_output = down_output_bf16
                             ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(down) + slot * hidden)
                             : down + slot * hidden;
-                        host_gate[i] = projection(lease.gate_up, x + (i / top_k) * hidden, gate_output);
+                        host_gate[i] = projection(lease.gate_up, x + (slot / top_k) * hidden, gate_output);
                         host_down[i] = projection(lease.down, activated + i * inter, down_output);
                         host_down[i].output_scale = weights[slot];
                         if (native_mma) {
@@ -878,7 +913,7 @@ bool CudaBackend::try_nvfp4_moe(
                             cudaMemcpyHostToDevice, execution_stream), "demand MoE gate descriptors") ||
                         !mollm_cuda::report_cuda(cudaMemcpyAsync(down_jobs, host_down.data(), job_bytes,
                             cudaMemcpyHostToDevice, execution_stream), "demand MoE down descriptors") ||
-                        !mollm_cuda::report_cuda(cudaMemcpyAsync(device_route_weights, wave_queue ? wave_weights.data() : weights.data(),
+                        !mollm_cuda::report_cuda(cudaMemcpyAsync(device_route_weights, wave_unit ? wave_weights.data() : weights.data(),
                             routes * sizeof(float), cudaMemcpyHostToDevice, execution_stream),
                             "demand MoE route weights")) return fail();
                 } else
@@ -1189,7 +1224,7 @@ bool CudaBackend::try_nvfp4_moe(
                         break;
                     }
                 }
-                if (wave_queue && completed_routes + routes < total_routes)
+                if (wave_unit && completed_routes + routes < total_routes)
                     return mollm_cuda::report_cuda(cudaGetLastError(), "demand MoE batch launch");
                 if (parallel_shared) {
                     if (!mollm_cuda::report_cuda(cudaStreamWaitEvent(execution_stream,
@@ -1206,29 +1241,76 @@ bool CudaBackend::try_nvfp4_moe(
                 // may be recorded for replay, and the weights must stay
                 // leased until every kernel that reads them has run.
                 if (impl_->segment_mode == Impl::SegmentMode::CAPTURE) return false;
-                if (wave_queue) {
+                if (stream) {
                     if (!impl_->moe_demand_batch_done && !mollm_cuda::report_cuda(
                             cudaEventCreateWithFlags(&impl_->moe_demand_batch_done, cudaEventDisableTiming),
                             "demand MoE batch event")) return fail();
-                    for (;;) {
+                    // The pipeline offers the shared expert as its first unit.
+                    // It is always resident and independent of every routed
+                    // read, but launching it that early lands it in the window
+                    // where the demand is queued and the disk has not started
+                    // reading yet. It is therefore held until the first routed
+                    // batch arrives, which is when the disk is demonstrably
+                    // reading and the shared compute has something to overlap.
+                    bool shared_pending = false;
+                    const auto fetch = [&]() -> ExpertUnit {
+                        for (;;) {
+                            ExpertUnit unit = stream->poll();
+                            if (unit.kind == ExpertUnitKind::Empty) unit = stream->next();
+                            if (unit.kind != ExpertUnitKind::Shared) return unit;
+                            shared_pending = true;
+                        }
+                    };
+                    ExpertUnit next = fetch();
+                    if (next.kind == ExpertUnitKind::Failed) return fail();
+                    const auto run_shared = [&]() -> bool {
+                        if (!shared_pending) return true;
+                        shared_pending = false;
+                        return launch_shared();
+                    };
+                    if (next.kind == ExpertUnitKind::Routed &&
+                        next.route_slot.size() == total_routes) {
+                        // Everything is already here: one launch, no streaming.
+                        // This keeps the ordinary all-resident decode off the
+                        // batched path, exactly as before.
+                        for (size_t i = 0; i < next.experts.size(); ++i)
+                            leases[lease_slot(next.experts[i])] = std::move(next.leases[i]);
+                        if (!run_shared()) return fail();
+                        const bool enqueued = enqueue();
+                        if (impl_->failed) return true;
+                        if (!enqueued || !mollm_cuda::report_cuda(cudaDeviceSynchronize(),
+                                "demand MoE lease completion")) return fail();
+                        if (rows == 1)
+                            for (auto& lease : leases) lease.finish_use();
+                        ++impl_->moe_demand_gpu_calls;
+                        return true;
+                    }
+                    while (next.kind == ExpertUnitKind::Routed) {
+                        // A provider that cannot hand out native leases leaves
+                        // this operator to the CPU bridge.
+                        if (!std::all_of(next.leases.begin(), next.leases.end(), valid_lease))
+                            return false;
+                        if (!run_shared()) return fail();
+                        wave_unit = &next;
                         if (!enqueue() || impl_->failed) return fail();
+                        wave_unit = nullptr;
                         if (!mollm_cuda::report_cuda(cudaEventRecord(impl_->moe_demand_batch_done,
                                 execution_stream), "demand MoE batch completion")) return fail();
                         // The worker can finish the next read while the GPU reads this batch.
                         // Keep its leases and descriptor staging until the event completes.
                         ++impl_->moe_demand_batches;
-                        auto next = wave_queue->take(true, true);
+                        ExpertUnit following = fetch();
                         if (!mollm_cuda::report_cuda(cudaEventSynchronize(impl_->moe_demand_batch_done),
                                 "demand MoE batch retirement")) return fail();
-                        completed_routes += wave.experts.size();
-                        const bool done = next.status == ExpertBatchStatus::Done;
+                        completed_routes += next.route_slot.size();
+                        const bool done = following.kind == ExpertUnitKind::Done;
                         if (done != (completed_routes == total_routes) || (!done &&
-                            (next.status != ExpertBatchStatus::Ready ||
-                             !std::all_of(next.leases.begin(), next.leases.end(), valid_lease)))) return fail();
-                        // The queue delivers each ID once and the event covers all its GPU reads.
-                        for (auto& lease : wave.leases) lease.finish_use();
+                            (following.kind != ExpertUnitKind::Routed ||
+                             !std::all_of(following.leases.begin(), following.leases.end(), valid_lease)))) return fail();
+                        // The pipeline delivers each ID once and the event covers all its GPU reads.
+                        stream->retire(next);
                         if (done) break;
-                        wave = std::move(next);
+                        next = std::move(following);
                     }
                     ++impl_->moe_demand_gpu_calls;
                     return true;
