@@ -107,6 +107,7 @@ bool valid_header(const MappedFile::Header& header, size_t file_size) {
                                      MappedFile::FLAG_FP8_BLOCK32 |
                                      MappedFile::FLAG_FP16_BF16_BITS |
                                      MappedFile::FLAG_EXPERT_INTERLEAVED |
+                                     MappedFile::FLAG_MXFP4_COMPACT_SCALES |
                                      MappedFile::FLAG_NVFP4_Q8_PAIR;
     if ((header.flags & ~known_flags) != 0 ||
         header.ndim == 0 || header.ndim > 4 ||
@@ -114,6 +115,10 @@ bool valid_header(const MappedFile::Header& header, size_t file_size) {
             static_cast<uint32_t>(Precision::GGUF_IQ4_XS)) {
         return false;
     }
+    if ((header.flags & MappedFile::FLAG_MXFP4_COMPACT_SCALES) &&
+        (header.precision != static_cast<uint32_t>(Precision::MXFP4) ||
+         !(header.flags & MappedFile::FLAG_EXPERT_INTERLEAVED)))
+        return false;
     for (uint32_t dim = 0; dim < header.ndim; ++dim) {
         if (header.shape[dim] == 0)
             return false;

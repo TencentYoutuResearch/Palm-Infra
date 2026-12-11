@@ -40,7 +40,8 @@ def _add_engine_boundary_weights(graphs: tuple[GraphBuilder, ...],
 
 def _add_layer_moe_weights(
         graph: GraphBuilder, cfg: dict, streamed: dict,
-        index: SafeTensorIndex, layer: int, *, fp8_block: int = 128) -> tuple[int, ...]:
+        index: SafeTensorIndex, layer: int, *, fp8_block: int = 128,
+        compact_scales: bool = False) -> tuple[int, ...]:
     hidden = int(cfg["hidden_size"])
     experts = int(cfg["n_routed_experts"])
     intermediate = int(cfg["moe_intermediate_size"])
@@ -60,12 +61,12 @@ def _add_layer_moe_weights(
         (f"layers.{layer}.ffn.experts.{expert}.{projection}.weight"
          for expert in range(experts)
          for projection in ("w1", "w3")),
-        interleave_expert_count=experts)
+        interleave_expert_count=experts, compact_scales=compact_scales)
     streamed[down_ref] = aggregate_mxfp4_experts(
         index,
         (f"layers.{layer}.ffn.experts.{expert}.w2.weight"
          for expert in range(experts)),
-        interleave_expert_count=experts)
+        interleave_expert_count=experts, compact_scales=compact_scales)
     streamed[shared_gate_ref] = dense_streamed_weight(
         index, f"layers.{layer}.ffn.shared_experts.w1.weight", fp8_block=fp8_block)
     streamed[shared_up_ref] = dense_streamed_weight(
@@ -285,10 +286,11 @@ def _fp32_graph_weight(
 
 def _add_moe_branch(
         graph: GraphBuilder, streamed: dict, index: SafeTensorIndex,
-        cfg: dict, layer: int, hidden: int, token_ids: int, *, fp8_block: int = 128) -> int:
+        cfg: dict, layer: int, hidden: int, token_ids: int, *, fp8_block: int = 128,
+        compact_scales: bool = False) -> int:
     (router, gate_up, down, shared_gate, shared_up, shared_down,
      router_bias, hash_table) = _add_layer_moe_weights(
-        graph, cfg, streamed, index, layer, fp8_block=fp8_block)
+        graph, cfg, streamed, index, layer, fp8_block=fp8_block, compact_scales=compact_scales)
     return graph.moe(
         hidden, router, gate_up, down,
         shared_gate, shared_up, shared_down,

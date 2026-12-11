@@ -92,6 +92,7 @@ struct Tensor {
     // Raw E8M0 block scales for FP8_E4M3 and MXFP4. E8M0 is a power-of-two
     // scale encoding, so preserving it avoids expanding the 284B checkpoint.
     const uint8_t* e8m0_scales = nullptr;
+    const uint32_t* mxfp4_compact_scales = nullptr;
     const uint8_t* nvfp4_scales = nullptr;
     const float* nvfp4_row_scales = nullptr;
     // Optional four-row/block-interleaved NVFP4 values for CPU kernels. For

@@ -249,7 +249,8 @@ void CPUBackend::dispatch(const GraphNode& node,
                     *const_cast<Tensor*>(inputs[3]), candidate_mode ? const_cast<Tensor*>(inputs[4]) : nullptr,
                     *output, position, count, ratio, graph_params::get_i32(params, 5, 0),
                     graph_params::get_i32(params, 6, 0), candidate_mode,
-                    graph_params::get_i32(params, 7, 0), graph_params::get_i32(params, 8, 0), rope)) reject();
+                    graph_params::get_i32(params, 7, 0), graph_params::get_i32(params, 8, 0),
+                    rope, thread_pool)) reject();
         }
         break;
     }

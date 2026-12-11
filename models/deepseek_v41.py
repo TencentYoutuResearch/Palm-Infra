@@ -19,10 +19,10 @@ class V41TextCheckpoint:
             raise ValueError("expected 32×32 dense FP8 scale tiles")
         self.fp8_block_size = block[0]
 
-    def routed_layer(self, layer: int):
+    def routed_layer(self, layer: int, *, compact_scales: bool = False):
         """Return the entire layer's expert streams for the interleaved package."""
         count = self.config["n_routed_experts"]
-        return self._routed_weights(layer, range(count), interleave=count)
+        return self._routed_weights(layer, range(count), interleave=count, compact_scales=compact_scales)
 
     def routed_expert(self, layer: int, expert: int):
         """Return native gate/up and down weight streams in execution order."""
@@ -30,17 +30,19 @@ class V41TextCheckpoint:
             raise ValueError("expert ID out of range")
         return self._routed_weights(layer, range(expert, expert + 1), interleave=0)
 
-    def _routed_weights(self, layer: int, experts: range, *, interleave: int):
+    def _routed_weights(self, layer: int, experts: range, *, interleave: int, compact_scales: bool = False):
         if not 0 <= layer < self.config["num_hidden_layers"]:
             raise ValueError("expert layer out of range")
         prefix = f"layers.{layer}.ffn.experts"
+        if compact_scales and (self.config["hidden_size"], self.config["moe_intermediate_size"]) != (5120, 2304):
+            raise ValueError("compact scales require the V4.1 5120 × 2304 routed expert shape")
         gate_up = aggregate_mxfp4_experts(
             self.index,
             (f"{prefix}.{expert}.{name}.weight" for expert in experts for name in ("w1", "w3")),
-            interleave_expert_count=interleave)
+            interleave_expert_count=interleave, compact_scales=compact_scales)
         down = aggregate_mxfp4_experts(
             self.index, (f"{prefix}.{expert}.w2.weight" for expert in experts),
-            interleave_expert_count=interleave)
+            interleave_expert_count=interleave, compact_scales=compact_scales)
         hidden = self.config["hidden_size"]
         intermediate = self.config["moe_intermediate_size"]
         count = len(experts)
@@ -166,7 +168,7 @@ def append_engram(graph, streamed, checkpoint: V41TextCheckpoint, metadata,
 
 
 def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ctx: int,
-                     dspark_target_layers=()):
+                     dspark_target_layers=(), *, compact_scales=False):
     from deepseek_v4 import _add_hc_branch, _add_moe_branch, _fp32_graph_weight, _ref
     from safetensors_stream import fp32_streamed_weight
     from transpile import DimExpr, GraphBuilder, Precision
@@ -285,7 +287,8 @@ def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ct
                 x = g.rms_norm(x, norm, eps)
                 if branch == "attn":
                     return attention(layer, x)
-                return _add_moe_branch(g, streamed, checkpoint.index, cfg, layer, x, tokens, fp8_block=32)
+                return _add_moe_branch(g, streamed, checkpoint.index, cfg, layer, x, tokens, fp8_block=32,
+                                       compact_scales=compact_scales)
             state, prior_mix = _add_hc_branch(
                 g, streamed, checkpoint.index, cfg, layer, branch, state, compute,
                 carry_pre_mix=True, previous=prior_mix)
@@ -298,7 +301,7 @@ def build_text_graph(checkpoint: V41TextCheckpoint, metadata, seq_len: int, n_ct
 
 
 def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024,
-                 dspark_target_state=False):
+                 dspark_target_state=False, compact_scales=False):
     import tempfile
     from deepseek_v4 import _add_engine_boundary_weights, _ref
     from safetensors_stream import fp32_streamed_weight
@@ -308,10 +311,14 @@ def convert_text(model_dir, output, *, prefill_seq_len=32, n_ctx=1024,
         raise ValueError("invalid text model context or prefill sequence length")
     checkpoint = V41TextCheckpoint(model_dir)
     cfg = checkpoint.config
+    if compact_scales and (cfg["hidden_size"], cfg["moe_intermediate_size"]) != (5120, 2304):
+        raise ValueError("compact scales require V4.1 5120 × 2304 routed experts")
     metadata = build_engram_metadata(checkpoint)
     target_layers = cfg["dspark_target_layer_ids"] if dspark_target_state else ()
-    prefill, streamed = build_text_graph(checkpoint, metadata, prefill_seq_len, n_ctx, target_layers)
-    decode, decoded = build_text_graph(checkpoint, metadata, 1, n_ctx, target_layers)
+    prefill, streamed = build_text_graph(checkpoint, metadata, prefill_seq_len, n_ctx, target_layers,
+                                        compact_scales=compact_scales)
+    decode, decoded = build_text_graph(checkpoint, metadata, 1, n_ctx, target_layers,
+                                        compact_scales=compact_scales)
     streamed.update(decoded)
     _add_engine_boundary_weights((prefill, decode), streamed, checkpoint.index, cfg)
     # Store both BF16 boundary weights bit for bit. The head still accumulates in FP32.
@@ -359,8 +366,10 @@ if __name__ == "__main__":
     parser.add_argument("--n-ctx", type=int, default=1024)
     parser.add_argument("--dspark-target-state", action="store_true",
                         help="export the target hidden inputs required by the official DSpark drafter")
+    parser.add_argument("--compact-expert-scales", action="store_true",
+                        help="include experimental lossless MXFP4 scale masks for routed experts")
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
     convert_text(args.model_dir, args.output, prefill_seq_len=args.prefill_seq_len, n_ctx=args.n_ctx,
-                 dspark_target_state=args.dspark_target_state)
+                 dspark_target_state=args.dspark_target_state, compact_scales=args.compact_expert_scales)

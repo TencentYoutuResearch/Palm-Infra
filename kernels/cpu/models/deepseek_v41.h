@@ -5,6 +5,7 @@
 #include <vector>
 
 struct Tensor;
+class ThreadPool;
 struct Dsv4RopeConfig;
 
 namespace mollm {
@@ -65,7 +66,8 @@ bool v41_compress_kv(const Tensor& projected, const Tensor& gates, const Tensor&
 bool v41_index(const Tensor& query, const Tensor& weights, const Tensor* new_keys,
                Tensor& key_cache, Tensor* candidates, Tensor& output,
                int position, int tokens, int ratio, int heads, int width,
-               int candidate_mode, int block_size, int keep_blocks, const Dsv4RopeConfig& rope);
+               int candidate_mode, int block_size, int keep_blocks, const Dsv4RopeConfig& rope,
+               ThreadPool* thread_pool = nullptr);
 
 struct V41AttentionSources {
     int kv = -1;

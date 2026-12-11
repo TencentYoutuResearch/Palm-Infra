@@ -186,6 +186,48 @@ bool check_v41_compact() {
             return false;
         }
     }
+
+    // Prefill reads the package scales directly. Test full groups, both
+    // kinds of short tail, and a nonzero output offset inside each launch.
+    constexpr int prefill_rows = mxfp4_v41_expert_rows_capacity;
+    Managed<float> prefill_input(prefill_rows * hidden), expected(prefill_rows * hidden);
+    Managed<float> prefill_output(prefill_rows * hidden + 1);
+    Managed<uint8_t> prefill_scratch(mxfp4_v41_expert_rows_scratch(prefill_rows));
+    float weights[prefill_rows];
+    auto raw_expert = jobs.experts[0];
+    raw_expert.gate_up.compact_scales = raw_expert.down.compact_scales = nullptr;
+    for (int token = 0; token < prefill_rows; ++token) {
+        weights[token] = token % 4 ? .05f * token : 0.f;
+        auto* x = prefill_input.data + token * hidden;
+        for (int i = 0; i < hidden; ++i)
+            x[i] = float((i * (5 + 2 * token) + token * 107) % 1021 - 510) / 1024.f;
+    }
+    for (int base = 0; base < prefill_rows; base += Mxfp4Jobs::capacity) {
+        const int count = std::min(Mxfp4Jobs::capacity, prefill_rows - base);
+        Mxfp4Jobs independent{};
+        for (int i = 0; i < count; ++i) {
+            independent.experts[i] = raw_expert;
+            independent.experts[i].down_input_weight = weights[base + i];
+        }
+        check_cuda(launch_mxfp4_ffn(independent, count, prefill_input.data + base * hidden,
+            hidden, intermediate, 10.f, prefill_scratch.data, expected.data + base * hidden,
+            stream, true, scale));
+    }
+    check_cuda(cudaStreamSynchronize(stream));
+    for (int width : {1, 2, 3, 5, 6, 7, prefill_rows}) {
+        const size_t end = size_t(width) * hidden;
+        for (const auto* expert : {&raw_expert, &jobs.experts[0]}) {
+            prefill_output.data[end] = -9271;
+            check_cuda(launch_mxfp4_v41_expert_rows(*expert, width, weights, prefill_input.data,
+                10.f, prefill_scratch.data, prefill_output.data, stream));
+            check_cuda(cudaStreamSynchronize(stream));
+            if (std::memcmp(expected.data, prefill_output.data, end * sizeof(float)) != 0 ||
+                prefill_output.data[end] != -9271) {
+                std::fprintf(stderr, "V4.1 grouped prefill differs at width %d\n", width);
+                return false;
+            }
+        }
+    }
     return true;
 }
 

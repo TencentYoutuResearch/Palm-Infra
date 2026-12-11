@@ -23,6 +23,7 @@ from transpile import (
     WEIGHT_FLAG_FP8_BLOCK32,
     WEIGHT_FLAG_FP16_BF16_BITS,
     WEIGHT_FLAG_NVFP4_Q8_PAIR,
+    WEIGHT_FLAG_MXFP4_COMPACT_SCALES,
     WeightByteRange,
 )
 
@@ -772,7 +773,8 @@ def integer_streamed_weight(index: SafeTensorIndex,
 
 def aggregate_mxfp4_experts(index: SafeTensorIndex,
                             names: Iterable[str], *,
-                            interleave_expert_count: int = 0) -> StreamedWeight:
+                            interleave_expert_count: int = 0,
+                            compact_scales: bool = False) -> StreamedWeight:
     """Concatenate per-expert MXFP4 matrices in expert-major row order."""
     tensors = [index.tensor(name) for name in names]
     if not tensors:
@@ -795,11 +797,36 @@ def aggregate_mxfp4_experts(index: SafeTensorIndex,
         if scale.dtype != "F8_E8M0" or scale.shape != expected_scale:
             raise ValueError(
                 f"inconsistent MXFP4 expert scale: {scale.name}")
+    scale_ranges = [scale.source for scale in scales]
+    if compact_scales:
+        if interleave_expert_count <= 0 or len(scales) % interleave_expert_count:
+            raise ValueError("packed MXFP4 scales require complete interleaved experts")
+        groups = expected_scale[1]
+        words = (groups + 31) // 32
+
+        def encode(chunk: bytes) -> bytes:
+            values = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, groups)
+            out = np.zeros((len(values), 1 + words), dtype="<u4")
+            out[:, 0] = np.any((values != 120) & (values != 121), axis=1)
+            bits = np.packbits(values == 121, axis=1, bitorder="little")
+            out.view(np.uint8)[:, 4:4 + bits.shape[1]] = bits
+            return out.tobytes()
+
+        matrices = len(scales) // interleave_expert_count
+        scale_ranges = []
+        for start in range(0, len(scales), matrices):
+            sources = [scale.source for scale in scales[start:start + matrices]]
+            scale_ranges.extend(sources)
+            for source in sources:
+                scale_ranges.append(WeightByteRange(
+                    source.path, source.offset, source.size, transform=encode,
+                    transform_alignment=groups, output_size=rows * (1 + words) * 4))
     return StreamedWeight(
         precision=Precision.MXFP4,
         logical_shape=(len(tensors) * rows, packed_k * 2),
         data_ranges=[tensor.source for tensor in tensors],
-        scale_ranges=[scale.source for scale in scales],
+        scale_ranges=scale_ranges,
+        flags=WEIGHT_FLAG_MXFP4_COMPACT_SCALES if compact_scales else 0,
         group_size=32,
         num_groups=sum(scale.nbytes for scale in scales),
         expert_interleave_count=interleave_expert_count,

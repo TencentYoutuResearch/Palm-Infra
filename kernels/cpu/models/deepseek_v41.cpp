@@ -5,6 +5,7 @@
 #include "core/tensor.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include "storage/range_transport.h"
+#include "runtime/threading.h"
 
 #include <climits>
 #include <algorithm>
@@ -301,7 +302,8 @@ bool v41_compress_kv(const Tensor& projected, const Tensor& gates, const Tensor&
 bool v41_index(const Tensor& query, const Tensor& weights, const Tensor* new_keys,
                Tensor& key_cache, Tensor* candidates, Tensor& output,
                int position, int tokens, int ratio, int heads, int width,
-               int candidate_mode, int block_size, int keep_blocks, const Dsv4RopeConfig& rope) {
+               int candidate_mode, int block_size, int keep_blocks, const Dsv4RopeConfig& rope,
+               ThreadPool* thread_pool) {
     constexpr Precision fp = Precision::FP32;
     if (position < 0 || tokens <= 0 || tokens > INT32_MAX - position ||
         (ratio != 1 && ratio != 2) || heads <= 0 || width <= 0 || width % 32 ||
@@ -317,42 +319,53 @@ bool v41_index(const Tensor& query, const Tensor& weights, const Tensor* new_key
              !attention_matrix(*candidates, Precision::RAW_U8, candidates->shape[0], tokens))))
         return false;
     std::fill_n(output.ptr<int32_t>(), output.nelements(), -1);
-    std::vector<float> rotated(size_t(heads) * width), scores(total);
-    for (int t = 0; t < tokens; ++t) {
-        const int current = position + t, available = (current + 1) / ratio;
-        if (new_keys && (current + 1) % ratio == 0) {
-            auto* dst = key_cache.ptr<float>() + size_t(available - 1) * width;
+    if (new_keys) {
+        // Publish all completed keys first. Each query below still scores only
+        // the prefix ending at its own position.
+        for (int t = ratio - 1 - position % ratio; t < tokens; t += ratio) {
+            const int current = position + t;
+            auto* dst = key_cache.ptr<float>() + size_t((current + 1) / ratio - 1) * width;
             std::copy_n(new_keys->ptr<float>() + size_t(t) * width, width, dst);
             dsv4_apply_rope(dst, width, current + 1 - ratio, rope);
             mollm_round_to_bf16(dst, width);
             dsv4_fp4_simulate_inplace(dst, width);
             mollm_round_to_bf16(dst, width);
         }
-        uint8_t* mask = candidate_mode ? candidates->ptr<uint8_t>() + size_t(t) * candidates->shape[0] : nullptr;
-        if (!available) {
-            if (candidate_mode == 1) std::fill_n(mask, candidates->shape[0], 0);
-            continue;
-        }
-        std::copy_n(query.ptr<float>() + size_t(t) * rotated.size(), rotated.size(), rotated.data());
-        for (int head = 0; head < heads; ++head) {
-            auto* q = rotated.data() + size_t(head) * width;
-            mollm_round_to_bf16(q, width);
-            dsv4_apply_rope(q, width, current, rope);
-            mollm_round_to_bf16(q, width);
-            dsv4_fp4_simulate_inplace(q, width);
-            mollm_round_to_bf16(q, width);
-        }
-        v41_index_scores(rotated.data(), key_cache.ptr<float>(), weights.ptr<float>() + size_t(t) * heads,
-                         heads, width, available, scores.data());
-        if (candidate_mode == 1) {
-            auto selected = v41_candidate_mask(scores.data(), total, available, block_size, keep_blocks);
-            std::copy(selected.begin(), selected.end(), mask);
-            std::fill(mask + total, mask + candidates->shape[0], 0);
-        }
-        auto indices = v41_select_index_positions(scores.data(), available, output.shape[0],
-                                                   candidate_mode == -1 ? mask : nullptr, 0);
-        std::copy(indices.begin(), indices.end(), output.ptr<int32_t>() + size_t(t) * output.shape[0]);
     }
+    const auto score_rows = [&](int begin, int end) {
+        std::vector<float> rotated(size_t(heads) * width), scores(total);
+        for (int t = begin; t < end; ++t) {
+            const int current = position + t, available = (current + 1) / ratio;
+            uint8_t* mask = candidate_mode ? candidates->ptr<uint8_t>() + size_t(t) * candidates->shape[0] : nullptr;
+            if (!available) {
+                if (candidate_mode == 1) std::fill_n(mask, candidates->shape[0], 0);
+                continue;
+            }
+            std::copy_n(query.ptr<float>() + size_t(t) * rotated.size(), rotated.size(), rotated.data());
+            for (int head = 0; head < heads; ++head) {
+                auto* q = rotated.data() + size_t(head) * width;
+                mollm_round_to_bf16(q, width);
+                dsv4_apply_rope(q, width, current, rope);
+                mollm_round_to_bf16(q, width);
+                dsv4_fp4_simulate_inplace(q, width);
+                mollm_round_to_bf16(q, width);
+            }
+            v41_index_scores(rotated.data(), key_cache.ptr<float>(), weights.ptr<float>() + size_t(t) * heads,
+                             heads, width, available, scores.data());
+            if (candidate_mode == 1) {
+                auto selected = v41_candidate_mask(scores.data(), total, available, block_size, keep_blocks);
+                std::copy(selected.begin(), selected.end(), mask);
+                std::fill(mask + total, mask + candidates->shape[0], 0);
+            }
+            auto indices = v41_select_index_positions(scores.data(), available, output.shape[0],
+                                                      candidate_mode == -1 ? mask : nullptr, 0);
+            std::copy(indices.begin(), indices.end(), output.ptr<int32_t>() + size_t(t) * output.shape[0]);
+        }
+    };
+    if (thread_pool && thread_pool->num_threads() > 1 && tokens >= 16)
+        thread_pool->parallel_for(0, tokens, 4, [&](int, int begin, int end) { score_rows(begin, end); });
+    else
+        score_rows(0, tokens);
     return true;
 }
 

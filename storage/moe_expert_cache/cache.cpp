@@ -324,6 +324,14 @@ bool MoeExpertCache::add_source(const MoeExpertTensorSpec& spec) {
                      spec.weight_ref.c_str());
         return false;
     }
+    if (spec.flags & MappedFile::FLAG_MXFP4_COMPACT_SCALES) {
+        const uint64_t groups = spec.cols / 32;
+        if (spec.precision != Precision::MXFP4 || spec.group_size != 32 ||
+            !((spec.rows == 4608 && spec.cols == 5120) || (spec.rows == 5120 && spec.cols == 2304)) ||
+            spec.groups_per_row != groups || spec.data_bytes != uint64_t(spec.rows) * spec.cols / 2 ||
+            spec.scales_bytes != spec.rows * (groups + 4 * (1 + (groups + 31) / 32)))
+            return false;
+    }
     bool has_embedded_scales = false;
     const size_t gguf_bytes = gguf_k_block_bytes(spec.precision);
     if (gguf_bytes) {
@@ -1392,6 +1400,11 @@ Tensor MoeExpertCache::make_tensor(const MoeExpertTensorSource& source,
         if (t.is_q4_g128_packed) t.q4_g128_data = t.data;
     } else if (s.precision == Precision::MXFP4) {
         t.e8m0_scales = scales;
+        if (s.flags & MappedFile::FLAG_MXFP4_COMPACT_SCALES) {
+            const auto* compact = scales + size_t(s.rows) * s.groups_per_row;
+            if ((reinterpret_cast<uintptr_t>(compact) & 3u) == 0)
+                t.mxfp4_compact_scales = reinterpret_cast<const uint32_t*>(compact);
+        }
         t.group_size = s.group_size;
         t.groups_per_row = s.groups_per_row;
         t.num_groups = static_cast<uint32_t>(s.rows) * s.groups_per_row;

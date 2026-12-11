@@ -30,10 +30,17 @@ struct alignas(4) CodeActivationBlock {
     float scale;
 };
 
+struct Mxfp4ExpertRows {
+    Mxfp4Matrix gate_up, down;
+    float weights[mxfp4_v41_expert_rows_capacity];
+};
+
+struct CompactExpertRows : Mxfp4ExpertRows {};
+
 template<typename Jobs>
 __device__ __forceinline__ float down_input_weight(const Jobs& jobs, int slot) {
-    if constexpr (std::is_same_v<Jobs, Mxfp4V41Batch>) return jobs.weights[slot];
-    else return jobs.experts[slot].down_input_weight;
+    if constexpr (std::is_same_v<Jobs, Mxfp4Jobs>) return jobs.experts[slot].down_input_weight;
+    else return jobs.weights[slot];
 }
 
 template <bool Down, typename Block, typename Jobs = Mxfp4Jobs>
@@ -254,8 +261,8 @@ __global__ void project(Mxfp4Jobs jobs, const Block* input, int k, int rows, flo
     if (!lane) output[size_t(job) * rows + row] = detail::round_bf16(sum);
 }
 
-// Grouped verification can keep more weight groups in flight while reusing
-// each load across routes.
+// Share each weight tile across several routes, preserving the reduction
+// order of each row.
 template <bool Down, int count = 1, typename Jobs = Mxfp4Jobs>
 __global__ __launch_bounds__(count > 1 || Down ? 512 : 1024)
 void project_compact_v41(Jobs jobs, const ExactActivationBlock* input, float* output, int group_offset = 0) {
@@ -278,6 +285,11 @@ void project_compact_v41(Jobs jobs, const ExactActivationBlock* input, float* ou
             slots[token] = entry.slots[token];
             input_rows[token] = Down ? slots[token] : slots[token] / jobs.top_k;
         }
+    } else if constexpr (std::is_base_of_v<Mxfp4ExpertRows, Jobs>) {
+        matrix = Down ? jobs.down : jobs.gate_up;
+#pragma unroll
+        for (int token = 0; token < count; ++token)
+            slots[token] = input_rows[token] = group_offset + job * count + token;
     } else {
         matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
     }
@@ -294,9 +306,10 @@ void project_compact_v41(Jobs jobs, const ExactActivationBlock* input, float* ou
 
     const auto* codes = reinterpret_cast<const uint4*>(matrix.codes) + size_t(row) * groups;
     const auto* scales = matrix.scales + size_t(row) * groups;
-    const auto* compact = matrix.compact_scales + size_t(row) * (1 + steps);
-    const bool use_raw = compact[0];
-    constexpr int read_depth = std::is_same_v<Jobs, Mxfp4V41Batch> ? 4 : 2;
+    constexpr bool raw_only = std::is_same_v<Jobs, Mxfp4ExpertRows>;
+    const auto* compact = raw_only ? nullptr : matrix.compact_scales + size_t(row) * (1 + steps);
+    const bool use_raw = raw_only || compact[0];
+    constexpr int read_depth = std::is_same_v<Jobs, Mxfp4Jobs> ? 2 : 4;
     uint4 prefetched[read_depth];
     unsigned prefetched_scale[read_depth];
     auto load = [&](int index, int slot) {
@@ -569,15 +582,15 @@ size_t mxfp4_v41_batch_scratch(int tokens, int top_k) {
            routes * 4608 * sizeof(float);
 }
 
-template <int width>
+template <int width, typename Jobs = Mxfp4V41Batch>
 static bool can_stage_v41_group() {
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) return false;
-    struct TripleSupport { int device = -1; bool supported = false; };
-    static thread_local TripleSupport cached;
+    struct GroupSupport { int device = -1; bool supported = false; };
+    static thread_local GroupSupport cached;
     if (cached.device != device) {
         constexpr int shared = width * 160 * sizeof(ExactActivationBlock);
-        const auto status = cudaFuncSetAttribute(project_compact_v41<false, width, Mxfp4V41Batch>,
+        const auto status = cudaFuncSetAttribute(project_compact_v41<false, width, Jobs>,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
         cached = {device, status == cudaSuccess};
         if (status != cudaSuccess) cudaGetLastError();
@@ -649,14 +662,14 @@ bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41
     return batch.counts[1] || batch.counts[2] || batch.counts[3] || batch.counts[4];
 }
 
-template <bool down, int count>
-static void project_v41_group(const Mxfp4V41Batch& batch, int offset,
+template <bool down, int count, typename Jobs>
+static void project_v41_group(const Jobs& batch, int groups, int offset,
                               const ExactActivationBlock* activation, float* output, cudaStream_t stream) {
     constexpr int rows = down ? 5120 : 4608;
     constexpr int threads = count > 1 || down ? 512 : 1024;
     constexpr int shared = (down ? 72 : 160) * sizeof(ExactActivationBlock) * count;
-    if (batch.counts[count - 1])
-        project_compact_v41<down, count><<<dim3(rows / (threads / 32), batch.counts[count - 1]), threads,
+    if (groups)
+        project_compact_v41<down, count><<<dim3(rows / (threads / 32), groups), threads,
                                              shared, stream>>>(batch, activation, output, offset);
 }
 
@@ -682,19 +695,73 @@ cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* inpu
     auto* gate_up = reinterpret_cast<float*>(activation + size_t(routes) * (intermediate / 32));
     quantize_input<false, ExactActivationBlock><<<dim3(hidden / 128, batch.tokens), 128, 0, stream>>>(
         batch, input, hidden, limit, x);
-    project_v41_group<false, 1>(batch, group_offsets[0], x, gate_up, stream);
-    project_v41_group<false, 2>(batch, group_offsets[1], x, gate_up, stream);
-    project_v41_group<false, 3>(batch, group_offsets[2], x, gate_up, stream);
-    project_v41_group<false, 4>(batch, group_offsets[3], x, gate_up, stream);
-    project_v41_group<false, 5>(batch, group_offsets[4], x, gate_up, stream);
+    project_v41_group<false, 1>(batch, batch.counts[0], group_offsets[0], x, gate_up, stream);
+    project_v41_group<false, 2>(batch, batch.counts[1], group_offsets[1], x, gate_up, stream);
+    project_v41_group<false, 3>(batch, batch.counts[2], group_offsets[2], x, gate_up, stream);
+    project_v41_group<false, 4>(batch, batch.counts[3], group_offsets[3], x, gate_up, stream);
+    project_v41_group<false, 5>(batch, batch.counts[4], group_offsets[4], x, gate_up, stream);
     quantize_input<true, ExactActivationBlock><<<dim3(intermediate / 128, routes), 128, 0, stream>>>(
         batch, gate_up, intermediate, limit, activation);
-    project_v41_group<true, 1>(batch, group_offsets[0], activation, output, stream);
-    project_v41_group<true, 2>(batch, group_offsets[1], activation, output, stream);
-    project_v41_group<true, 3>(batch, group_offsets[2], activation, output, stream);
-    project_v41_group<true, 4>(batch, group_offsets[3], activation, output, stream);
-    project_v41_group<true, 5>(batch, group_offsets[4], activation, output, stream);
+    project_v41_group<true, 1>(batch, batch.counts[0], group_offsets[0], activation, output, stream);
+    project_v41_group<true, 2>(batch, batch.counts[1], group_offsets[1], activation, output, stream);
+    project_v41_group<true, 3>(batch, batch.counts[2], group_offsets[2], activation, output, stream);
+    project_v41_group<true, 4>(batch, batch.counts[3], group_offsets[3], activation, output, stream);
+    project_v41_group<true, 5>(batch, batch.counts[4], group_offsets[4], activation, output, stream);
     return cudaGetLastError();
+}
+
+size_t mxfp4_v41_expert_rows_scratch(int rows) {
+    if (rows < 1 || rows > mxfp4_v41_expert_rows_capacity) return 0;
+    return size_t(rows) * ((160 + 72) * sizeof(ExactActivationBlock) + 4608 * sizeof(float));
+}
+
+template <bool down, typename Jobs>
+static void project_v41_expert_rows(const Jobs& expert, int rows, bool wide, bool triple,
+                                    const ExactActivationBlock* activation, float* output,
+                                    cudaStream_t stream) {
+    const int full = wide ? rows / 4 : 0;
+    project_v41_group<down, 4>(expert, full, 0, activation, output, stream);
+    int offset = full * 4;
+    if (triple) {
+        project_v41_group<down, 3>(expert, 1, offset, activation, output, stream);
+        return;
+    }
+    const int pairs = (rows - offset) / 2;
+    project_v41_group<down, 2>(expert, pairs, offset, activation, output, stream);
+    offset += pairs * 2;
+    project_v41_group<down, 1>(expert, rows - offset, offset, activation, output, stream);
+}
+
+template<typename Jobs>
+static cudaError_t launch_expert_rows(const Mxfp4Expert& expert, int rows, const float* weights,
+                                        const float* input, float limit, void* scratch, float* output,
+                                        cudaStream_t stream) {
+    if (!mxfp4_v41_expert_rows_scratch(rows) || !weights || !input || !scratch || !output)
+        return cudaErrorInvalidValue;
+    Jobs jobs{};
+    jobs.gate_up = expert.gate_up;
+    jobs.down = expert.down;
+    std::copy_n(weights, rows, jobs.weights);
+    const bool wide = rows >= 3 && can_stage_v41_group<4, Jobs>();
+    const bool triple = wide && rows % 4 == 3 && can_stage_v41_group<3, Jobs>();
+    auto* x = static_cast<ExactActivationBlock*>(scratch);
+    auto* activation = x + size_t(rows) * 160;
+    auto* gate_up = reinterpret_cast<float*>(activation + size_t(rows) * 72);
+    quantize_input<false, ExactActivationBlock><<<dim3(5120 / 128, rows), 128, 0, stream>>>(
+        jobs, input, 5120, limit, x);
+    project_v41_expert_rows<false>(jobs, rows, wide, triple, x, gate_up, stream);
+    quantize_input<true, ExactActivationBlock><<<dim3(2304 / 128, rows), 128, 0, stream>>>(
+        jobs, gate_up, 2304, limit, activation);
+    project_v41_expert_rows<true>(jobs, rows, wide, triple, activation, output, stream);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_mxfp4_v41_expert_rows(const Mxfp4Expert& expert, int rows, const float* weights,
+                                        const float* input, float limit, void* scratch, float* output,
+                                        cudaStream_t stream) {
+    if (expert.gate_up.compact_scales && expert.down.compact_scales)
+        return launch_expert_rows<CompactExpertRows>(expert, rows, weights, input, limit, scratch, output, stream);
+    return launch_expert_rows<Mxfp4ExpertRows>(expert, rows, weights, input, limit, scratch, output, stream);
 }
 
 bool mxfp4_tensor_core_enabled() {

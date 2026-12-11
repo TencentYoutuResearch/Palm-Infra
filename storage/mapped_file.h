@@ -64,6 +64,8 @@ public:
     // compared with its reference element for element.
     static constexpr uint32_t FLAG_FP16_BF16_BITS = 1u << 7;
 
+    static constexpr uint32_t FLAG_MXFP4_COMPACT_SCALES = 1u << 8;
+
     struct Header {
         uint32_t magic;
         uint32_t flags;

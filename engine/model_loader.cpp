@@ -1028,7 +1028,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     if (weight_header.precision !=
                             static_cast<uint32_t>(Precision::MXFP4) ||
                         experts <= 0 || rows % experts != 0 ||
-                        cols % 32 != 0 ||
+                        cols == 0 || cols % 32 != 0 ||
                         rows > std::numeric_limits<uint64_t>::max() / cols) {
                         fprintf(stderr,
                                 "Engine: unsupported expert-interleaved "
@@ -1038,8 +1038,13 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     const uint64_t elements = rows * cols;
                     const uint64_t data_bytes = elements / 2;
                     const uint64_t scale_bytes = elements / 32;
+                    const bool compact = weight_header.flags & MappedFile::FLAG_MXFP4_COMPACT_SCALES;
+                    if (compact && !((rows / experts == 4608 && cols == 5120) ||
+                                     (rows / experts == 5120 && cols == 2304)))
+                        return false;
+                    const uint64_t compact_bytes = compact ? 4 * rows * (1 + ((cols / 32 + 31) / 32)) : 0;
                     if (data_bytes > SIZE_MAX || scale_bytes > SIZE_MAX ||
-                        data_bytes + scale_bytes != weight_header.data_size) {
+                        data_bytes + scale_bytes + compact_bytes != weight_header.data_size) {
                         fprintf(stderr,
                                 "Engine: invalid expert-interleaved payload "
                                 "for %s\n", wref.c_str());
@@ -1056,7 +1061,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                         const size_t expert_scales =
                             static_cast<size_t>(scale_bytes / experts);
                         const size_t expert_stride =
-                            expert_data + expert_scales;
+                            expert_data + expert_scales + compact_bytes / experts;
                         const uint8_t* source =
                             blob + weight_header.data_offset;
                         uint8_t* data_out = storage.data();
@@ -1076,7 +1081,7 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     data = storage.data();
                     scales = storage.data() + data_bytes;
                     weight_header.flags &=
-                        ~MappedFile::FLAG_EXPERT_INTERLEAVED;
+                        ~(MappedFile::FLAG_EXPERT_INTERLEAVED | MappedFile::FLAG_MXFP4_COMPACT_SCALES);
                     weight_header.data_size = data_bytes;
                     weight_header.scales_size = scale_bytes;
                 }

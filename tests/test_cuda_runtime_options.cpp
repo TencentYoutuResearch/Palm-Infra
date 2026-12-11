@@ -19,6 +19,7 @@ void expect(bool condition, const char* what) {
 const char* const names[] = {
     "MOLLM_CUDA_DISABLE_QUALIFIED_VERIFICATION", "MOLLM_CUDA_DISABLE_DECODE_SEGMENTS",
     "MOLLM_CUDA_DISABLE_OFFLOAD_ATTENTION_REPLAY", "MOLLM_CUDA_DISABLE_MXFP4_FFN",
+    "MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING",
     "MOLLM_CUDA_DISABLE_GEOMETRIC_GROWTH", "MOLLM_CUDA_DISABLE_NVFP4_MOE",
     "MOLLM_CUDA_DISABLE_NVFP4_GROUPING", "MOLLM_CUDA_DISABLE_RESIDENT_ROUTES",
     "MOLLM_CUDA_DISABLE_MOE_GRAPHS", "MOLLM_CUDA_DISABLE_MOE_DEMAND_WAIT",
@@ -65,6 +66,9 @@ int main() {
     expect(with("MOLLM_CUDA_DISABLE_MOE_DEMAND_WAIT", "1").disable_moe_demand_wait, "demand wait opt-out");
     expect(!defaults.disable_mxfp4_ffn && with("MOLLM_CUDA_DISABLE_MXFP4_FFN", "1").disable_mxfp4_ffn,
            "MXFP4 routed FFN opt-out");
+    expect(!defaults.disable_mxfp4_prefill_grouping &&
+           with("MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING", "1").disable_mxfp4_prefill_grouping,
+           "MXFP4 prefill grouping opt-out");
     expect(!defaults.q4_small_batch && !defaults.nvfp4_batch_pipeline &&
            !defaults.dense_prefill_fp32_reference, "opt-ins default off");
     expect(defaults.qsa_gqa_reuse && defaults.qsa_decode_split, "QSA reuse defaults on");

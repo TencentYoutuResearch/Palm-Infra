@@ -5,6 +5,7 @@
 #include "graph/execute.h"
 #include "graph/graph.h"
 #include "kernels/cpu/matmul/matmul.h"
+#include "runtime/threading.h"
 
 #include <algorithm>
 #include <cmath>
@@ -69,6 +70,58 @@ int main() {
         CHECK(mollm::v41_select_index_positions(scores, 5, 2, mask.data(), 128) ==
                   std::vector<int32_t>({128, 129}),
               "V4.1 refined top-k stays in the retained causal candidate blocks");
+    }
+
+    {
+        constexpr int position = 3, tokens = 32, width = 32, heads = 2, top_k = 5, capacity = 40;
+        std::vector<float> queries(tokens * heads * width), keys(tokens * width), weights(tokens * heads);
+        for (size_t i = 0; i < queries.size(); ++i) queries[i] = (int(i % 17) - 8) * .0625f;
+        for (size_t i = 0; i < keys.size(); ++i) keys[i] = (int(i % 11) - 5) * .125f;
+        for (size_t i = 0; i < weights.size(); ++i) weights[i] = (int(i % 7) - 3) * .25f;
+        Dsv4RopeConfig rope;
+        rope.rope_dim = 16;
+        ThreadPool pool(4);
+        for (int ratio : {1, 2}) {
+            std::vector<float> step_cache(width * capacity, .125f), full_cache = step_cache;
+            std::vector<uint8_t> step_mask(capacity * tokens, 255), full_mask = step_mask;
+            std::vector<int32_t> step_ids(top_k * tokens), full_ids(top_k * tokens);
+            auto full_cache_view = tensor(full_cache.data(), width, capacity);
+            auto step_cache_view = tensor(step_cache.data(), width, capacity);
+            auto mask = Tensor::create(Precision::RAW_U8, MemoryType::EXTERNAL,
+                                       capacity, tokens, 1, 1, full_mask.data());
+            auto ids = Tensor::create(Precision::INT32, MemoryType::EXTERNAL,
+                                      top_k, tokens, 1, 1, full_ids.data());
+            auto new_keys = tensor(keys.data(), width, tokens);
+            auto serial_mask = Tensor::create(Precision::RAW_U8, MemoryType::EXTERNAL,
+                                              capacity, tokens, 1, 1, step_mask.data());
+            auto serial_ids = Tensor::create(Precision::INT32, MemoryType::EXTERNAL,
+                                             top_k, tokens, 1, 1, step_ids.data());
+            auto query = tensor(queries.data(), heads * width, tokens);
+            auto head_weights = tensor(weights.data(), heads, tokens);
+            CHECK(mollm::v41_index(query, head_weights, &new_keys, full_cache_view, &mask,
+                      ids, position, tokens, ratio, heads, width, 1, 2, 2, rope, &pool) &&
+                  mollm::v41_index(query, head_weights, &new_keys, step_cache_view, &serial_mask,
+                      serial_ids, position, tokens, ratio, heads, width, 1, 2, 2, rope) &&
+                  step_cache == full_cache && step_mask == full_mask && step_ids == full_ids,
+                  "V4.1 parallel indexer preserves the serial batch cache, candidates and top-k");
+            std::fill(step_cache.begin(), step_cache.end(), .125f);
+            bool step_ok = true;
+            for (int t = 0; t < tokens; ++t) {
+                auto row_key = tensor(keys.data() + t * width, width);
+                auto row_mask = Tensor::create(Precision::RAW_U8, MemoryType::EXTERNAL,
+                                               capacity, 1, 1, 1, step_mask.data() + t * capacity);
+                auto row_ids = Tensor::create(Precision::INT32, MemoryType::EXTERNAL,
+                                              top_k, 1, 1, 1, step_ids.data() + t * top_k);
+                step_ok &= mollm::v41_index(tensor(queries.data() + t * heads * width, heads * width),
+                    tensor(weights.data() + t * heads, heads), &row_key, step_cache_view, &row_mask,
+                    row_ids, position + t, 1, ratio, heads, width, 1, 2, 2, rope);
+                const int visible = (position + t + 1) / ratio;
+                step_ok &= std::equal(step_mask.data() + t * capacity,
+                    step_mask.data() + t * capacity + visible, full_mask.data() + t * capacity);
+            }
+            CHECK(step_ok && step_cache == full_cache && step_ids == full_ids,
+                  "V4.1 parallel indexer matches incremental causal keys and selections");
+        }
     }
 
     {

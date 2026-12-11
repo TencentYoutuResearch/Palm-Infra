@@ -70,4 +70,12 @@ bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41
 cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* input, float limit,
                                    void* scratch, float* output, cudaStream_t stream);
 
+inline constexpr int mxfp4_v41_expert_rows_capacity = 32;
+size_t mxfp4_v41_expert_rows_scratch(int rows);
+// One 5120 x 2304 expert with aligned codes and package-native scales.
+// Weights are host routing scalars. The tensors and scratch are GPU accessible.
+cudaError_t launch_mxfp4_v41_expert_rows(const Mxfp4Expert& expert, int rows, const float* weights,
+                                        const float* input, float limit, void* scratch, float* output,
+                                        cudaStream_t stream);
+
 }  // namespace mollm_cuda

@@ -27,6 +27,7 @@ struct RuntimeOptions {
     bool disable_decode_segments = false;        // MOLLM_CUDA_DISABLE_DECODE_SEGMENTS
     bool disable_geometric_growth = false;       // MOLLM_CUDA_DISABLE_GEOMETRIC_GROWTH
     bool disable_mxfp4_ffn = false;              // MOLLM_CUDA_DISABLE_MXFP4_FFN
+    bool disable_mxfp4_prefill_grouping = false; // MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING
     bool disable_nvfp4_moe = false;              // MOLLM_CUDA_DISABLE_NVFP4_MOE
     bool disable_nvfp4_grouping = false;         // MOLLM_CUDA_DISABLE_NVFP4_GROUPING
     bool disable_resident_routes = false;        // MOLLM_CUDA_DISABLE_RESIDENT_ROUTES
@@ -114,6 +115,7 @@ inline RuntimeOptions read_runtime_options() {
     options.disable_decode_segments = set("MOLLM_CUDA_DISABLE_DECODE_SEGMENTS");
     options.disable_geometric_growth = set("MOLLM_CUDA_DISABLE_GEOMETRIC_GROWTH");
     options.disable_mxfp4_ffn = set("MOLLM_CUDA_DISABLE_MXFP4_FFN");
+    options.disable_mxfp4_prefill_grouping = set("MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING");
     options.disable_nvfp4_moe = set("MOLLM_CUDA_DISABLE_NVFP4_MOE");
     options.disable_nvfp4_grouping = set("MOLLM_CUDA_DISABLE_NVFP4_GROUPING");
     options.disable_resident_routes = set("MOLLM_CUDA_DISABLE_RESIDENT_ROUTES");
