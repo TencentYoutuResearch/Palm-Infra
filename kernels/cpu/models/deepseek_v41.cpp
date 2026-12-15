@@ -20,6 +20,7 @@
 #include <numeric>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace mollm {
@@ -79,6 +80,8 @@ class EngramRowReader {
     static constexpr size_t kWindow = 4096;
     static constexpr size_t kSpan = 2 * kWindow;
     static constexpr size_t kDepth = 64;
+    static constexpr size_t kPrefillDepth = 256;
+    size_t depth_ = kDepth;
 
     std::mutex mutex;
     std::shared_ptr<mollm::FileRangeTransport> transport_;
@@ -92,16 +95,18 @@ class EngramRowReader {
 public:
     ~EngramRowReader() { queue_.reset(); std::free(buffers_); }
 
-    void open(const std::string& package_path, const void* package_base) {
+    void open(const std::string& package_path, const void* package_base, bool batches) {
         std::lock_guard<std::mutex> lock(mutex);
         if (queue_) return;
         package_base_ = static_cast<const uint8_t*>(package_base);
         transport_ = mollm::FileRangeTransport::open(package_path, mollm::FileReadMode::Direct);
         if (!transport_) { package_base_ = nullptr; return; }
-        queue_ = transport_->open_read_queue(kDepth);
+        if (batches) queue_ = transport_->open_read_queue(kPrefillDepth);
+        if (queue_) depth_ = kPrefillDepth;
+        else queue_ = transport_->open_read_queue(kDepth);
         if (!queue_) { transport_.reset(); package_base_ = nullptr; return; }
         void* aligned = nullptr;
-        if (posix_memalign(&aligned, kWindow, size_t(kDepth) * kSpan) != 0) {
+        if (posix_memalign(&aligned, kWindow, depth_ * kSpan) != 0) {
             queue_.reset(); transport_.reset(); package_base_ = nullptr;
             return;
         }
@@ -110,9 +115,11 @@ public:
 
     bool ready() const { return queue_ && buffers_ && !failed_; }
 
+    size_t rows_per_batch() const { return depth_ / 2; }
+
     // Decode `count` rows of `width` codes, each with its scales, into out.
     bool read(const uint8_t* codes, const uint8_t* scales, size_t width,
-              const uint32_t* rows, size_t count, float* out) {
+              const uint32_t* rows, size_t count, float* out, bool bulk = false) {
         if (!ready() || !codes || !scales || !width || width % 32 || !rows || !out) return false;
         std::lock_guard<std::mutex> lock(mutex);
         if (failed_) return false;
@@ -138,7 +145,7 @@ public:
             }
             verified_ = true;
         }
-        if (read_rows(codes, scales, width, rows, count, out)) return true;
+        if (read_rows(codes, scales, width, rows, count, out, bulk ? rows_per_batch() : kDepth / 2)) return true;
         // Do not reuse a partially submitted queue. Its buffers stay alive
         // until the worker has stopped and the queue is closed.
         failed_ = true;
@@ -153,12 +160,11 @@ private:
     }
 
     bool read_rows(const uint8_t* codes, const uint8_t* scales, size_t width,
-                   const uint32_t* rows, size_t count, float* out) {
+                   const uint32_t* rows, size_t count, float* out, size_t per_batch = kDepth / 2) {
         const size_t scale_width = width / 32;
         const uint64_t codes_base = uint64_t(codes - package_base_);
         const uint64_t scales_base = uint64_t(scales - package_base_);
         // Two windows per row, so a batch keeps each row's pair together.
-        const size_t per_batch = kDepth / 2;
         for (size_t start = 0; start < count; start += per_batch) {
             const size_t n = std::min(per_batch, count - start);
             for (size_t i = 0; i < n; ++i) {
@@ -267,6 +273,34 @@ struct EngramIO {
         worker.join();
     }
 
+    bool read_table(Table& t) {
+        // Keep the short decode and verification path free of hashing and
+        // scheduling overhead. A long prompt repeats many n-gram rows.
+        if (t.rows.size() < 32 * t.moduli.size())
+            return reader.read(t.codes, t.scales, t.width, t.rows.data(), t.rows.size(), t.values.data());
+
+        std::vector<uint32_t> unique;
+        std::vector<size_t> gather(t.rows.size());
+        std::unordered_map<uint32_t, size_t> assigned;
+        assigned.reserve(t.rows.size());
+        unique.reserve(t.rows.size());
+        for (size_t i = 0; i < t.rows.size(); ++i) {
+            const auto [it, inserted] = assigned.emplace(t.rows[i], unique.size());
+            if (inserted) unique.push_back(t.rows[i]);
+            gather[i] = it->second;
+        }
+
+        if (!reader.read(t.codes, t.scales, t.width, unique.data(), unique.size(), t.values.data(), true))
+            return false;
+
+        // First-occurrence order guarantees gather[i] <= i. Expand backwards
+        // in the result buffer without overwriting any still-needed source.
+        for (size_t i = gather.size(); i-- > 0;)
+            if (gather[i] != i)
+                std::copy_n(t.values.data() + gather[i] * t.width, t.width, t.values.data() + i * t.width);
+        return true;
+    }
+
     void run() {
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
@@ -274,8 +308,7 @@ struct EngramIO {
             if (stop) return;
             auto& t = tables[tables.size() - remaining];
             lock.unlock();
-            const bool ok = t.requested && reader.read(
-                t.codes, t.scales, t.width, t.rows.data(), t.rows.size(), t.values.data());
+            const bool ok = t.requested && read_table(t);
             lock.lock();
             t.ok = ok;
             --remaining;
@@ -344,7 +377,7 @@ struct EngramIO {
 std::shared_ptr<EngramIO> open_engram_io(const std::string& path, const void* base, bool early,
                                          bool batches) {
     auto io = std::make_shared<EngramIO>();
-    io->reader.open(path, base);
+    io->reader.open(path, base, early && batches);
     if (!io->reader.ready()) return {};
     io->enabled = early;
     io->batches = early && batches;

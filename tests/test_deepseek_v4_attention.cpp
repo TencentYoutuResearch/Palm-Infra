@@ -134,6 +134,17 @@ void check_engram_prefetch() {
         CHECK(lookup(0, 0, 0, large) == expected, "oversize prompt reads suffix on demand");
         if (io) CHECK(bounded.prefetch_hits() == 2048, "bounded result buffer");
     }
+    {
+        // Repeats before the last new row exercise backwards expansion.
+        std::vector<int32_t> prompt(257, 0);
+        for (size_t i = 128; i < prompt.size(); ++i) prompt[i] = i % 4;
+        const auto left = lookup(0, 0, 0, prompt);
+        const auto right = lookup(1, 0, 0, prompt);
+        mollm::EngramScope resumed(io.get(), prompt.data(), prompt.size(), 0);
+        CHECK(lookup(0, 0, 0, prompt) == left, "first Engram table restores token order");
+        CHECK(lookup(1, 0, 0, prompt) == right, "second Engram table restores token order");
+        if (io) CHECK(resumed.prefetch_hits() == 2 * prompt.size(), "deduplicated prompt uses both tables");
+    }
     const auto reference = lookup(0, 2, 2, {3});
     const auto restored = lookup(0, 2, 1, {3});
     const auto second = lookup(1, 2, 2, {3});

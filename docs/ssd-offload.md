@@ -305,9 +305,16 @@ computes and checks every row ID before using the result at that position.
 After DSpark restores an accepted prefix, its saved history can seed the next
 request. Missing history or a row mismatch falls back to synchronous lookup.
 
+With batch prefetch enabled, prompts of at least 32 positions read each
+distinct row once per table. The worker restores token order in the same
+output buffer. It requests up to 256 Engram reads in flight (128 rows),
+falling back to 64 if the larger queue cannot open. This raises the aligned
+read buffer from 512 KiB to 2 MiB. Short requests still issue at most 64 reads
+per batch.
+
 By default, only single-token decode starts reads early. Set these variables
-before loading the engine. Neither changes expert prefetch or the direct-read
-queue.
+before loading the engine. Neither changes expert prefetch or expert queue
+depth.
 
 - `MOLLM_ENGRAM_BATCH_PREFETCH=1` also prefetches prompts and verification batches.
 - `MOLLM_ENGRAM_PREFETCH=0` disables all early Engram reads.
