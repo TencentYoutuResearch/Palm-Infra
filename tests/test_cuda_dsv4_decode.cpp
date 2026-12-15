@@ -677,13 +677,13 @@ void check_sparse(bool indexed, int ratio, int rotary) {
     }
 }
 
-void check_v41_sparse_prefill(int start, int tokens, bool indexed) {
+void check_v41_sparse_prefill(int start, int tokens, bool indexed, int heads = 2, int slots = 73) {
     using namespace mollm_cuda;
-    constexpr int heads = 2, dim = 512, window = 128, capacity = 64;
-    const int selected = indexed ? 73 : 0, stride = window + selected + 1;
+    constexpr int dim = 512, window = 128, capacity = 64;
+    const int selected = indexed ? slots : 0, stride = window + selected + 1;
     Array<float> q(tokens * heads * dim), kv(tokens * dim), sink(heads), cache(capacity * dim),
         ring(window * dim), reference_ring(window * dim), out(q.size), ref(q.size);
-    Array<int> keys(stride), indices(tokens * 73);
+    Array<int> keys(stride), indices(tokens * slots);
     fill(q);
     fill(kv);
     fill(sink);
@@ -702,7 +702,7 @@ void check_v41_sparse_prefill(int start, int tokens, bool indexed) {
         params.push_back(p);
         if (indexed && i % 3) {
             indices.data[i * selected + 2] = i % capacity;
-            indices.data[i * selected + 66] = i % 2 ? capacity : 3;
+            indices.data[i * selected + selected - 7] = i % 2 ? capacity : 3;
         }
     }
     const size_t bytes = sparse_prefill_bytes(params[0], tokens);
@@ -1080,5 +1080,12 @@ int main() {
     check_grouped_fp8_exponent_planes(1280, 1, 4);
     check_grouped_fp8_exponent_planes(1280, 1, 6);
     check_v41_index(542, 512, 1, true);
+    check_v41_sparse_prefill(0, 273, true, 8);
+    check_v41_sparse_prefill(23, 111, true, 4);
+    check_v41_sparse_prefill(472, 137, false, 16);
+    // Cross the grouped launch limits, including a late key after empty tiles.
+    check_v41_sparse_prefill(0, 64, true, 8, 768 - 128);
+    check_v41_sparse_prefill(0, 64, true, 8, 2048 - 128);
+    check_v41_sparse_prefill(0, 64, true, 8, 2049 - 128);
     return 0;
 }

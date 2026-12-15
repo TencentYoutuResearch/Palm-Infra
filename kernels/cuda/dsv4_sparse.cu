@@ -164,6 +164,129 @@ __global__ void pack_visible_kv(int window_size, const float* window, const floa
 //   - Values: threads own one or two output dimensions and walk the tiles
 //     in order, rescaling each partial sum between tiles.
 constexpr int v41_threads = dim;
+
+// All threads participate. The final barrier also permits reuse of the
+// temporary tile arrays by the next head in a grouped prefill block.
+__device__ __forceinline__ void tile_softmax(float* scores, int count, int first_tile,
+                                             int tiles, float sink, float* correction, float& denominator) {
+    __shared__ float tile_max[64], tile_sum[64];
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    for (int tile = first_tile + warp; tile < tiles; tile += v41_threads / 32) {
+        float m = -CUDART_INF_F;
+        for (int j = tile * 64 + lane; j < min(count, tile * 64 + 64); j += 32) m = fmaxf(m, scores[j]);
+        m = detail::warp_reduce_max(m);
+        if (!lane) tile_max[tile] = m;
+    }
+    __syncthreads();
+    if (!t) {
+        float running = -1e30f;
+        for (int tile = first_tile; tile < tiles; ++tile) {
+            const float next = fmaxf(running, tile_max[tile]);
+            correction[tile] = expf(running - next);
+            tile_max[tile] = next;
+            running = next;
+        }
+    }
+    __syncthreads();
+    // Each tile's probabilities, relative to the maximum up to that tile.
+    for (int tile = first_tile + warp; tile < tiles; tile += v41_threads / 32) {
+        const int end = min(count, tile * 64 + 64);
+        float total = 0.f;
+        for (int j = tile * 64 + lane; j < end; j += 32) {
+            const float probability = expf(scores[j] - tile_max[tile]);
+            total += probability;
+            scores[j] = detail::round_bf16(probability);
+        }
+        total = detail::warp_reduce_sum(total);
+        if (!lane) tile_sum[tile] = total;
+    }
+    __syncthreads();
+    if (!t) {
+        float sum = 0.f;
+        for (int tile = first_tile; tile < tiles; ++tile) sum = fmaf(sum, correction[tile], tile_sum[tile]);
+        denominator = sum + expf(sink - tile_max[tiles - 1]);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float reduce_key_dot(float dot) {
+    const unsigned mask = __activemask();
+    dot += __shfl_down_sync(mask, dot, 4, 8);
+    dot += __shfl_down_sync(mask, dot, 1, 8);
+    return dot + __shfl_down_sync(mask, dot, 2, 8);
+}
+
+// Prefill has enough positions to share each KV load across several heads.
+// Give each head its own scores and rescaling factors, keeping the per-head
+// dot product, softmax and value accumulation in the single-head order.
+template <int Heads>
+__global__ void __launch_bounds__(v41_threads) sparse_prefill_heads(
+        const SparseDecode512* params, const float* query, const float* sink,
+        const float* window, const float* compressed, const int* keys, float* out) {
+    const auto& p = params[blockIdx.y];
+    const int span = p.window + gridDim.y;
+    const int first = blockIdx.x * Heads;
+    const size_t base = (size_t(blockIdx.y) * p.heads + first) * dim;
+    keys += size_t(blockIdx.y) * (p.max_keys + 1);
+    const int t = threadIdx.x, count = keys[0], lane = t % 8;
+    const int first_tile = p.leading_slots / 64, tiles = (count + 63) / 64;
+    __shared__ float q[Heads][dim], temp[dim], correction[Heads][64], denominator[Heads];
+    extern __shared__ float scores[];
+#pragma unroll
+    for (int h = 0; h < Heads; ++h)
+        q[h][t] = detail::round_bf16(rotate(query + base + h * dim, t, p, false));
+    __syncthreads();
+    for (int j = first_tile * 64 + t / 8; j < count; j += v41_threads / 8) {
+        const int row = keys[1 + j];
+        if (row < 0) {
+#pragma unroll
+            for (int h = 0; h < Heads; ++h)
+                if (!lane) scores[h * p.max_keys + j] = -CUDART_INF_F;
+            continue;
+        }
+        const float* k = key(row, window, compressed, span);
+        float dots[Heads] = {};
+#pragma unroll 16
+        for (int d = lane; d < dim; d += 8) {
+            const float value = k[d];
+#pragma unroll
+            for (int h = 0; h < Heads; ++h) dots[h] = fmaf(q[h][d], value, dots[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            const float dot = reduce_key_dot(dots[h]);
+            if (!lane) scores[h * p.max_keys + j] = dot * p.scale;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < Heads; ++h)
+        tile_softmax(scores + h * p.max_keys, count, first_tile, tiles, sink[first + h],
+                     correction[h], denominator[h]);
+
+    float sums[Heads] = {};
+    for (int tile = first_tile; tile < tiles; ++tile) {
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) sums[h] *= correction[h][tile];
+        const int end = min(count, tile * 64 + 64);
+        for (int j = max(tile * 64, p.leading_slots); j < end; ++j) {
+            const int row = keys[1 + j];
+            if (row < 0) continue;
+            const float value = key(row, window, compressed, span)[t];
+#pragma unroll
+            for (int h = 0; h < Heads; ++h)
+                sums[h] = fmaf(scores[h * p.max_keys + j], value, sums[h]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        if (h) __syncthreads();
+        temp[t] = detail::round_bf16(sums[h] / denominator[h]);
+        __syncthreads();
+        out[base + h * dim + t] = detail::round_bf16(rotate(temp, t, p, true));
+    }
+}
+
 enum class V41ValueLoop { Scalar, DenseWindow, Paired, ShortWindow };
 template <bool PackedKV, V41ValueLoop Values = V41ValueLoop::Scalar, class Params = SparseDecode512>
 __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
@@ -179,10 +302,10 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
         keys += size_t(blockIdx.y) * (p.max_keys + 1);
     }
     __shared__ float q[dim], temp[dim];
-    __shared__ float tile_max[64], correction[64], tile_sum[64], denominator;
+    __shared__ float correction[64], denominator;
     extern __shared__ float local_scores[];
     float* scores = workspace ? workspace + size_t(blockIdx.x) * p.max_keys : local_scores;
-    const int t = threadIdx.x, head = blockIdx.x, count = keys[0], warp = t / 32, lane = t % 32;
+    const int t = threadIdx.x, head = blockIdx.x, count = keys[0];
     const int tiles = (count + 63) / 64;
     const bool use_packed_kv = PackedKV && !*packed.inexact;
     // Leading padding contributes neither to the maximum nor to either sum.
@@ -218,49 +341,11 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
             for (int d = key_lane; d < dim; d += 8)
                 dot = fmaf(q[d], k[d], dot);
         }
-        const unsigned mask = __activemask();
-        dot += __shfl_down_sync(mask, dot, 4, 8);
-        dot += __shfl_down_sync(mask, dot, 1, 8);
-        dot += __shfl_down_sync(mask, dot, 2, 8);
+        dot = reduce_key_dot(dot);
         if (!key_lane) scores[j] = dot * p.scale;
     }
     __syncthreads();
-    for (int tile = first_tile + warp; tile < tiles; tile += v41_threads / 32) {
-        float m = -CUDART_INF_F;
-        for (int j = tile * 64 + lane; j < min(count, tile * 64 + 64); j += 32) m = fmaxf(m, scores[j]);
-        m = detail::warp_reduce_max(m);
-        if (!lane) tile_max[tile] = m;
-    }
-    __syncthreads();
-    if (!t) {
-        float running = -1e30f;
-        for (int tile = first_tile; tile < tiles; ++tile) {
-            const float next = fmaxf(running, tile_max[tile]);
-            correction[tile] = expf(running - next);
-            tile_max[tile] = next;
-            running = next;
-        }
-    }
-    __syncthreads();
-    // Each tile's probabilities, relative to the maximum up to that tile.
-    for (int tile = first_tile + warp; tile < tiles; tile += v41_threads / 32) {
-        const int end = min(count, tile * 64 + 64);
-        float total = 0.f;
-        for (int j = tile * 64 + lane; j < end; j += 32) {
-            const float probability = expf(scores[j] - tile_max[tile]);
-            total += probability;
-            scores[j] = detail::round_bf16(probability);
-        }
-        total = detail::warp_reduce_sum(total);
-        if (!lane) tile_sum[tile] = total;
-    }
-    __syncthreads();
-    if (!t) {
-        float sum = 0.f;
-        for (int tile = first_tile; tile < tiles; ++tile) sum = fmaf(sum, correction[tile], tile_sum[tile]);
-        denominator = sum + expf(sink[head] - tile_max[tiles - 1]);
-    }
-    __syncthreads();
+    tile_softmax(scores, count, first_tile, tiles, sink[head], correction, denominator);
     if constexpr (Values == V41ValueLoop::Paired || Values == V41ValueLoop::ShortWindow) {
         if (t < dim / 2) {
             const int column = 2 * t;
@@ -499,6 +584,18 @@ cudaError_t launch_dsv4_sparse_prefill(const SparseDecode512* rows, int tokens,
     if (err != cudaSuccess) return err;
     prepare_window<<<tokens, dim, 0, stream>>>(params, kv, indices, values, keys, nullptr, window);
     if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    // Stay within 48 KiB per block including the per-head query and
+    // softmax state. Short batches retain more parallelism one head at a time.
+    if (tokens >= 64 && p.heads % 8 == 0 && p.max_keys <= 768) {
+        sparse_prefill_heads<8><<<dim3(p.heads / 8, tokens), v41_threads, 8 * p.max_keys * sizeof(float), stream>>>(
+            params, query, sink, values, compressed, keys, out);
+        return cudaGetLastError();
+    }
+    if (tokens >= 64 && p.heads % 4 == 0 && p.max_keys <= 2048) {
+        sparse_prefill_heads<4><<<dim3(p.heads / 4, tokens), v41_threads, 4 * p.max_keys * sizeof(float), stream>>>(
+            params, query, sink, values, compressed, keys, out);
+        return cudaGetLastError();
+    }
     const dim3 grid(p.heads, tokens);
     sparse_heads_v41<false><<<grid, v41_threads, p.max_keys * sizeof(float), stream>>>(
         params, query, sink, values, compressed, keys, out, nullptr, {});
