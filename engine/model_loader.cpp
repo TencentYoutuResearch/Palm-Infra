@@ -213,6 +213,7 @@ LLMEngine::~LLMEngine() {
 }
 
 void LLMEngine::clear_model_state() {
+    engram_io_.reset();
     thread_pool_.park();
 
     // Graph tensors borrow package/shared-weight storage and backend buffers.
@@ -1171,7 +1172,12 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                     // minus its file offset locates the table in the package.
                     // Offsets in the weight map are relative to the weights
                     // section; the transport needs them relative to the file.
-                    mollm::engram_use_transport(cfg_.package_path, package_mmap_);
+                    if (!engram_io_ && wref.find("./engram_table_") == 0) {
+                        const char* prefetch = std::getenv("MOLLM_ENGRAM_PREFETCH");
+                        const bool early = cfg_.device == Device::CUDA &&
+                            (!prefetch || std::strcmp(prefetch, "0") != 0);
+                        engram_io_ = mollm::open_engram_io(cfg_.package_path, package_mmap_, early);
+                    }
                 }
                 finalize_accelerator_weight();
                 continue;

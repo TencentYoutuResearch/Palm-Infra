@@ -254,3 +254,20 @@ polling for all expert queues.
 
 On macOS the file transport requests uncached access with `F_NOCACHE` and
 serves reads with the existing worker pool.
+
+### Engram reads during CUDA decode
+
+For mapped DeepSeek V4.1 packages with direct Engram reads, CUDA starts a
+worker at the first eligible single-token decode. It uses the current token
+and the previous lookup's mapped history to read the tables in graph order.
+The worker sleeps between steps. Each table has one reusable FP32 result
+buffer (24 KiB for Flash 1017) and a copy of its hash metadata and token map.
+The reader and worker belong to the engine and are released before unmapping
+the package.
+
+The lookup still computes the row IDs from the graph's current history.
+It uses a prepared result only when the table and all row IDs match. A changed
+position or history after rollback can therefore trigger an ordinary lookup.
+Prefill and multi-token verification perform their own reads. Set
+`MOLLM_ENGRAM_PREFETCH=0` before loading the engine to disable early reads
+without changing expert prefetch or the Engram direct-read queue.

@@ -7,13 +7,16 @@
 #include "runtime/threading.h"
 #include "storage/range_transport.h"
 
-#include <climits>
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace mollm {
@@ -180,13 +183,137 @@ private:
     }
 };
 
-static EngramRowReader& engram_row_reader() {
-    static EngramRowReader instance;
-    return instance;
+// The graph dispatches host lookups on its calling thread, including CUDA
+// fallback. Bind the package reader only for that execution.
+static thread_local EngramIO* current_engram = nullptr;
+
+struct EngramIO {
+    struct Table {
+        const uint8_t* codes;
+        const uint8_t* scales;
+        size_t width, heads, row_count;
+        std::vector<int32_t> map, window;
+        std::vector<uint64_t> multipliers;
+        std::vector<uint32_t> moduli, rows;
+        std::vector<float> values;
+        int64_t next_position = -1;
+        bool requested = false;
+        bool ok = false;
+    };
+
+    EngramRowReader reader;
+    bool enabled = false;
+    std::vector<Table> tables;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread worker;
+    bool stop = false;
+    // The graph owns the table list and computes the next rows. The worker
+    // reads the immutable requests in discovery order and publishes one
+    // result at a time under mutex. Drain before growing the list.
+    size_t remaining = 0;
+    size_t hits = 0;
+
+    ~EngramIO() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        changed.notify_all();
+        worker.join();
+    }
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            changed.wait(lock, [&] { return stop || remaining; });
+            if (stop) return;
+            auto& t = tables[tables.size() - remaining];
+            lock.unlock();
+            const bool ok = t.requested && reader.read(
+                t.codes, t.scales, t.width, t.rows.data(), t.rows.size(), t.values.data());
+            lock.lock();
+            t.ok = ok;
+            --remaining;
+            changed.notify_all();
+        }
+    }
+
+    void start(int token, int position) {
+        hits = 0;
+        if (!enabled || token < 0 || tables.empty()) return;
+        bool any = false;
+        for (auto& t : tables) {
+            if (t.next_position != position || size_t(token) >= t.map.size()) continue;
+            t.window.back() = t.map[token];
+            t.requested = hash_engram_window(t.window.data(), t.multipliers.data(),
+                t.moduli.data(), t.window.size(), t.heads, t.rows.data()) &&
+                std::all_of(t.rows.begin(), t.rows.end(), [&](uint32_t r) { return r < t.row_count; });
+            any |= t.requested;
+        }
+        if (!any) return;
+        if (!worker.joinable()) {
+            try {
+                worker = std::thread(&EngramIO::run, this);
+            } catch (const std::system_error&) {
+                enabled = false;
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        remaining = tables.size();
+        changed.notify_one();
+    }
+
+    void finish() {
+        if (!worker.joinable()) return;
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return remaining == 0; });
+        for (auto& t : tables) t.requested = false;
+    }
+
+    Table* find(const uint8_t* codes, const uint8_t* scales) {
+        for (auto& t : tables)
+            if (t.codes == codes && t.scales == scales) return &t;
+        return nullptr;
+    }
+
+    bool consume(Table* t, size_t width, const std::vector<uint32_t>& rows, float* out) {
+        // A restored prefix may have the same length but different history.
+        // The graph's recomputed indices are always authoritative.
+        if (!t || !t->requested || t->width != width || rows != t->rows) return false;
+        std::unique_lock<std::mutex> lock(mutex);
+        const size_t index = size_t(t - tables.data());
+        changed.wait(lock, [&] { return index < tables.size() - remaining; });
+        if (!t->ok) return false;
+        std::copy(t->values.begin(), t->values.end(), out);
+        ++hits;
+        return true;
+    }
+};
+
+std::shared_ptr<EngramIO> open_engram_io(const std::string& path, const void* base, bool early) {
+    auto io = std::make_shared<EngramIO>();
+    io->reader.open(path, base);
+    if (!io->reader.ready()) return {};
+    io->enabled = early;
+    return io;
 }
 
-void engram_use_transport(const std::string& package_path, const void* package_base) {
-    engram_row_reader().open(package_path, package_base);
+EngramScope::EngramScope(EngramIO* io, int token, int position)
+    : io_(io), previous_(current_engram) {
+    if (io) io->start(token, position);
+    current_engram = io;
+}
+
+size_t EngramScope::prefetch_hits() const {
+    return io_ ? io_->hits : 0;
+}
+
+EngramScope::~EngramScope() {
+    if (io_) io_->finish();
+    current_engram = previous_;
 }
 
 static bool decode_engram_row(const uint8_t* data, const uint8_t* scale,
@@ -256,6 +383,8 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
         moduli[j] = uint32_t(meta[2 * ngram + j]);
     }
     const auto table_rows = uint64_t(codes.nelements() / width);
+    auto* io = current_engram;
+    auto* table = io && io->enabled ? io->find(codes.ptr<uint8_t>(), scales.ptr<uint8_t>()) : nullptr;
     for (int token = 0; token < length; ++token) {
         const int32_t id = input[token];
         if (id < 0 || id >= token_map.nelements() || map[id] < 0) return false;
@@ -265,10 +394,10 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
         auto* out = output.ptr<float>() + size_t(token) * row_width;
         for (size_t j = 0; j < buckets; ++j)
             if (rows[j] >= table_rows) return false;
-        auto& reader = engram_row_reader();
-        if (reader.ready()) {
-            if (!reader.read(codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
-                             size_t(width), rows.data(), buckets, out))
+        if (io && io->reader.ready()) {
+            const bool hit = length == 1 && io->consume(table, width, rows, out);
+            if (!hit && !io->reader.read(codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
+                                         size_t(width), rows.data(), buckets, out))
                 return false;
         } else {
             for (size_t j = 0; j < buckets; ++j) {
@@ -284,6 +413,20 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
             std::copy_n(window.data(), ngram - 1, history_prefixes + size_t(token) * (ngram - 1));
     }
     std::copy_n(window.data(), ngram - 1, saved);
+    if (io && io->enabled && length > 0) {
+        if (!table) {
+            // Only package tables have a stable lifetime. Copy staging data
+            // (map, hash layout, history) before returning to the backend.
+            io->finish();
+            io->tables.push_back({codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
+                size_t(width), size_t(heads), table_rows,
+                std::vector<int32_t>(map, map + token_map.nelements()), window,
+                multipliers, moduli, rows, std::vector<float>(row_width)});
+            table = &io->tables.back();
+        }
+        table->window = window;
+        table->next_position = int64_t(start_pos) + length;
+    }
     std::fill(output.ptr<float>() + size_t(length) * row_width,
               output.ptr<float>() + output.nelements(), 0.f);
     return true;

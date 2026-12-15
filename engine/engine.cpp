@@ -1,4 +1,5 @@
 #include "engine/engine.h"
+#include "kernels/cpu/models/deepseek_v41.h"
 #include "engine/logical_prefill.h"
 #include "runtime/cuda_host_memory_budget.h"
 #include "engine/input_prep.h"
@@ -795,6 +796,10 @@ Tensor LLMEngine::run_graph(Graph& graph, ExecContext& exec_ctx,
                             int stop_after_node_index) {
     if (expert_cache_)
         expert_cache_->begin_forward_pass(exec_ctx.moe_cross_layer_prefetch);
+    const bool decode = engram_io_ && &graph == &graph_decode_ && token_ids &&
+        token_ids->nelements() == 1 && token_ids->prec == Precision::INT32 && token_ids->data;
+    mollm::EngramScope engram(engram_io_.get(), decode ? token_ids->ptr<int32_t>()[0] : -1,
+                              position >= 0 ? position : past_len_);
     auto& tensors = graph.runtime.tensors;
     int32_t graph_position = static_cast<int32_t>(
         position >= 0 ? position : past_len_);
@@ -1379,6 +1384,7 @@ Tensor LLMEngine::prefill_hidden_paired(const std::vector<int>& token_ids, int f
         return bound;
     };
     if (!initialize(a, 0) || !initialize(b, first_tile)) return {};
+    mollm::EngramScope engram(engram_io_.get());
 
     // Only token-position scalars are rebound when switching tiles. V4.1
     // recurrent state uses explicit positions and causal prefix lengths;

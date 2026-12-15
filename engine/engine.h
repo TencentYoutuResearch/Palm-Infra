@@ -171,6 +171,8 @@ struct VisionEmbedding {
 // LLMEngine
 // ---------------------------------------------------------------------------
 
+namespace mollm { struct EngramIO; }
+
 class LLMEngine {
 public:
     LLMEngine();
@@ -390,6 +392,7 @@ private:
     std::vector<MappedFile> shared_weights_;
 
     // .mollm package: raw mmap of the whole file
+    std::shared_ptr<mollm::EngramIO> engram_io_;
     void* package_mmap_ = nullptr;
     size_t package_mmap_size_ = 0;
     const uint8_t* package_weights_base_ = nullptr;

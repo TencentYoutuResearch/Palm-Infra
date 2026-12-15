@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <limits>
 #include <vector>
 
@@ -59,9 +61,83 @@ struct CompressorBuffers {
           cache_tensor(tensor(cache.data(), head_dim, capacity)) {}
 };
 
+void check_engram_prefetch() {
+    // Two small tables, each with a separate page of codes and scales.
+    std::vector<uint8_t> package(4 * 4096, 127);
+    for (int t = 0; t < 2; ++t)
+        for (int row = 0; row < 7; ++row)
+            std::fill_n(package.data() + t * 8192 + row * 32, 32, 32 + t * 8 + row);
+    char path[] = "/tmp/mollm-engram-XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0, "create Engram package");
+    if (fd < 0) return;
+    const auto bytes = write(fd, package.data(), package.size());
+    ::close(fd);
+    CHECK(bytes == static_cast<ssize_t>(package.size()), "write Engram package");
+    auto io = mollm::open_engram_io(path, package.data(), true);
+    auto other = mollm::open_engram_io(path, package.data(), false);
+    unlink(path);
+
+    auto tensor_view = [](Precision type, void* ptr, int n, int count = 1) {
+        return Tensor::create(type, MemoryType::EXTERNAL, n, count, 1, 1, ptr);
+    };
+    int32_t mapping[] = {0, 1, 2, 3};
+    int32_t layout[] = {1, 0, 2, 0, 7};
+    auto lookup = [&](int table, int pos, int previous, std::vector<int32_t> tokens) {
+        int32_t length = int32_t(tokens.size()), saved = previous;
+        auto* data = package.data() + 8192 * table;
+        auto state = tensor_view(Precision::INT32, &saved, 1);
+        std::vector<float> result(length * 32);
+        std::vector<int32_t> prefixes(length);
+        auto out = tensor_view(Precision::FP32, result.data(), 32, length);
+        CHECK(mollm::kernel_engram_lookup(
+            tensor_view(Precision::INT32, tokens.data(), length), state,
+            tensor_view(Precision::INT32, &pos, 1), tensor_view(Precision::INT32, &length, 1),
+            tensor_view(Precision::RAW_U8, data, 32 * 7),
+            tensor_view(Precision::RAW_U8, data + 4096, 7),
+            tensor_view(Precision::INT32, mapping, 4), tensor_view(Precision::INT32, layout, 5),
+            32, 1, 2, 0, out, prefixes.data()), "Engram lookup succeeds");
+        CHECK(prefixes == tokens && saved == tokens.back(), "verification prefixes and history");
+        return result;
+    };
+    const auto reference = lookup(0, 2, 2, {3});
+    const auto restored = lookup(0, 2, 1, {3});
+    const auto second = lookup(1, 2, 2, {3});
+    CHECK(reference != restored && reference != second, "distinct histories and tables");
+    {
+        mollm::EngramScope prefill(io.get());
+        for (int i = 0; i < 2; ++i) lookup(i, 0, 0, {1, 2});
+    }
+    {
+        mollm::EngramScope cancelled(io.get(), 3, 2);
+        // An early graph exit may leave both reads unconsumed.
+    }
+    {
+        mollm::EngramScope decode(io.get(), 3, 2);
+        {
+            mollm::EngramScope nested(other.get());
+            CHECK(lookup(0, 2, 1, {3}) == restored, "independent package scope");
+        }
+        CHECK(lookup(0, 2, 1, {3}) == restored, "same-length rollback rejects stale rows");
+        CHECK(decode.prefetch_hits() == 0, "rollback does not consume a stale result");
+        CHECK(lookup(1, 2, 2, {3}) == second, "second table survives first table miss");
+        if (io) CHECK(decode.prefetch_hits() == 1, "second table consumed its early read");
+    }
+    {
+        mollm::EngramScope reset(io.get());
+        lookup(0, 0, 0, {1, 2});
+    }
+    {
+        mollm::EngramScope decode(io.get(), 3, 2);
+        CHECK(lookup(0, 2, 2, {3}) == reference, "decode after reset");
+        if (io) CHECK(decode.prefetch_hits() == 1, "prefetch resumes after reset");
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_engram_prefetch();
     {
         const float scores[] = {1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f};
         const auto mask = mollm::v41_candidate_mask(scores, 6, 5, 2, 2);
