@@ -796,10 +796,6 @@ Tensor LLMEngine::run_graph(Graph& graph, ExecContext& exec_ctx,
                             int stop_after_node_index) {
     if (expert_cache_)
         expert_cache_->begin_forward_pass(exec_ctx.moe_cross_layer_prefetch);
-    const bool decode = engram_io_ && &graph == &graph_decode_ && token_ids &&
-        token_ids->nelements() == 1 && token_ids->prec == Precision::INT32 && token_ids->data;
-    mollm::EngramScope engram(engram_io_.get(), decode ? token_ids->ptr<int32_t>()[0] : -1,
-                              position >= 0 ? position : past_len_);
     auto& tensors = graph.runtime.tensors;
     int32_t graph_position = static_cast<int32_t>(
         position >= 0 ? position : past_len_);
@@ -809,6 +805,11 @@ Tensor LLMEngine::run_graph(Graph& graph, ExecContext& exec_ctx,
     int32_t graph_n_tokens = exec_ctx.runtime_seq_len > 0
         ? static_cast<int32_t>(exec_ctx.runtime_seq_len)
         : static_cast<int32_t>(hidden.shape[1]);
+    const bool lookup = engram_io_ && (&graph == &graph_decode_ || &graph == &graph_prefill_) &&
+        token_ids && token_ids->prec == Precision::INT32 && token_ids->data &&
+        graph_n_tokens > 0 && graph_n_tokens <= token_ids->nelements();
+    mollm::EngramScope engram(engram_io_.get(), lookup ? token_ids->ptr<int32_t>() : nullptr,
+                              graph_n_tokens, graph_position);
     Tensor n_tokens_tensor = Tensor::create(
         Precision::INT32, MemoryType::EXTERNAL,
         1, 1, 1, 1, &graph_n_tokens);
@@ -1384,7 +1385,7 @@ Tensor LLMEngine::prefill_hidden_paired(const std::vector<int>& token_ids, int f
         return bound;
     };
     if (!initialize(a, 0) || !initialize(b, first_tile)) return {};
-    mollm::EngramScope engram(engram_io_.get());
+    mollm::EngramScope engram(engram_io_.get(), token_ids.data(), token_ids.size(), past_len_);
 
     // Only token-position scalars are rebound when switching tiles. V4.1
     // recurrent state uses explicit positions and causal prefix lengths;

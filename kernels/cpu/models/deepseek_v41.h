@@ -36,10 +36,16 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
 // One reader per mapped package. The scope drains pending reads on every
 // graph exit, including partial execution and failures.
 struct EngramIO;
-std::shared_ptr<EngramIO> open_engram_io(const std::string& path, const void* base, bool early);
+std::shared_ptr<EngramIO> open_engram_io(const std::string& path, const void* base, bool early,
+                                         bool batches = false);
+void register_engram_table(EngramIO* io, const Tensor& codes, const Tensor& scales,
+                           const Tensor& token_map, const Tensor& layout,
+                           int width, int heads, int ngram, int padding_id);
+
 class EngramScope {
 public:
     explicit EngramScope(EngramIO* io, int token = -1, int position = 0);
+    EngramScope(EngramIO* io, const int32_t* tokens, size_t count, int position);
     ~EngramScope();
     size_t prefetch_hits() const;
     EngramScope(const EngramScope&) = delete;

@@ -8,10 +8,13 @@
 #include "storage/range_transport.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -84,9 +87,10 @@ class EngramRowReader {
     const uint8_t* package_base_ = nullptr;
     uint8_t* buffers_ = nullptr;
     bool verified_ = false;
+    std::atomic<bool> failed_{false};
 
 public:
-    ~EngramRowReader() { std::free(buffers_); }
+    ~EngramRowReader() { queue_.reset(); std::free(buffers_); }
 
     void open(const std::string& package_path, const void* package_base) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -104,38 +108,41 @@ public:
         buffers_ = static_cast<uint8_t*>(aligned);
     }
 
-    bool ready() const { return queue_ && buffers_; }
+    bool ready() const { return queue_ && buffers_ && !failed_; }
 
     // Decode `count` rows of `width` codes, each with its scales, into out.
     bool read(const uint8_t* codes, const uint8_t* scales, size_t width,
               const uint32_t* rows, size_t count, float* out) {
         if (!ready() || !codes || !scales || !width || width % 32 || !rows || !out) return false;
         std::lock_guard<std::mutex> lock(mutex);
+        if (failed_) return false;
         const size_t scale_width = width / 32;
         if (!verified_) {
-            // A wrong offset would read plausible-looking garbage, and a row
-            // that straddles a page boundary would be read short. Check every
-            // row of this lookup against the mapping once, at the cost of one
-            // extra set of reads.
-            verified_ = true;
-            std::vector<float> via_mapping(count * width), via_transport(count * width);
+            // Check offsets and page crossings once. A first read can cover
+            // an entire prompt, so only fault in one queue batch for comparison.
+            const size_t check_count = std::min(count, kDepth / 2);
+            std::vector<float> via_mapping(check_count * width), via_transport(check_count * width);
             bool mapping_ok = true;
-            for (size_t i = 0; i < count; ++i)
+            for (size_t i = 0; i < check_count; ++i)
                 mapping_ok = mapping_ok &&
                     decode_engram_row(codes + uint64_t(rows[i]) * width,
                                       scales + uint64_t(rows[i]) * scale_width,
                                       scale_width, via_mapping.data() + i * width);
-            const bool transport_ok = read_rows(codes, scales, width, rows, count,
+            const bool transport_ok = read_rows(codes, scales, width, rows, check_count,
                                                via_transport.data());
             if (!transport_ok || !mapping_ok || via_mapping != via_transport) {
                 std::fprintf(stderr, "Engram: transport reads disagree with the "
                              "mapping; keeping the mapped path\n");
-                queue_.reset();
-                transport_.reset();
+                failed_ = true;
                 return false;
             }
+            verified_ = true;
         }
-        return read_rows(codes, scales, width, rows, count, out);
+        if (read_rows(codes, scales, width, rows, count, out)) return true;
+        // Do not reuse a partially submitted queue. Its buffers stay alive
+        // until the worker has stopped and the queue is closed.
+        failed_ = true;
+        return false;
     }
 
 private:
@@ -196,13 +203,49 @@ struct EngramIO {
         std::vector<uint64_t> multipliers;
         std::vector<uint32_t> moduli, rows;
         std::vector<float> values;
+        int padding_id;
         int64_t next_position = -1;
+        int request_start = 0;
+        std::vector<int32_t> prefixes;
+        // Only the graph mutates history. Speculation hashes a private copy.
+        bool prepare(const int32_t* tokens, size_t count, int position) {
+            const size_t n = window.size(), buckets = moduli.size();
+            std::array<int32_t, 16> context{};
+            std::copy(window.begin(), window.end(), context.begin());
+            if (!position) {
+                std::fill(context.begin(), context.end(), padding_id);
+            } else if (position != next_position) {
+                // DSpark can restore any accepted prefix of its last batch.
+                const int64_t back = next_position - position;
+                if (back < 0 || size_t(back) >= prefixes.size() / (n - 1)) return false;
+                std::copy_n(prefixes.end() - (size_t(back) + 1) * (n - 1), n - 1, context.begin());
+            }
+            request_start = position;
+            rows.resize(count * buckets);
+            for (size_t i = 0; i < count; ++i) {
+                const auto id = tokens[i];
+                if (id < 0 || size_t(id) >= map.size() || map[id] < 0) return false;
+                context[n - 1] = map[id];
+                if (!hash_engram_window(context.data(), multipliers.data(), moduli.data(),
+                                        n, heads, rows.data() + i * buckets)) return false;
+                std::move(context.begin() + 1, context.begin() + n, context.begin());
+            }
+            if (std::any_of(rows.begin(), rows.end(), [&](uint32_t r) { return r >= row_count; }))
+                return false;
+            const size_t required = rows.size() * width;
+            if (values.size() < required) {
+                values.reserve(required);
+                values.resize(required);
+            }
+            return true;
+        }
         bool requested = false;
         bool ok = false;
     };
 
     EngramRowReader reader;
     bool enabled = false;
+    bool batches = false;
     std::vector<Table> tables;
     std::mutex mutex;
     std::condition_variable changed;
@@ -240,16 +283,16 @@ struct EngramIO {
         }
     }
 
-    void start(int token, int position) {
+    void start(const int32_t* tokens, size_t count, int position) {
         hits = 0;
-        if (!enabled || token < 0 || tables.empty()) return;
+        if (!enabled || !reader.ready() || !tokens || !count || position < 0 || (!batches && count > 1)) return;
         bool any = false;
         for (auto& t : tables) {
-            if (t.next_position != position || size_t(token) >= t.map.size()) continue;
-            t.window.back() = t.map[token];
-            t.requested = hash_engram_window(t.window.data(), t.multipliers.data(),
-                t.moduli.data(), t.window.size(), t.heads, t.rows.data()) &&
-                std::all_of(t.rows.begin(), t.rows.end(), [&](uint32_t r) { return r < t.row_count; });
+            // Bound staging to one paired prefill (2 x 1024 rows). Larger
+            // graphs can still consume the prefix and read the rest on demand.
+            constexpr size_t max_values = (48u << 20) / sizeof(float);
+            const size_t limit = std::min<size_t>(2048, max_values / t.width / t.moduli.size());
+            t.requested = limit && t.prepare(tokens, std::min(limit, count), position);
             any |= t.requested;
         }
         if (!any) return;
@@ -279,31 +322,41 @@ struct EngramIO {
         return nullptr;
     }
 
-    bool consume(Table* t, size_t width, const std::vector<uint32_t>& rows, float* out) {
+    bool consume(Table* t, int64_t position, size_t width, const std::vector<uint32_t>& rows, float* out) {
         // A restored prefix may have the same length but different history.
         // The graph's recomputed indices are always authoritative.
-        if (!t || !t->requested || t->width != width || rows != t->rows) return false;
+        if (!t || !t->requested || t->width != width || rows.size() != t->moduli.size() ||
+            position < t->request_start) return false;
+        const size_t offset = size_t(position - t->request_start);
+        if (offset >= t->rows.size() / rows.size()) return false;
+        const size_t first = offset * rows.size();
+        if (!std::equal(rows.begin(), rows.end(), t->rows.begin() + first)) return false;
         std::unique_lock<std::mutex> lock(mutex);
         const size_t index = size_t(t - tables.data());
         changed.wait(lock, [&] { return index < tables.size() - remaining; });
         if (!t->ok) return false;
-        std::copy(t->values.begin(), t->values.end(), out);
+        std::copy_n(t->values.data() + first * width, rows.size() * width, out);
         ++hits;
         return true;
     }
 };
 
-std::shared_ptr<EngramIO> open_engram_io(const std::string& path, const void* base, bool early) {
+std::shared_ptr<EngramIO> open_engram_io(const std::string& path, const void* base, bool early,
+                                         bool batches) {
     auto io = std::make_shared<EngramIO>();
     io->reader.open(path, base);
     if (!io->reader.ready()) return {};
     io->enabled = early;
+    io->batches = early && batches;
     return io;
 }
 
 EngramScope::EngramScope(EngramIO* io, int token, int position)
+    : EngramScope(io, token < 0 ? nullptr : &token, 1, position) {}
+
+EngramScope::EngramScope(EngramIO* io, const int32_t* tokens, size_t count, int position)
     : io_(io), previous_(current_engram) {
-    if (io) io->start(token, position);
+    if (io) io->start(tokens, count, position);
     current_engram = io;
 }
 
@@ -339,6 +392,43 @@ bool read_engram_row(RangeTransport& codes, uint64_t codes_offset,
     return decode_engram_row(data.data(), scale.data(), groups, output);
 }
 
+static bool parse_engram_layout(const Tensor& layout, int ngram, size_t buckets,
+                                std::vector<uint64_t>& multipliers, std::vector<uint32_t>& moduli) {
+    const auto* meta = layout.ptr<int32_t>();
+    multipliers.resize(ngram);
+    moduli.resize(buckets);
+    for (int i = 0; i < ngram; ++i)
+        multipliers[i] = uint32_t(meta[2 * i]) | (uint64_t(uint32_t(meta[2 * i + 1])) << 32);
+    for (size_t j = 0; j < buckets; ++j) {
+        if (meta[2 * ngram + j] <= 0) return false;
+        moduli[j] = uint32_t(meta[2 * ngram + j]);
+    }
+    return true;
+}
+
+void register_engram_table(EngramIO* io, const Tensor& codes, const Tensor& scales,
+                           const Tensor& token_map, const Tensor& layout,
+                           int width, int heads, int ngram, int padding_id) {
+    if (!io || !io->enabled || !io->batches || width <= 0 || width % 32 ||
+        heads <= 0 || heads > 64 || ngram < 2 || ngram > 16 || padding_id < 0 ||
+        !codes.data || !scales.data || !token_map.data || !layout.data ||
+        codes.prec != Precision::RAW_U8 || scales.prec != Precision::RAW_U8 ||
+        token_map.prec != Precision::INT32 || layout.prec != Precision::INT32 ||
+        !token_map.is_contiguous() || !layout.is_contiguous() ||
+        codes.nelements() % width || scales.nelements() != codes.nelements() / 32 ||
+        io->find(codes.ptr<uint8_t>(), scales.ptr<uint8_t>())) return;
+    const size_t buckets = size_t(heads) * (ngram - 1);
+    if (layout.nelements() != int64_t(2 * ngram + buckets)) return;
+    std::vector<uint64_t> multipliers;
+    std::vector<uint32_t> moduli;
+    if (!parse_engram_layout(layout, ngram, buckets, multipliers, moduli)) return;
+    const auto* map = token_map.ptr<int32_t>();
+    io->tables.push_back({codes.ptr<uint8_t>(), scales.ptr<uint8_t>(), size_t(width),
+        size_t(heads), size_t(codes.nelements() / width),
+        std::vector<int32_t>(map, map + token_map.nelements()), std::vector<int32_t>(ngram),
+        std::move(multipliers), std::move(moduli), {}, {}, padding_id});
+}
+
 bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
                           const Tensor& position, const Tensor& count,
                           const Tensor& codes, const Tensor& scales,
@@ -366,22 +456,14 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
         codes.nelements() % width || scales.nelements() != codes.nelements() / 32)
         return false;
 
-    const auto* meta = layout.ptr<int32_t>();
     const auto* map = token_map.ptr<int32_t>();
     const auto* input = tokens.ptr<int32_t>();
     auto* saved = history.ptr<int32_t>();
-    std::vector<int32_t> window(ngram);
-    std::fill(window.begin(), window.end(), padding_id);
-    if (start_pos)
-        std::copy_n(saved, ngram - 1, window.data());
-    std::vector<uint64_t> multipliers(ngram);
-    for (int i = 0; i < ngram; ++i)
-        multipliers[i] = uint32_t(meta[2 * i]) | (uint64_t(uint32_t(meta[2 * i + 1])) << 32);
-    std::vector<uint32_t> moduli(buckets), rows(buckets);
-    for (size_t j = 0; j < buckets; ++j) {
-        if (meta[2 * ngram + j] <= 0) return false;
-        moduli[j] = uint32_t(meta[2 * ngram + j]);
-    }
+    std::vector<int32_t> window(ngram, padding_id);
+    if (start_pos) std::copy_n(saved, ngram - 1, window.data());
+    std::vector<uint64_t> multipliers;
+    std::vector<uint32_t> moduli, rows(buckets);
+    if (!parse_engram_layout(layout, ngram, buckets, multipliers, moduli)) return false;
     const auto table_rows = uint64_t(codes.nelements() / width);
     auto* io = current_engram;
     auto* table = io && io->enabled ? io->find(codes.ptr<uint8_t>(), scales.ptr<uint8_t>()) : nullptr;
@@ -394,12 +476,9 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
         auto* out = output.ptr<float>() + size_t(token) * row_width;
         for (size_t j = 0; j < buckets; ++j)
             if (rows[j] >= table_rows) return false;
-        if (io && io->reader.ready()) {
-            const bool hit = length == 1 && io->consume(table, width, rows, out);
-            if (!hit && !io->reader.read(codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
-                                         size_t(width), rows.data(), buckets, out))
-                return false;
-        } else {
+        const bool hit = io && io->consume(table, int64_t(start_pos) + token, width, rows, out);
+        if (!hit && !(io && io->reader.read(codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
+                                            size_t(width), rows.data(), buckets, out))) {
             for (size_t j = 0; j < buckets; ++j) {
                 const uint64_t row = rows[j];
                 if (!decode_engram_row(codes.ptr<uint8_t>() + row * width,
@@ -421,9 +500,13 @@ bool kernel_engram_lookup(const Tensor& tokens, Tensor& history,
             io->tables.push_back({codes.ptr<uint8_t>(), scales.ptr<uint8_t>(),
                 size_t(width), size_t(heads), table_rows,
                 std::vector<int32_t>(map, map + token_map.nelements()), window,
-                multipliers, moduli, rows, std::vector<float>(row_width)});
+                multipliers, moduli, {}, {}, padding_id});
             table = &io->tables.back();
         }
+        if (history_prefixes && io->batches)
+            table->prefixes.assign(history_prefixes, history_prefixes + size_t(length) * (ngram - 1));
+        else
+            table->prefixes.clear();
         table->window = window;
         table->next_position = int64_t(start_pos) + length;
     }

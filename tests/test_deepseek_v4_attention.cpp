@@ -74,7 +74,7 @@ void check_engram_prefetch() {
     const auto bytes = write(fd, package.data(), package.size());
     ::close(fd);
     CHECK(bytes == static_cast<ssize_t>(package.size()), "write Engram package");
-    auto io = mollm::open_engram_io(path, package.data(), true);
+    auto io = mollm::open_engram_io(path, package.data(), true, true);
     auto other = mollm::open_engram_io(path, package.data(), false);
     unlink(path);
 
@@ -100,6 +100,40 @@ void check_engram_prefetch() {
         CHECK(prefixes == tokens && saved == tokens.back(), "verification prefixes and history");
         return result;
     };
+    for (int i = 0; i < 2; ++i) {
+        auto* data = package.data() + i * 8192;
+        mollm::register_engram_table(io.get(),
+            tensor_view(Precision::RAW_U8, data, 32 * 7),
+            tensor_view(Precision::RAW_U8, data + 4096, 7),
+            tensor_view(Precision::INT32, mapping, 4), tensor_view(Precision::INT32, layout, 5),
+            32, 1, 2, 0);
+    }
+    const int32_t prompt[] = {1, 2, 3, 0, 1};
+    const auto first = lookup(0, 0, 0, {1, 2});
+    const auto last = lookup(0, 2, 2, {3, 0, 1});
+    {
+        mollm::EngramScope paired(io.get(), prompt, 5, 0);
+        CHECK(lookup(0, 0, 0, {1, 2}) == first, "first prompt uses padded history");
+        CHECK(lookup(0, 2, 2, {3, 0, 1}) == last, "second tile uses its own result offset");
+        lookup(1, 0, 0, {1, 2, 3, 0, 1});
+        if (io) CHECK(paired.prefetch_hits() == 10, "both tables prefetched on first prompt");
+    }
+    {
+        // Restore two of the previous five rows on table 1 and verify a
+        // different suffix. Its accepted prefix must determine the hashes.
+        const int32_t suffix[] = {3, 1};
+        const auto expected = lookup(1, 2, 2, {3, 1});
+        mollm::EngramScope verify(io.get(), suffix, 2, 2);
+        CHECK(lookup(1, 2, 2, {3, 1}) == expected, "batch after partial prefix restore");
+        if (io) CHECK(verify.prefetch_hits() == 2, "restored prefix supports early reads");
+    }
+    {
+        std::vector<int32_t> large(2050, 2);
+        const auto expected = lookup(0, 0, 0, large);
+        mollm::EngramScope bounded(io.get(), large.data(), large.size(), 0);
+        CHECK(lookup(0, 0, 0, large) == expected, "oversize prompt reads suffix on demand");
+        if (io) CHECK(bounded.prefetch_hits() == 2048, "bounded result buffer");
+    }
     const auto reference = lookup(0, 2, 2, {3});
     const auto restored = lookup(0, 2, 1, {3});
     const auto second = lookup(1, 2, 2, {3});

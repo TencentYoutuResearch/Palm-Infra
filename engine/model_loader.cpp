@@ -1176,7 +1176,9 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                         const char* prefetch = std::getenv("MOLLM_ENGRAM_PREFETCH");
                         const bool early = cfg_.device == Device::CUDA &&
                             (!prefetch || std::strcmp(prefetch, "0") != 0);
-                        engram_io_ = mollm::open_engram_io(cfg_.package_path, package_mmap_, early);
+                        const char* batch = std::getenv("MOLLM_ENGRAM_BATCH_PREFETCH");
+                        engram_io_ = mollm::open_engram_io(cfg_.package_path, package_mmap_, early,
+                                                           batch && std::strcmp(batch, "1") == 0);
                     }
                 }
                 finalize_accelerator_weight();
@@ -1229,6 +1231,23 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                 std::string::npos;
         if (!prepare_layouts(wpath, t.data, lookup_table)) return false;
         finalize_accelerator_weight();
+    }
+
+    // Register immutable host metadata before the first prompt. The CPU
+    // fallback also discovers tables lazily if a graph lacks host constants.
+    if (engram_io_ && &g == &graph_prefill_) {
+        const auto& tensors = g.runtime.tensors;
+        for (const auto& node : g.nodes) {
+            if (node.op_type != OpType::ENGRAM_LOOKUP || node.inputs.size() != 8 ||
+                std::any_of(node.inputs.begin(), node.inputs.end(),
+                            [&](uint32_t id) { return id >= tensors.size(); })) continue;
+            const auto& ids = node.inputs;
+            const auto& params = node.params;
+            mollm::register_engram_table(engram_io_.get(), tensors[ids[4]], tensors[ids[5]],
+                tensors[ids[6]], tensors[ids[7]], graph_params::get_i32(params, 0, 0),
+                graph_params::get_i32(params, 1, 0), graph_params::get_i32(params, 2, 0),
+                graph_params::get_i32(params, 3, -1));
+        }
     }
 
     // Find special externally-driven weights. lm_head is stored explicitly in
