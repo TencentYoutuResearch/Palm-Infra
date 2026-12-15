@@ -1,6 +1,7 @@
 #include "kernels/cuda/dsv4_sparse.h"
 #include <climits>
 #include <mutex>
+#include <type_traits>
 #include "kernels/cuda/dsv4_rope.cuh"
 #include "kernels/cuda/fp8.cuh"
 #include "kernels/cuda/bf16.cuh"
@@ -14,8 +15,26 @@ constexpr int dim = 512;
 __device__ float rotate(const float* input, int col, const SparseDecode512& p, bool inverse) {
     return detail::rotate_pair(input, dim, col, p.rotary, p.cosine, p.sine, inverse);
 }
-__global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t* selected,
-                               float* window, int* key_rows, unsigned* packed_inexact) {
+// Decode passes one row by value. Prefill indexes a device array so all
+// positions can run concurrently without changing the reduction order.
+template <class Params>
+__device__ __forceinline__ const SparseDecode512& row_params(const Params& params, int row) {
+    if constexpr (std::is_pointer_v<Params>) return params[row];
+    else return params;
+}
+
+template <class Params>
+__global__ void prepare_window(Params params, const float* kv, const int32_t* selected,
+                               float* window, int* key_rows, unsigned* packed_inexact, float* ring = nullptr) {
+    constexpr bool batch = std::is_pointer_v<Params>;
+    const int row = blockIdx.x;
+    const auto& p = row_params(params, row);
+    const int span = p.window + (batch ? gridDim.x : 0);
+    if constexpr (batch) {
+        kv += size_t(row) * dim;
+        if (selected) selected += size_t(row) * p.selected;
+        key_rows += size_t(row) * (p.max_keys + 1);
+    }
     __shared__ float warp_maxima[16];
     __shared__ int warp_last_key[16];
     const int j = threadIdx.x;
@@ -33,7 +52,15 @@ __global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t
         float scale = detail::activation_e8m0_scale(fmaxf(warp_maxima[block], warp_maxima[block + 1]));
         v = detail::round_e4m3(v / scale) * scale;
     }
-    window[size_t(p.position % p.window) * dim + j] = v;
+    const size_t slot_index = size_t(p.position % p.window) * dim + j;
+    if constexpr (batch) {
+        // Retain all current rows for attention. Only the last writer for
+        // each ring slot publishes its value to the next call.
+        window[size_t(p.window + row) * dim + j] = v;
+        if (row + p.window >= gridDim.x) ring[slot_index] = v;
+    } else {
+        window[slot_index] = v;
+    }
     if (p.full_kv) {
         // V4.1 keeps every slot in place, masked ones as -1, exactly as the
         // reference lays out its window and top-k indices, so each thread can
@@ -44,13 +71,16 @@ __global__ void prepare_window(SparseDecode512 p, const float* kv, const int32_t
         const int compressed_count = p.ratio > 0 ? (selected ? p.selected : min(p.capacity, (p.position + 1) / p.ratio)) : 0;
         for (int i = j; i < window_count; i += blockDim.x) {
             const int slot = i - p.leading_slots;
-            key_rows[1 + i] = slot >= 0 && slot < visible ? (first + slot) % p.window : -1;
+            const int position = first + slot;
+            const int local = position - (p.position - row);
+            key_rows[1 + i] = slot < 0 || slot >= visible ? -1 :
+                (batch && local >= 0 ? p.window + local : position % p.window);
         }
         int last_key = -1;
         for (int i = j; i < compressed_count; i += blockDim.x) {
             const int idx = selected ? selected[i] : i;
             const bool valid = idx >= 0 && idx < p.capacity;
-            key_rows[1 + window_count + i] = valid ? p.window + idx : -1;
+            key_rows[1 + window_count + i] = valid ? span + idx : -1;
             if (valid) last_key = i;
         }
         if (selected && compressed_count) {
@@ -135,10 +165,19 @@ __global__ void pack_visible_kv(int window_size, const float* window, const floa
 //     in order, rescaling each partial sum between tiles.
 constexpr int v41_threads = dim;
 enum class V41ValueLoop { Scalar, DenseWindow, Paired, ShortWindow };
-template <bool PackedKV, V41ValueLoop Values = V41ValueLoop::Scalar>
+template <bool PackedKV, V41ValueLoop Values = V41ValueLoop::Scalar, class Params = SparseDecode512>
 __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
-        SparseDecode512 p, const float* query, const float* sink, const float* window,
+        Params params, const float* query, const float* sink, const float* window,
         const float* compressed, const int* keys, float* out, float* workspace, SparsePackedKvWorkspace packed) {
+    constexpr bool batch = std::is_pointer_v<Params>;
+    const auto& p = row_params(params, blockIdx.y);
+    const int span = p.window + (batch ? gridDim.y : 0);
+    if constexpr (batch) {
+        const size_t offset = size_t(blockIdx.y) * p.heads * dim;
+        query += offset;
+        out += offset;
+        keys += size_t(blockIdx.y) * (p.max_keys + 1);
+    }
     __shared__ float q[dim], temp[dim];
     __shared__ float tile_max[64], correction[64], tile_sum[64], denominator;
     extern __shared__ float local_scores[];
@@ -174,7 +213,7 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
             for (int d = key_lane; d < dim; d += 8)
                 dot = fmaf(q[d], __uint_as_float(unsigned(k[d]) << 16), dot);
         } else {
-            const float* k = key(row, window, compressed, p.window);
+            const float* k = key(row, window, compressed, span);
 #pragma unroll 16
             for (int d = key_lane; d < dim; d += 8)
                 dot = fmaf(q[d], k[d], dot);
@@ -259,7 +298,7 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
                         low = fmaf(score, value.x, low);
                         high = fmaf(score, value.y, high);
                     } else {
-                        const float* value = key(row, window, compressed, p.window) + column;
+                        const float* value = key(row, window, compressed, span) + column;
                         low = fmaf(score, value[0], low);
                         high = fmaf(score, value[1], high);
                     }
@@ -289,7 +328,7 @@ __global__ void __launch_bounds__(v41_threads) sparse_heads_v41(
                 if (row >= 0) {
                     const float value = use_packed_kv
                         ? __uint_as_float(unsigned(packed.values[size_t(j) * dim + t]) << 16)
-                        : key(row, window, compressed, p.window)[t];
+                        : key(row, window, compressed, span)[t];
                     sum = fmaf(scores[j], value, sum);
                 }
             };
@@ -428,6 +467,42 @@ bool dsv4_reference_exp_device(float* values, size_t count) {
     return cudaGetLastError() == cudaSuccess &&
            cudaMemcpyAsync(values, buffer, count * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
            cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+size_t sparse_prefill_bytes(const SparseDecode512& p, int tokens) {
+    if (!p.full_kv || tokens < 2 || tokens > 65535 || p.window < 1 || p.heads < 1 ||
+        p.max_keys > 4096 || p.max_keys < p.window || p.selected < 0 ||
+        p.selected > p.max_keys - p.window || p.capacity > INT_MAX - p.window - tokens)
+        return 0;
+    return size_t(tokens) * (sizeof(p) + (p.max_keys + 1) * sizeof(int)) +
+           size_t(p.window + tokens) * dim * sizeof(float);
+}
+
+cudaError_t launch_dsv4_sparse_prefill(const SparseDecode512* rows, int tokens,
+    const float* query, const float* kv, const float* sink, float* window,
+    const float* compressed, const int32_t* indices, float* out,
+    void* scratch, size_t bytes, cudaStream_t stream) {
+    const auto& p = rows[0];
+    const size_t required = sparse_prefill_bytes(p, tokens);
+    if (!required || bytes < required || !scratch || (p.ratio && (!compressed || !indices)))
+        return cudaErrorInvalidValue;
+    auto* params = static_cast<SparseDecode512*>(scratch);
+    auto* keys = reinterpret_cast<int*>(params + tokens);
+    auto* values = reinterpret_cast<float*>(keys + size_t(tokens) * (p.max_keys + 1));
+    auto err = cudaMemcpyAsync(params, rows, tokens * sizeof(p), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) return err;
+    // Snapshot the previous ring before any parallel writes. At position
+    // zero no query can reference the snapshot, but unused ring slots reset.
+    const size_t ring_bytes = size_t(p.window) * dim * sizeof(float);
+    err = p.position ? cudaMemcpyAsync(values, window, ring_bytes, cudaMemcpyDeviceToDevice, stream)
+                     : cudaMemsetAsync(window, 0, ring_bytes, stream);
+    if (err != cudaSuccess) return err;
+    prepare_window<<<tokens, dim, 0, stream>>>(params, kv, indices, values, keys, nullptr, window);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+    const dim3 grid(p.heads, tokens);
+    sparse_heads_v41<false><<<grid, v41_threads, p.max_keys * sizeof(float), stream>>>(
+        params, query, sink, values, compressed, keys, out, nullptr, {});
+    return cudaGetLastError();
 }
 
 cudaError_t launch_dsv4_sparse512(const SparseDecode512& p, const float* query, const float* kv,

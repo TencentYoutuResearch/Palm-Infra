@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/cuda/dsv4_sparse.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -277,6 +278,7 @@ struct CudaBackend::Impl : HostMoeFfn {
         OperatorFallbackPolicy::ALLOW_REFERENCE;
     void* activation = nullptr;
     size_t activation_bytes = 0;
+    std::vector<mollm_cuda::SparseDecode512> sparse_rows;
     void* activation_fp16 = nullptr;
     size_t activation_fp16_bytes = 0;
     void* quantized_weight_scratch = nullptr;

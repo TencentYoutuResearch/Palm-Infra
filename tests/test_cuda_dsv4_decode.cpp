@@ -677,6 +677,50 @@ void check_sparse(bool indexed, int ratio, int rotary) {
     }
 }
 
+void check_v41_sparse_prefill(int start, int tokens, bool indexed) {
+    using namespace mollm_cuda;
+    constexpr int heads = 2, dim = 512, window = 128, capacity = 64;
+    const int selected = indexed ? 73 : 0, stride = window + selected + 1;
+    Array<float> q(tokens * heads * dim), kv(tokens * dim), sink(heads), cache(capacity * dim),
+        ring(window * dim), reference_ring(window * dim), out(q.size), ref(q.size);
+    Array<int> keys(stride), indices(tokens * 73);
+    fill(q);
+    fill(kv);
+    fill(sink);
+    fill(cache);
+    fill(ring);
+    std::copy_n(ring.data, ring.size, reference_ring.data);
+    std::fill_n(indices.data, indices.size, -1);
+    std::vector<SparseDecode512> params;
+    for (int i = 0; i < tokens; ++i) {
+        SparseDecode512 p{heads, window, indexed ? 2 : 0, capacity, selected, start + i,
+                          64, stride - 1, 1.f / std::sqrt(float(dim)), 1.e-6f};
+        p.full_kv = true;
+        p.window_slots = start ? 0 : std::min(window, tokens);
+        p.leading_slots = start ? std::max(0, window - p.position - 1) : 0;
+        dsv4_rope_angles(p.position, Dsv4RopeConfig{}, p.cosine, p.sine);
+        params.push_back(p);
+        if (indexed && i % 3) {
+            indices.data[i * selected + 2] = i % capacity;
+            indices.data[i * selected + 66] = i % 2 ? capacity : 3;
+        }
+    }
+    const size_t bytes = sparse_prefill_bytes(params[0], tokens);
+    check(bytes && !sparse_prefill_bytes(params[0], 1), "sparse prefill admission");
+    Array<uint8_t> scratch(bytes);
+    const auto stream = cudaStreamPerThread;
+    for (int i = 0; i < tokens; ++i)
+        cuda_check(launch_dsv4_sparse512(params[i], q.data + i * heads * dim, kv.data + i * dim,
+            sink.data, reference_ring.data, indexed ? cache.data : nullptr,
+            indexed ? indices.data + i * selected : nullptr, keys.data, ref.data + i * heads * dim, stream));
+    cuda_check(launch_dsv4_sparse_prefill(params.data(), tokens, q.data, kv.data, sink.data,
+        ring.data, indexed ? cache.data : nullptr, indexed ? indices.data : nullptr,
+        out.data, scratch.data, bytes, stream));
+    cuda_check(cudaStreamSynchronize(stream));
+    check(std::memcmp(ref.data, out.data, sizeof(float) * out.size) == 0, "batched sparse output");
+    check(std::memcmp(reference_ring.data, ring.data, sizeof(float) * ring.size) == 0, "batched sparse KV state");
+}
+
 void check_v41_sparse_tail() {
     constexpr int heads = 2, width = 512, window = 128, capacity = 512;
     Array<float> query(heads * width), kv(width), sink(heads), ring(window * width),
@@ -1014,5 +1058,10 @@ int main() {
     check_mxfp8_prefill(4096, 2);
     check_mxfp8_prefill(8192, 1);
 #endif
+    check_v41_sparse_prefill(0, 7, false);
+    check_v41_sparse_prefill(0, 273, true);
+    check_v41_sparse_prefill(23, 111, true);
+    check_v41_sparse_prefill(472, 137, false);
+    check_v41_sparse_prefill(472, 472, true);
     return 0;
 }

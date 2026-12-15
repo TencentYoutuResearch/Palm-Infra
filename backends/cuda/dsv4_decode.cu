@@ -380,11 +380,17 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
     rope.beta_fast = f32(4, 32.f);
     rope.beta_slow = f32(5, 1.f);
     const size_t scratch_bytes = size_t(max_keys + 1) * sizeof(int) + score_elements * sizeof(float);
+    p.full_kv = full_kv;
+    // Verification captures a ring snapshot after each token. Ordinary
+    // prefill only needs the final ring, so its queries can run together.
+    const size_t batch_bytes = impl_->v41_verification ? 0 : mollm_cuda::sparse_prefill_bytes(p, tokens);
+    const bool batch = batch_bytes && impl_->reserve(impl_->activation, impl_->activation_bytes, batch_bytes);
+    if (batch) impl_->sparse_rows.resize(tokens);
     // With a full window, gathering once reduces the repeated reads by the heads.
     const bool pack_kv = full_kv && rows == 1 && pos >= window && max_keys <= 4096 &&
         impl_->reserve(impl_->activation, impl_->activation_bytes,
                        scratch_bytes + sizeof(unsigned) + size_t(max_keys) * dim * sizeof(uint16_t));
-    if (!pack_kv && !impl_->reserve(impl_->activation, impl_->activation_bytes, scratch_bytes)) {
+    if (!batch && !pack_kv && !impl_->reserve(impl_->activation, impl_->activation_bytes, scratch_bytes)) {
         impl_->failed = true;
         return true;
     }
@@ -405,11 +411,14 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
         if (full_kv) {
             // A prefill from position 0 pads the visible window to the call's
             // width; later calls keep the still-empty slots in front.
-            p.full_kv = true;
             p.leading_slots = pos ? std::max(0, window - (p.position + 1)) : 0;
             p.window_slots = pos ? 0 : std::min(window, tokens);
         }
         dsv4_rope_angles(p.position, rope, p.cosine, p.sine);
+        if (batch) {
+            impl_->sparse_rows[row] = p;
+            continue;
+        }
         err = mollm_cuda::launch_dsv4_sparse512(
             p, device_pointer_const<float>(*inputs[0]) + row * width,
             device_pointer_const<float>(*inputs[1]) + size_t(row) * dim,
@@ -420,7 +429,15 @@ bool CudaBackend::try_dsv4_sparse_decode(const GraphNode& node, const std::vecto
         if (full_kv && err == cudaSuccess)
             err = impl_->capture_state_prefix_row(*inputs[3], tokens, row, cudaStreamPerThread);
     }
-    if (!mollm_cuda::report_cuda(err, "DSV4 sparse decode")) impl_->failed = true;
+    if (batch && err == cudaSuccess) {
+        err = mollm_cuda::launch_dsv4_sparse_prefill(impl_->sparse_rows.data(), tokens,
+            device_pointer_const<float>(*inputs[0]), device_pointer_const<float>(*inputs[1]),
+            device_pointer_const<float>(*inputs[2]), device_pointer<float>(*inputs[3]),
+            ratio ? device_pointer_const<float>(*cache) : nullptr,
+            selected ? device_pointer_const<int32_t>(*indices) : nullptr,
+            result, impl_->activation, impl_->activation_bytes, cudaStreamPerThread);
+    }
+    if (!mollm_cuda::report_cuda(err, "DSV4 sparse attention")) impl_->failed = true;
     else if (full_kv && impl_->bf16_output_request == output) impl_->bf16_output_done = true;
     return true;
 }

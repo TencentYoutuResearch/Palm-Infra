@@ -28,6 +28,14 @@ cudaError_t launch_dsv4_sparse512(const SparseDecode512&, const float* query, co
                                   const int32_t* selected, int* key_rows, float* out,
                                   cudaStream_t stream, float* score_workspace = nullptr,
                                   SparsePackedKvWorkspace packed_kv = {});
+// Full-KV prefill with consecutive positions and identical geometry.
+// The host supplies per-row RoPE and padding. One stream owns the workspace.
+size_t sparse_prefill_bytes(const SparseDecode512& p, int tokens);
+cudaError_t launch_dsv4_sparse_prefill(const SparseDecode512* rows, int tokens,
+    const float* query, const float* kv, const float* sink, float* window,
+    const float* compressed, const int32_t* indices, float* out,
+    void* scratch, size_t bytes, cudaStream_t stream);
+
 // Replaces each value with the device's expf, in place. The buffer is host
 // memory. Returns false when the device could not serve the call.
 bool dsv4_reference_exp_device(float* values, size_t count);
