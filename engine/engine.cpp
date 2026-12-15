@@ -1407,8 +1407,11 @@ Tensor LLMEngine::prefill_hidden_paired(const std::vector<int>& token_ids, int f
     const bool completed = [&] {
         int first = 0;
         for (int moe : moe_nodes) {
-            if (!segment(a, first, moe) || !segment(b, first, moe) ||
-                execute_graph_moe_pair(a.ctx, b.ctx, moe) != 1) return false;
+            if (!segment(a, first, moe) || !segment(b, first, moe)) return false;
+            engram.set_expert_busy(true);
+            const int result = execute_graph_moe_pair(a.ctx, b.ctx, moe);
+            engram.set_expert_busy(false);
+            if (result != 1) return false;
             first = moe + 1;
         }
         const int end = static_cast<int>(graph_prefill_.nodes.size());

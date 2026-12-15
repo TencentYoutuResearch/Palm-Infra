@@ -257,6 +257,7 @@ struct EngramIO {
     std::condition_variable changed;
     std::thread worker;
     bool stop = false;
+    bool expert_busy = false;
     // The graph owns the table list and computes the next rows. The worker
     // reads the immutable requests in discovery order and publishes one
     // result at a time under mutex. Drain before growing the list.
@@ -273,7 +274,7 @@ struct EngramIO {
         worker.join();
     }
 
-    bool read_table(Table& t) {
+    bool read_table(Table& t, bool first) {
         // Keep the short decode and verification path free of hashing and
         // scheduling overhead. A long prompt repeats many n-gram rows.
         if (t.rows.size() < 32 * t.moduli.size())
@@ -290,8 +291,19 @@ struct EngramIO {
             gather[i] = it->second;
         }
 
-        if (!reader.read(t.codes, t.scales, t.width, unique.data(), unique.size(), t.values.data(), true))
-            return false;
+        // The first table is due almost immediately. Later tables can yield
+        // between complete batches without holding the reader's queue lock.
+        const size_t batch = reader.rows_per_batch();
+        for (size_t i = 0; i < unique.size(); i += batch) {
+            if (!first) {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return !expert_busy || stop; });
+                if (stop) return false;
+            }
+            if (!reader.read(t.codes, t.scales, t.width, unique.data() + i,
+                             std::min(batch, unique.size() - i), t.values.data() + i * t.width, true))
+                return false;
+        }
 
         // First-occurrence order guarantees gather[i] <= i. Expand backwards
         // in the result buffer without overwriting any still-needed source.
@@ -308,7 +320,7 @@ struct EngramIO {
             if (stop) return;
             auto& t = tables[tables.size() - remaining];
             lock.unlock();
-            const bool ok = t.requested && read_table(t);
+            const bool ok = t.requested && read_table(t, &t == tables.data());
             lock.lock();
             t.ok = ok;
             --remaining;
@@ -345,6 +357,9 @@ struct EngramIO {
     void finish() {
         if (!worker.joinable()) return;
         std::unique_lock<std::mutex> lock(mutex);
+        // A failed graph may exit from inside a paired MoE stage.
+        expert_busy = false;
+        changed.notify_all();
         changed.wait(lock, [&] { return remaining == 0; });
         for (auto& t : tables) t.requested = false;
     }
@@ -391,6 +406,13 @@ EngramScope::EngramScope(EngramIO* io, const int32_t* tokens, size_t count, int 
     : io_(io), previous_(current_engram) {
     if (io) io->start(tokens, count, position);
     current_engram = io;
+}
+
+void EngramScope::set_expert_busy(bool busy) {
+    if (!io_ || !io_->worker.joinable()) return;
+    std::lock_guard<std::mutex> lock(io_->mutex);
+    io_->expert_busy = busy;
+    if (!busy) io_->changed.notify_all();
 }
 
 size_t EngramScope::prefetch_hits() const {

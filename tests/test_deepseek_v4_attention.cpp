@@ -140,9 +140,16 @@ void check_engram_prefetch() {
         for (size_t i = 128; i < prompt.size(); ++i) prompt[i] = i % 4;
         const auto left = lookup(0, 0, 0, prompt);
         const auto right = lookup(1, 0, 0, prompt);
+        {
+            mollm::EngramScope interrupted(io.get(), prompt.data(), prompt.size(), 0);
+            interrupted.set_expert_busy(true);
+            // Simulate an early graph exit with a potentially paused reader.
+        }
         mollm::EngramScope resumed(io.get(), prompt.data(), prompt.size(), 0);
-        CHECK(lookup(0, 0, 0, prompt) == left, "first Engram table restores token order");
-        CHECK(lookup(1, 0, 0, prompt) == right, "second Engram table restores token order");
+        resumed.set_expert_busy(true);
+        CHECK(lookup(0, 0, 0, prompt) == left, "first Engram table can finish during MoE");
+        resumed.set_expert_busy(false);
+        CHECK(lookup(1, 0, 0, prompt) == right, "second Engram table resumes in token order");
         if (io) CHECK(resumed.prefetch_hits() == 2 * prompt.size(), "deduplicated prompt uses both tables");
     }
     const auto reference = lookup(0, 2, 2, {3});

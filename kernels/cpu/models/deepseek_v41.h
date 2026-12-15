@@ -47,6 +47,8 @@ public:
     explicit EngramScope(EngramIO* io, int token = -1, int position = 0);
     EngramScope(EngramIO* io, const int32_t* tokens, size_t count, int position);
     ~EngramScope();
+    // Paired prefill can defer later tables while the MoE stage reads experts.
+    void set_expert_busy(bool busy);
     size_t prefetch_hits() const;
     EngramScope(const EngramScope&) = delete;
     EngramScope& operator=(const EngramScope&) = delete;

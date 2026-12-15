@@ -310,7 +310,8 @@ distinct row once per table. The worker restores token order in the same
 output buffer. It requests up to 256 Engram reads in flight (128 rows),
 falling back to 64 if the larger queue cannot open. This raises the aligned
 read buffer from 512 KiB to 2 MiB. Short requests still issue at most 64 reads
-per batch.
+per batch. During paired prefill, the worker may finish a batch already in
+flight but waits between batches of later tables while MoE executes.
 
 By default, only single-token decode starts reads early. Set these variables
 before loading the engine. Neither changes expert prefetch or expert queue
