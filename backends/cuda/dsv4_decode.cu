@@ -3,6 +3,7 @@
 #include "kernels/cuda/dsv4_sparse.h"
 #include "kernels/cuda/dsv4_mix.h"
 #include "kernels/cuda/fp8_decode.h"
+#include "kernels/cuda/mxfp8_prefill.h"
 #include "kernels/cpu/matmul/matmul_config.h"
 #include "kernels/cpu/tensor_core.h"
 #include "runtime/host_compute.h"
@@ -857,7 +858,20 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
         if ((!grouped && graph_params::get_i32(node.params, 0, 0) != 0) || !scratch ||
             (groups > 1 && (rows / groups) % 32))
             return false;
-        if (!impl_->reserve(impl_->activation, impl_->activation_bytes, scratch)) {
+        size_t mx_bytes = 0;
+#ifdef MOLLM_CUTLASS_MXFP8
+        if (impl_->options.v41_cutlass_mxfp8 && !impl_->v41_verification &&
+            impl_->segment_mode == Impl::SegmentMode::NONE) {
+            if (prepared->fp8_exponent_planes && impl_->bf16_output_request == output)
+                mx_bytes = mollm_cuda::mxfp8_prefill_scratch(int(tokens), rows, inner, groups);
+            else if (impl_->options.v41_cutlass_engram && !prepared->compact_fp8() &&
+                     !grouped && rows == 25600 && inner == 6144)
+                mx_bytes = mollm_cuda::mxfp8_raw_scratch(int(tokens), rows, inner);
+        }
+#endif
+        if (mx_bytes && !impl_->reserve(impl_->activation, impl_->activation_bytes, std::max(scratch, mx_bytes), true))
+            mx_bytes = 0;
+        if (!mx_bytes && !impl_->reserve(impl_->activation, impl_->activation_bytes, scratch)) {
             impl_->failed = true;
             return true;
         }
@@ -871,9 +885,20 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
                 reinterpret_cast<const uint32_t*>(offsets),
                 reinterpret_cast<const uint32_t*>(corrections),
                 prepared->scales()};
-            status = mollm_cuda::launch_fp8_exponent_plane_projection(
-                x, packed, y, rows, inner, impl_->activation, cudaStreamPerThread,
-                int(tokens), groups, impl_->bf16_output_request == output, impl_->v41_verification ? 6 : 1);
+            status = cudaErrorNotSupported;
+#ifdef MOLLM_CUTLASS_MXFP8
+            if (mx_bytes) {
+                status = mollm_cuda::launch_mxfp8_prefill(x, packed, y, int(tokens), rows, inner, groups,
+                    impl_->activation, impl_->activation_bytes, cudaStreamPerThread);
+                if (status == cudaSuccess) ++impl_->cutlass_mxfp8_projections;
+            }
+#endif
+            if (status == cudaErrorNotSupported) {
+                status = mollm_cuda::launch_fp8_exponent_plane_projection(
+                    x, packed, y, rows, inner, impl_->activation, cudaStreamPerThread,
+                    int(tokens), groups, impl_->bf16_output_request == output,
+                    impl_->v41_verification || tokens > 6 ? 6 : 1);
+            }
         } else if (prepared->compact_fp8()) {
             const auto* data = prepared->data;
             const mollm_cuda::PackedFp8Block32Matrix packed{
@@ -885,10 +910,20 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
                 x, packed, y, rows, inner, impl_->activation, cudaStreamPerThread,
                 int(tokens), groups, impl_->bf16_output_request == output);
         } else {
-            status = mollm_cuda::launch_fp8_block32_projection(
-                x, {prepared->data, prepared->scales()}, y, rows, inner, impl_->activation, cudaStreamPerThread,
-                int(tokens), groups, impl_->bf16_output_request == output,
-                impl_->policy.tune_fp8_block32_decode, impl_->v41_verification);
+            const mollm_cuda::Fp8Block32Matrix matrix{prepared->data, prepared->scales()};
+            const bool round = impl_->bf16_output_request == output;
+            status = cudaErrorNotSupported;
+#ifdef MOLLM_CUTLASS_MXFP8
+            if (mx_bytes) {
+                status = mollm_cuda::launch_mxfp8_raw(x, matrix, y, int(tokens), rows, inner, round,
+                    impl_->activation, impl_->activation_bytes, cudaStreamPerThread);
+                if (status == cudaSuccess) ++impl_->cutlass_engram_projections;
+            }
+#endif
+            if (status == cudaErrorNotSupported)
+                status = mollm_cuda::launch_fp8_block32_projection(x, matrix, y, rows, inner,
+                    impl_->activation, cudaStreamPerThread, int(tokens), groups, round,
+                    impl_->policy.tune_fp8_block32_decode, impl_->v41_verification);
         }
         if (status == cudaSuccess && impl_->bf16_output_request == output)
             impl_->bf16_output_done = true;

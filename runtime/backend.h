@@ -55,7 +55,7 @@ public:
     virtual size_t bytes() const = 0;
 };
 
-enum class V41MoeVerification { PerToken, Batch, SharedRouter, PairedExperts, ReadyExperts };
+enum class V41MoeVerification { PerToken, Batch, SharedRouter, PairedExperts, ReadyExperts, LayerReadyExperts };
 
 class Backend {
 public:

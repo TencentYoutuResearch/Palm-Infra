@@ -36,6 +36,10 @@ struct Mxfp4ExpertRows {
 };
 
 struct CompactExpertRows : Mxfp4ExpertRows {};
+struct PrefillExpertRows : Mxfp4ExpertRows {
+    int top_k;
+    int slots[mxfp4_v41_expert_rows_capacity];
+};
 
 template<typename Jobs>
 __device__ __forceinline__ float down_input_weight(const Jobs& jobs, int slot) {
@@ -49,6 +53,10 @@ __global__ void quantize_input(Jobs jobs, const float* input, int k, float limit
     __shared__ float reduction[128];
     const int index = blockIdx.x * 128 + threadIdx.x;
     const int job = blockIdx.y;
+    if constexpr (Down && std::is_same_v<Jobs, Mxfp4V41Batch>) {
+        // All threads of an inactive block exit before reading unwritten gate/up rows.
+        if (!(jobs.active_slots & (uint64_t{1} << job))) return;
+    }
     float x = 0.0f;
     if (index < k) {
         if constexpr (Down) {
@@ -288,8 +296,14 @@ void project_compact_v41(Jobs jobs, const ExactActivationBlock* input, float* ou
     } else if constexpr (std::is_base_of_v<Mxfp4ExpertRows, Jobs>) {
         matrix = Down ? jobs.down : jobs.gate_up;
 #pragma unroll
-        for (int token = 0; token < count; ++token)
-            slots[token] = input_rows[token] = group_offset + job * count + token;
+        for (int token = 0; token < count; ++token) {
+            const int local = group_offset + job * count + token;
+            slots[token] = input_rows[token] = local;
+            if constexpr (std::is_same_v<Jobs, PrefillExpertRows>) {
+                if constexpr (Down) slots[token] = jobs.slots[local];
+                else input_rows[token] = jobs.slots[local] / jobs.top_k;
+            }
+        }
     } else {
         matrix = Down ? jobs.experts[job].down : jobs.experts[job].gate_up;
     }
@@ -306,7 +320,8 @@ void project_compact_v41(Jobs jobs, const ExactActivationBlock* input, float* ou
 
     const auto* codes = reinterpret_cast<const uint4*>(matrix.codes) + size_t(row) * groups;
     const auto* scales = matrix.scales + size_t(row) * groups;
-    constexpr bool raw_only = std::is_same_v<Jobs, Mxfp4ExpertRows>;
+    constexpr bool raw_only = std::is_same_v<Jobs, Mxfp4ExpertRows> ||
+                              std::is_same_v<Jobs, PrefillExpertRows>;
     const auto* compact = raw_only ? nullptr : matrix.compact_scales + size_t(row) * (1 + steps);
     const bool use_raw = raw_only || compact[0];
     constexpr int read_depth = std::is_same_v<Jobs, Mxfp4Jobs> ? 2 : 4;
@@ -599,7 +614,17 @@ static bool can_stage_v41_group() {
 }
 
 bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41Batch& batch, int max_group) {
-    if (!rows || !mxfp4_v41_batch_scratch(tokens, top_k) || max_group < 2 ||
+    if (!mxfp4_v41_batch_scratch(tokens, top_k)) return false;
+    const uint64_t all = (uint64_t{1} << (tokens * top_k)) - 1;
+    if (!plan_mxfp4_v41_subset(rows, tokens, top_k, all, batch, max_group)) return false;
+    return batch.counts[1] || batch.counts[2] || batch.counts[3] || batch.counts[4];
+}
+
+bool plan_mxfp4_v41_subset(const Mxfp4Jobs* rows, int tokens, int top_k, uint64_t active_slots,
+                           Mxfp4V41Batch& batch, int max_group) {
+    static_assert(Mxfp4V41Batch::max_routes < 64);
+    if (!rows || !mxfp4_v41_batch_scratch(tokens, top_k) || !active_slots ||
+        (active_slots >> (tokens * top_k)) || max_group < 2 ||
         max_group > Mxfp4RouteGroup::max_slots) return false;
     if (max_group >= 5 && (tokens < 5 || !can_stage_v41_group<5>())) max_group = 4;
     if (max_group >= 4 && (tokens < 4 || !can_stage_v41_group<4>())) max_group = 3;
@@ -610,7 +635,8 @@ bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41
     const int routes = tokens * top_k;
     Mxfp4RouteGroup groups[Mxfp4V41Batch::max_routes];
     int group_count = 0;
-    uint64_t assigned = 0;
+    batch.active_slots = active_slots;
+    uint64_t assigned = ~active_slots;
     const auto expert = [&](int slot) -> const Mxfp4Expert& {
         return rows[slot / top_k].experts[slot % top_k];
     };
@@ -622,6 +648,7 @@ bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41
         return a.codes == b.codes && a.scales == b.scales && a.compact_scales == b.compact_scales;
     };
     for (int first = 0; first < routes; ++first) {
+        if (!((active_slots >> first) & 1u)) continue;
         const auto& a = expert(first);
         if (!supports(a.gate_up) || !supports(a.down)) return false;
         batch.weights[first] = a.down_input_weight;
@@ -659,7 +686,7 @@ bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41
         const auto& group = groups[i];
         batch.groups[offsets[group.count - 1]++] = group;
     }
-    return batch.counts[1] || batch.counts[2] || batch.counts[3] || batch.counts[4];
+    return true;
 }
 
 template <bool down, int count, typename Jobs>
@@ -689,7 +716,8 @@ cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* inpu
         total_groups += count;
         total_slots += count * width;
     }
-    if (total_slots != routes) return cudaErrorInvalidValue;
+    if (!total_slots || (batch.active_slots >> routes) ||
+        total_slots != __builtin_popcountll(batch.active_slots)) return cudaErrorInvalidValue;
     auto* x = static_cast<ExactActivationBlock*>(scratch);
     auto* activation = x + size_t(batch.tokens) * (hidden / 32);
     auto* gate_up = reinterpret_cast<float*>(activation + size_t(routes) * (intermediate / 32));
@@ -730,6 +758,40 @@ static void project_v41_expert_rows(const Jobs& expert, int rows, bool wide, boo
     project_v41_group<down, 2>(expert, pairs, offset, activation, output, stream);
     offset += pairs * 2;
     project_v41_group<down, 1>(expert, rows - offset, offset, activation, output, stream);
+}
+
+size_t mxfp4_v41_prefill_input_bytes(int tokens) {
+    return tokens > 0 && tokens <= 65535 ? size_t(tokens) * 160 * sizeof(ExactActivationBlock) : 0;
+}
+
+cudaError_t prepare_mxfp4_v41_prefill(const float* input, int tokens, void* packed, cudaStream_t stream) {
+    if (!input || !packed || !mxfp4_v41_prefill_input_bytes(tokens)) return cudaErrorInvalidValue;
+    quantize_input<false, ExactActivationBlock><<<dim3(40, tokens), 128, 0, stream>>>(
+        Mxfp4Jobs{}, input, 5120, 0.f, static_cast<ExactActivationBlock*>(packed));
+    return cudaGetLastError();
+}
+
+cudaError_t launch_mxfp4_v41_prefill_rows(const Mxfp4Expert& expert, int rows, const float* weights,
+    const int* slots, int top_k, const void* packed, float limit, void* scratch, float* routed,
+    cudaStream_t stream) {
+    if (!mxfp4_v41_expert_rows_scratch(rows) || !weights || !slots || top_k < 1 ||
+        !packed || !scratch || !routed) return cudaErrorInvalidValue;
+    PrefillExpertRows jobs{};
+    jobs.gate_up = expert.gate_up;
+    jobs.down = expert.down;
+    jobs.top_k = top_k;
+    std::copy_n(weights, rows, jobs.weights);
+    std::copy_n(slots, rows, jobs.slots);
+    const bool wide = rows >= 3 && can_stage_v41_group<4, PrefillExpertRows>();
+    const bool triple = wide && rows % 4 == 3 && can_stage_v41_group<3, PrefillExpertRows>();
+    auto* activation = static_cast<ExactActivationBlock*>(scratch);
+    auto* gate_up = reinterpret_cast<float*>(activation + size_t(rows) * 72);
+    project_v41_expert_rows<false>(jobs, rows, wide, triple,
+                                   static_cast<const ExactActivationBlock*>(packed), gate_up, stream);
+    quantize_input<true, ExactActivationBlock><<<dim3(18, rows), 128, 0, stream>>>(
+        jobs, gate_up, 2304, limit, activation);
+    project_v41_expert_rows<true>(jobs, rows, wide, triple, activation, routed, stream);
+    return cudaGetLastError();
 }
 
 template<typename Jobs>

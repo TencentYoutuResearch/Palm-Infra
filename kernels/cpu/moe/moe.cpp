@@ -916,6 +916,16 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         }
     }
 
+    // A bounded cache must still advance its admission window in id order.
+    if (expert_stream && !stream_expert_window && host_moe_ffn && seq_len > 1 &&
+        group32_mxfp4 && use_bf16_activations && has_shared_expert &&
+        ldx == hidden_size && ldo == hidden_size) {
+        const auto result = host_moe_ffn->run_ready_prefill(*expert_stream, {
+            x_data, shared_contribution.data(), out_data, seq_len, hidden_size, intermediate_size,
+            top_k, swiglu_limit, offsets, route_tokens, route_weights});
+        if (result != HostFfnResult::Declined) return result == HostFfnResult::Complete;
+    }
+
     int max_count = 0;
     for (int c : counts) max_count = std::max(max_count, c);
     std::vector<float> expert_x((size_t)max_count * (size_t)hidden_size);

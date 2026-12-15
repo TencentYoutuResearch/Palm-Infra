@@ -255,19 +255,65 @@ polling for all expert queues.
 On macOS the file transport requests uncached access with `F_NOCACHE` and
 serves reads with the existing worker pool.
 
-### Engram reads during CUDA decode
+### Optional CUTLASS MXFP8 prefill on DGX Spark
 
-For mapped DeepSeek V4.1 packages with direct Engram reads, CUDA starts a
-worker at the first eligible single-token decode. It uses the current token
-and the previous lookup's mapped history to read the tables in graph order.
-The worker sleeps between steps. Each table has one reusable FP32 result
-buffer (24 KiB for Flash 1017) and a copy of its hash metadata and token map.
-The reader and worker belong to the engine and are released before unmapping
-the package.
+For DeepSeek V4.1 Flash 1017, configure a CUDA build with an existing
+CUTLASS checkout. The tested CUTLASS revision is
+`f3fde58372d33e9a5650ba7b80fc48b3b49d40c8`. This option requires CUDA
+12.9 or later and a single SM121a target.
 
-The lookup still computes the row IDs from the graph's current history.
-It uses a prepared result only when the table and all row IDs match. A changed
-position or history after rollback can therefore trigger an ordinary lookup.
-Prefill and multi-token verification perform their own reads. Set
-`MOLLM_ENGRAM_PREFETCH=0` before loading the engine to disable early reads
-without changing expert prefetch or the Engram direct-read queue.
+```sh
+cmake -S . -B build_cuda -DMOLLM_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121a \
+    -DMOLLM_CUTLASS_ROOT=/path/to/cutlass
+cmake --build build_cuda -j
+export MOLLM_CUDA_V41_PACK_ATTENTION_FP8=1
+export MOLLM_CUDA_V41_CUTLASS_MXFP8=1
+```
+
+Set the variables before loading the model. The master switch
+`MOLLM_CUDA_V41_CUTLASS_MXFP8=1` enables eligible prefill GEMMs with at
+least 128 input rows. Attention additionally needs the packed weight option.
+
+- Attention Wq_b, Wo_a and Wo_b unpack exponent planes one group at a time
+  into reusable CUDA scratch and preserve the BF16 output boundary.
+- The Engram projection reads resident E4M3 codes directly and expands
+  block scales into scratch. Set `MOLLM_CUDA_V41_CUTLASS_ENGRAM=0` to
+  use the original projection. This setting is independent of Engram I/O.
+- The shared expert in the host MoE bridge reuses packed activations for
+  gate and up, applies the existing clipped SwiGLU and BF16 rounding,
+  and packs the result for down. Set `MOLLM_CUDA_V41_CUTLASS_SHARED=0`
+  to disable it. This switch leaves routed MXFP4 experts unchanged.
+
+At shutdown, stderr reports the number of attention projections, Engram
+projections and shared FFNs that used CUTLASS. The model file and expert
+cache layout stay unchanged. Tensor Core accumulation can change logits
+and generated tokens. Short inputs, unsupported layouts, single-token
+decode and DSpark verification retain their original paths.
+
+Set `MOLLM_CUDA_V41_CUTLASS_MXFP8=0` to disable all three paths. Leave
+`MOLLM_CUTLASS_ROOT` empty to build without a CUTLASS dependency.
+
+### Engram reads during CUDA inference
+
+For mapped DeepSeek V4.1 packages with direct Engram reads, CUDA can start
+reading at graph entry for prefill, single-token decode and DSpark batch
+verification. The loader registers the immutable table metadata before the
+first prompt. A single worker reads the tables in graph order using the
+unpadded input tokens and mapped history. Paired prefill shares one request
+across both tiles. The worker sleeps between requests and drains before the
+engine unmaps the package.
+
+Each table reuses an FP32 buffer sized to the largest request seen, up to
+2,048 tokens or 48 MiB per table, whichever comes first. Flash 1017 needs
+24 KiB per token per table, or at most 96 MiB for both result buffers.
+The graph reads any remaining suffix on demand. The normal lookup still
+computes and checks every row ID before using the result at that position.
+After DSpark restores an accepted prefix, its saved history can seed the next
+request. Missing history or a row mismatch falls back to synchronous lookup.
+
+By default, only single-token decode starts reads early. Set these variables
+before loading the engine. Neither changes expert prefetch or the direct-read
+queue.
+
+- `MOLLM_ENGRAM_BATCH_PREFETCH=1` also prefetches prompts and verification batches.
+- `MOLLM_ENGRAM_PREFETCH=0` disables all early Engram reads.

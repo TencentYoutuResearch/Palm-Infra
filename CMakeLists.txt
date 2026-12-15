@@ -22,6 +22,7 @@ option(MOLLM_ARM_NATIVE "Build ARM64 kernels with -mcpu=native for local benchma
 option(MOLLM_METAL "Build the Metal GPU backend (Apple only)" OFF)
 option(MOLLM_CUDA_DECODE_SEGMENTS "CUDA decode segment replay (per-thread default stream)" ON)
 option(MOLLM_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+set(MOLLM_CUTLASS_ROOT "" CACHE PATH "Optional CUTLASS source tree for SM121a MXFP8 prefill")
 option(MOLLM_CUDA "Build the CUDA correctness backend" OFF)
 set(MOLLM_ARM_I8MM "AUTO" CACHE STRING
     "ARM64 i8mm kernel target mode: AUTO, ON, or OFF")
@@ -548,6 +549,21 @@ if(MOLLM_CUDA)
         kernels/cuda/moe.cu
         kernels/cuda/elementwise.cu
         kernels/cuda/recurrent.cu)
+    if(MOLLM_CUTLASS_ROOT)
+        if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "121a" OR CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.9)
+            message(FATAL_ERROR "MXFP8 prefill requires CMAKE_CUDA_ARCHITECTURES=121a and CUDA >= 12.9")
+        endif()
+        if(NOT EXISTS "${MOLLM_CUTLASS_ROOT}/include/cutlass/cutlass.h" OR
+           NOT EXISTS "${MOLLM_CUTLASS_ROOT}/tools/util/include/cutlass/util/packed_stride.hpp")
+            message(FATAL_ERROR "MOLLM_CUTLASS_ROOT must point to a CUTLASS source tree")
+        endif()
+        target_sources(mollm_lib PRIVATE kernels/cuda/mxfp8_prefill.cu)
+        set_source_files_properties(kernels/cuda/mxfp8_prefill.cu PROPERTIES
+            INCLUDE_DIRECTORIES "${MOLLM_CUTLASS_ROOT}/include;${MOLLM_CUTLASS_ROOT}/tools/util/include"
+            COMPILE_OPTIONS "--expt-relaxed-constexpr")
+        set_property(SOURCE backends/cuda/dsv4_decode.cu backends/cuda/mxfp4_ffn.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS MOLLM_CUTLASS_MXFP8=1)
+    endif()
     target_compile_definitions(mollm_lib PUBLIC MOLLM_CUDA=1)
     if(MOLLM_CUDA_DECODE_SEGMENTS)
         target_compile_options(mollm_lib PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>)
@@ -1377,6 +1393,9 @@ if(MOLLM_BUILD_TESTS)
         add_test(NAME test_cuda_hc_compact_backend COMMAND test_cuda_hc_projection --compact)
         set_tests_properties(test_cuda_hc_compact_backend PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda" RUN_SERIAL TRUE)
         add_mollm_test(test_cuda_dsv4_decode tests/test_cuda_dsv4_decode.cpp)
+        if(MOLLM_CUTLASS_ROOT)
+            target_compile_definitions(test_cuda_dsv4_decode PRIVATE MOLLM_CUTLASS_MXFP8=1)
+        endif()
         set_tests_properties(test_cuda_dsv4_decode PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda")
         add_mollm_test(test_cuda_mxfp4_ffn tests/test_cuda_mxfp4_ffn.cpp)
         set_tests_properties(test_cuda_mxfp4_ffn PROPERTIES SKIP_RETURN_CODE 77 LABELS "cuda")

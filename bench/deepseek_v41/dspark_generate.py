@@ -289,6 +289,7 @@ VERIFY_COMMANDS = {
     "batch-moe": "verify-batch-moe", "batch-router": "verify-batch-router",
     "batch-experts": "verify-batch-experts",
     "batch-experts-ready": "verify-batch-experts-ready",
+    "batch-layer-ready": "verify-batch-layer-ready",
 }
 
 
@@ -459,7 +460,7 @@ def exercise_rollback(target, expected, verification):
     start, next_id, kept, _, rollback_ms, _, restored_prefix, _ = target.state(command, [first, wrong])
     if start != position or kept.shape[1] != 1 or next_id != expected[1] or rollback_ms <= 0:
         raise RuntimeError("forced rejection did not restore the greedy target state")
-    prefix_modes = ("batch-prefix", "batch-moe", "batch-router", "batch-experts", "batch-experts-ready")
+    prefix_modes = ("batch-prefix", "batch-moe", "batch-router", "batch-experts", "batch-experts-ready", "batch-layer-ready")
     if verification in prefix_modes and not restored_prefix:
         raise RuntimeError("forced rejection did not exercise recorded prefix restoration")
     start, next_id, kept, *_ = target.state(command, expected[1:3])
@@ -854,7 +855,9 @@ if __name__ == "__main__":
     parser.add_argument("--alternate-order", action="store_true",
                         help="run speculation first in every other pair")
     parser.add_argument("--verification", choices=VERIFY_COMMANDS, action="append",
-                        help="verification mode, repeat to compare modes (default serial)")
+                        help="verification mode, repeat to compare modes (default serial). "
+                             "Experimental batch-layer-ready groups ready MXFP4 experts across "
+                             "tokens in one CUDA verification layer when packed scales are enabled.")
     parser.add_argument("--exercise-rollback", action="store_true",
                         help="verify one forced rejection and full acceptance before generation")
     parser.add_argument("--draft-graph", action="store_true",

@@ -28,6 +28,7 @@ struct RuntimeOptions {
     bool disable_geometric_growth = false;       // MOLLM_CUDA_DISABLE_GEOMETRIC_GROWTH
     bool disable_mxfp4_ffn = false;              // MOLLM_CUDA_DISABLE_MXFP4_FFN
     bool disable_mxfp4_prefill_grouping = false; // MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING
+    bool mxfp4_prefill_ready = false;           // MOLLM_CUDA_MXFP4_PREFILL_READY=1
     bool disable_nvfp4_moe = false;              // MOLLM_CUDA_DISABLE_NVFP4_MOE
     bool disable_nvfp4_grouping = false;         // MOLLM_CUDA_DISABLE_NVFP4_GROUPING
     bool disable_resident_routes = false;        // MOLLM_CUDA_DISABLE_RESIDENT_ROUTES
@@ -41,6 +42,9 @@ struct RuntimeOptions {
     bool dense_prefill_fp32_reference = false; // MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE
     bool v41_decode_graph = false;             // MOLLM_CUDA_V41_DECODE_GRAPH
     bool v41_pack_expert_scales = false;       // MOLLM_CUDA_V41_PACK_EXPERT_SCALES
+    bool v41_cutlass_mxfp8 = false;           // MOLLM_CUDA_V41_CUTLASS_MXFP8
+    bool v41_cutlass_engram = false;           // inherits the MXFP8 switch
+    bool v41_cutlass_shared = false;
     bool v41_pack_attention_fp8 = false;       // MOLLM_CUDA_V41_PACK_ATTENTION_FP8
     bool q4_small_batch = false;               // MOLLM_CUDA_Q4_SMALL_BATCH
     bool nvfp4_batch_pipeline = false;         // MOLLM_CUDA_NVFP4_BATCH_PIPELINE
@@ -116,6 +120,7 @@ inline RuntimeOptions read_runtime_options() {
     options.disable_geometric_growth = set("MOLLM_CUDA_DISABLE_GEOMETRIC_GROWTH");
     options.disable_mxfp4_ffn = set("MOLLM_CUDA_DISABLE_MXFP4_FFN");
     options.disable_mxfp4_prefill_grouping = set("MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING");
+    options.mxfp4_prefill_ready = one("MOLLM_CUDA_MXFP4_PREFILL_READY");
     options.disable_nvfp4_moe = set("MOLLM_CUDA_DISABLE_NVFP4_MOE");
     options.disable_nvfp4_grouping = set("MOLLM_CUDA_DISABLE_NVFP4_GROUPING");
     options.disable_resident_routes = set("MOLLM_CUDA_DISABLE_RESIDENT_ROUTES");
@@ -126,6 +131,9 @@ inline RuntimeOptions read_runtime_options() {
     options.dense_prefill_fp32_reference = one("MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE");
     options.v41_decode_graph = one("MOLLM_CUDA_V41_DECODE_GRAPH");
     options.v41_pack_expert_scales = one("MOLLM_CUDA_V41_PACK_EXPERT_SCALES");
+    options.v41_cutlass_mxfp8 = one("MOLLM_CUDA_V41_CUTLASS_MXFP8");
+    options.v41_cutlass_engram = options.v41_cutlass_mxfp8 && unless_other("MOLLM_CUDA_V41_CUTLASS_ENGRAM");
+    options.v41_cutlass_shared = options.v41_cutlass_mxfp8 && unless_other("MOLLM_CUDA_V41_CUTLASS_SHARED");
     options.v41_pack_attention_fp8 = one("MOLLM_CUDA_V41_PACK_ATTENTION_FP8");
     options.q4_small_batch = one("MOLLM_CUDA_Q4_SMALL_BATCH");
     options.nvfp4_batch_pipeline = one("MOLLM_CUDA_NVFP4_BATCH_PIPELINE");

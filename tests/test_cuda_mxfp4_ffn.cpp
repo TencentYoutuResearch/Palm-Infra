@@ -187,6 +187,34 @@ bool check_v41_compact() {
         }
     }
 
+    // A late expert can fill non-adjacent routes in several rows. Inactive
+    // slots must survive every launch, including a single unshared tail.
+    constexpr int routes = 2 * tokens;
+    Managed<float> partial(routes * hidden);
+    Managed<uint8_t> subset_scratch(mxfp4_v41_batch_scratch(tokens, 2));
+    std::fill_n(partial.data, routes * hidden, -123.f);
+    if (plan_mxfp4_v41_subset(rows, tokens, 2, 0, batch) ||
+        plan_mxfp4_v41_subset(rows, tokens, 2, 1ULL << routes, batch)) return false;
+    uint64_t filled = 0;
+    for (uint64_t mask : {0x999ULL, 0x266ULL, 0x400ULL}) {
+        Mxfp4Jobs sparse[tokens]{};
+        for (int slot = 0; slot < routes; ++slot)
+            if (mask & (1ULL << slot))
+                sparse[slot / 2].experts[slot % 2] = rows[slot / 2].experts[0];
+        if (!plan_mxfp4_v41_subset(sparse, tokens, 2, mask, batch)) return false;
+        check_cuda(launch_mxfp4_v41_batch(batch, inputs.data, 10.f, subset_scratch.data, partial.data, stream));
+        check_cuda(cudaStreamSynchronize(stream));
+        filled |= mask;
+        for (int slot = 0; slot < routes; ++slot) {
+            const float* result = partial.data + slot * hidden;
+            if (filled & (1ULL << slot)) {
+                if (std::memcmp(result, serial.data + (slot / 2) * hidden, hidden * sizeof(float))) return false;
+            } else if (!std::all_of(result, result + hidden, [](float v) { return v == -123.f; })) {
+                return false;
+            }
+        }
+    }
+
     // Prefill reads the package scales directly. Test full groups, both
     // kinds of short tail, and a nonzero output offset inside each launch.
     constexpr int prefill_rows = mxfp4_v41_expert_rows_capacity;
@@ -227,6 +255,31 @@ bool check_v41_compact() {
                 return false;
             }
         }
+    }
+    // Noncontiguous routes share one quantized input across all launches.
+    // An expert may arrive in any order and must leave other routes untouched.
+    Managed<uint8_t> packed_input(mxfp4_v41_prefill_input_bytes(prefill_rows));
+    Managed<float> routed(2 * prefill_rows * hidden);
+    std::fill_n(routed.data, 2 * prefill_rows * hidden, -9271.f);
+    int slots[prefill_rows];
+    float permuted[prefill_rows];
+    for (int i = 0; i < prefill_rows; ++i) {
+        const int token = (7 * i + 3) % prefill_rows;
+        slots[i] = 2 * token + token % 2;
+        permuted[i] = weights[token];
+    }
+    check_cuda(prepare_mxfp4_v41_prefill(prefill_input.data, prefill_rows, packed_input.data, stream));
+    for (int base = 0; base < prefill_rows; base += 7)
+        check_cuda(launch_mxfp4_v41_prefill_rows(raw_expert, std::min(7, prefill_rows - base),
+            permuted + base, slots + base, 2, packed_input.data, 10.f, prefill_scratch.data,
+            routed.data, stream));
+    check_cuda(cudaStreamSynchronize(stream));
+    for (int t = 0; t < prefill_rows; ++t) {
+        const float* row = routed.data + (2 * t + t % 2) * hidden;
+        const float* untouched = routed.data + (2 * t + 1 - t % 2) * hidden;
+        if (std::memcmp(expected.data + t * hidden, row, hidden * sizeof(float)) ||
+            !std::all_of(untouched, untouched + hidden, [](float x) { return x == -9271.f; }))
+            return false;
     }
     return true;
 }

@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
         } else if (command == "verify" || command == "verify-serial-host" || command == "verify-batch" ||
                    command == "verify-batch-prefix" || command == "verify-batch-moe" ||
                    command == "verify-batch-router" || command == "verify-batch-experts" ||
-                   command == "verify-batch-experts-ready") {
+                   command == "verify-batch-experts-ready" || command == "verify-batch-layer-ready") {
             std::vector<int> block;
             for (int id; request >> id;) block.push_back(id);
             if (!request.eof() || block.empty() || block.size() > 6) return 8;
@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
             if (command == "verify-batch-router") moe = V41MoeVerification::SharedRouter;
             if (command == "verify-batch-experts") moe = V41MoeVerification::PairedExperts;
             if (command == "verify-batch-experts-ready") moe = V41MoeVerification::ReadyExperts;
+            if (command == "verify-batch-layer-ready") moe = V41MoeVerification::LayerReadyExperts;
             const bool restore_prefix = command == "verify-batch-prefix" || moe != V41MoeVerification::PerToken;
             const bool serial = command == "verify" || command == "verify-serial-host";
             if (!engine.verify_dspark_greedy(block, result, !serial,

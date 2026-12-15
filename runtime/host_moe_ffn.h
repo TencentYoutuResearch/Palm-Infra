@@ -5,6 +5,20 @@
 #include <vector>
 
 class ThreadPool;
+class ExpertStream;
+
+// Experts are indexed by offsets. Each [offsets[e], offsets[e+1]) span
+// contains the token rows and routing weights for one expert in token order.
+struct HostMoePrefill {
+    const float* input;
+    const float* shared;
+    float* output;
+    int tokens, hidden, intermediate, top_k;
+    float limit;
+    const std::vector<int>& offsets;
+    const std::vector<int>& route_tokens;
+    const std::vector<float>& weights;
+};
 
 // V4.1 uses the same 32-wide FP8 activation blocks for shared and routed experts.
 inline bool uses_group32_expert_activations(const Tensor* shared_gate) {
@@ -31,6 +45,10 @@ public:
     // A contiguous gather of token rows routed to one already-borrowed expert.
     virtual HostFfnResult run_expert_rows(const ExpertLease&, const float*, int, int, int,
                                          float, const float*, float*) {
+        return HostFfnResult::Declined;
+    }
+    // Decline before consuming any leases to retain the ordered CPU path.
+    virtual HostFfnResult run_ready_prefill(ExpertStream&, const HostMoePrefill&) {
         return HostFfnResult::Declined;
     }
     virtual HostFfnResult run_ready_batch(ExpertProvider& provider,

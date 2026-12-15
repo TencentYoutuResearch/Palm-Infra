@@ -41,6 +41,7 @@ struct CudaBackend::Impl : HostMoeFfn {
                                   const Tensor&, float, Tensor&) override;
     HostFfnResult run_expert_rows(const ExpertLease&, const float*, int, int, int,
                                   float, const float*, float*) override;
+    HostFfnResult run_ready_prefill(ExpertStream&, const HostMoePrefill&) override;
     HostFfnResult run_ready_batch(ExpertProvider&, const std::vector<ExpertLease>& leases,
                                   const float* input, int hidden, int intermediate,
                                   float limit, const float* down_input_weights,
@@ -52,6 +53,9 @@ struct CudaBackend::Impl : HostMoeFfn {
     uint64_t mxfp4_verification_moe_batches = 0;
     uint64_t mxfp4_verification_shared_routers = 0;
     uint64_t mxfp4_verification_paired_layers = 0, mxfp4_verification_expert_pairs = 0;
+    uint64_t cutlass_mxfp8_projections = 0;
+    uint64_t cutlass_engram_projections = 0, cutlass_shared_ffns = 0;
+    uint64_t mxfp4_ready_prefill_layers = 0, mxfp4_ready_prefill_routes = 0;
     uint64_t mxfp4_verification_ready_layers = 0, mxfp4_verification_ready_batches = 0;
     uint64_t mxfp4_verification_expert_triples = 0;
     uint64_t mxfp4_verification_expert_fours = 0, mxfp4_verification_expert_fives = 0;
@@ -697,6 +701,17 @@ struct CudaBackend::Impl : HostMoeFfn {
                          static_cast<unsigned long long>(mxfp4_verification_expert_triples),
                          static_cast<unsigned long long>(mxfp4_verification_expert_fours),
                          static_cast<unsigned long long>(mxfp4_verification_expert_fives));
+        if (cutlass_engram_projections || cutlass_shared_ffns)
+            std::fprintf(stderr, "CudaBackend: CUTLASS MXFP8 Engram projections=%llu shared FFNs=%llu\n",
+                         static_cast<unsigned long long>(cutlass_engram_projections),
+                         static_cast<unsigned long long>(cutlass_shared_ffns));
+        if (cutlass_mxfp8_projections)
+            std::fprintf(stderr, "CudaBackend: CUTLASS MXFP8 prefill projections=%llu\n",
+                         static_cast<unsigned long long>(cutlass_mxfp8_projections));
+        if (mxfp4_ready_prefill_layers)
+            std::fprintf(stderr, "CudaBackend: V4.1 ready prefill layers=%llu routes=%llu\n",
+                         static_cast<unsigned long long>(mxfp4_ready_prefill_layers),
+                         static_cast<unsigned long long>(mxfp4_ready_prefill_routes));
         if (mxfp4_verification_ready_layers)
             std::fprintf(stderr, "CudaBackend: V4.1 ready expert verification layers=%llu batches=%llu\n",
                          static_cast<unsigned long long>(mxfp4_verification_ready_layers),

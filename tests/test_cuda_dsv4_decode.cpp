@@ -11,6 +11,7 @@
 #include "kernels/cuda/dsv4_mix.h"
 #include "kernels/cuda/dsv4_sparse.h"
 #include "kernels/cuda/fp8_decode.h"
+#include "kernels/cuda/mxfp8_prefill.h"
 
 #include <algorithm>
 #include <cmath>
@@ -251,6 +252,77 @@ void check_grouped_fp8_exponent_planes(int inner, int groups, int tokens) {
               "grouped FP8 verification preserves scalar results");
     }
 }
+
+#ifdef MOLLM_CUTLASS_MXFP8
+void check_mxfp8_raw_and_shared() {
+    using namespace mollm_cuda;
+    constexpr int m = 137, h = 512, i = 256;
+    const size_t raw = mxfp8_raw_scratch(m, i, h);
+    const size_t shared = mxfp8_shared_scratch(m, h, i);
+    check(raw && shared && !mxfp8_raw_scratch(127, i, h) && !mxfp8_shared_scratch(6, h, i),
+          "MXFP8 raw projection and shared FFN admission");
+    Array<float> x(m * h), ref(m * h), out(m * h);
+    Array<uint8_t> codes(3 * h * i), scales(codes.size / 1024);
+    Array<uint8_t> tmp(std::max({raw, shared, fp8_block32_shared_scratch(h, i, m)}));
+    for (int j = 0; j < x.size; ++j)
+        x.data[j] = std::ldexp(j / h % 2 ? -1.f : 1.f, j / h % 4 - 2);
+    // Three distinct, exactly representable matrices and nonuniform scale tiles.
+    for (int j = 0; j < codes.size; ++j) codes.data[j] = 0x38 - 8 * (j / (h * i));
+    for (int j = 0; j < scales.size; ++j) scales.data[j] = 117 + (j / 5) % 4;
+    const auto weight = [&](int index) {
+        return Fp8Block32Matrix{codes.data + index * h * i, scales.data + index * h * i / 1024};
+    };
+    const auto stream = cudaStreamPerThread;
+    for (bool round : {false, true}) {
+        cuda_check(launch_fp8_block32_projection(x.data, weight(0), ref.data, i, h,
+            tmp.data, stream, m, 1, round));
+        cuda_check(launch_mxfp8_raw(x.data, weight(0), out.data, m, i, h, round, tmp.data, raw, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(ref.data[0] != 0 && std::memcmp(ref.data, out.data, m * i * sizeof(float)) == 0,
+              "MXFP8 raw projection and tail rows");
+    }
+    for (float limit : {0.f, 0.75f}) {
+        cuda_check(launch_fp8_block32_shared_ffn(x.data, weight(0), weight(1), weight(2),
+            ref.data, h, i, limit, tmp.data, stream, m));
+        check(launch_mxfp8_shared(x.data, weight(0), weight(1), weight(2), out.data,
+            m, h, i, limit, tmp.data, shared - 1, stream) == cudaErrorNotSupported,
+            "reject short MXFP8 shared scratch");
+        cuda_check(launch_mxfp8_shared(x.data, weight(0), weight(1), weight(2), out.data,
+            m, h, i, limit, tmp.data, shared, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        check(ref.data[0] != 0 && std::memcmp(ref.data, out.data, out.size * sizeof(float)) == 0,
+              "MXFP8 shared gate, up, clipped SwiGLU and down");
+    }
+}
+
+void check_mxfp8_prefill(int inner, int groups) {
+    using namespace mollm_cuda;
+    constexpr int rows = 256, tokens = 131;
+    const int blocks = rows * inner / 32;
+    const size_t bytes = mxfp8_prefill_scratch(tokens, rows, inner, groups);
+    check(bytes && !mxfp8_prefill_scratch(6, rows, inner, groups), "MXFP8 prefill admission");
+    Array<float> x(tokens * groups * inner), ref(tokens * rows), out(tokens * rows);
+    Array<uint8_t> scratch(std::max(bytes, fp8_block32_scratch(inner, tokens, groups)));
+    Array<uint32_t> codes(blocks * 6), offsets(rows * ((inner / 32 + 31) / 32)), corrections(2);
+    Array<uint8_t> tags(blocks), scales(blocks / 32);
+    // Exact power-of-two operands isolate the padded last tile and grouped
+    // output stride from the change in Tensor Core accumulation order.
+    for (int i = 0; i < x.size; ++i)
+        x.data[i] = std::ldexp(i / inner % 2 ? -1.f : 1.f, i / inner % 5 - 3);
+    for (int i = 0; i < scales.size; ++i) scales.data[i] = 120 + i % 4;
+    const Fp8ExponentPlaneMatrix w{codes.data, tags.data, offsets.data, corrections.data, scales.data};
+    const auto stream = cudaStreamPerThread;
+    cuda_check(launch_fp8_exponent_plane_projection(x.data, w, ref.data, rows, inner,
+        scratch.data, stream, tokens, groups, true, 6));
+    check(launch_mxfp8_prefill(x.data, w, out.data, tokens, rows, inner, groups,
+        scratch.data, bytes - 1, stream) == cudaErrorNotSupported, "reject short MXFP8 scratch");
+    cuda_check(launch_mxfp8_prefill(x.data, w, out.data, tokens, rows, inner, groups,
+        scratch.data, bytes, stream));
+    cuda_check(cudaStreamSynchronize(stream));
+    check(ref.data[0] != 0 && std::memcmp(ref.data, out.data, out.size * sizeof(float)) == 0,
+          "MXFP8 prefill exact inputs");
+}
+#endif
 
 void check_q8() {
     constexpr int n = 17, k = 160, g = k / 32, tokens = 3;
@@ -932,5 +1004,15 @@ int main() {
     check_indexer(537);
     check_indexer(537, true);
     check_indexer(39);
+    // Multiple six-row groups followed by scalar, paired and wider tails.
+    check_grouped_fp8_exponent_planes(1280, 1, 13);
+    check_grouped_fp8_exponent_planes(4096, 2, 472);
+    check_grouped_fp8_exponent_planes(8192, 1, 16);
+#ifdef MOLLM_CUTLASS_MXFP8
+    check_mxfp8_raw_and_shared();
+    check_mxfp8_prefill(1280, 1);
+    check_mxfp8_prefill(4096, 2);
+    check_mxfp8_prefill(8192, 1);
+#endif
     return 0;
 }

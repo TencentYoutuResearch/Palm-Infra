@@ -54,6 +54,7 @@ cudaError_t launch_fp8_block32_projection(const float* x, Fp8Block32Matrix weigh
                                           int inner, void* scratch, cudaStream_t stream, int tokens = 1,
                                           int groups = 1, bool round_output = false, bool tune_decode = false,
                                           bool reuse_weights = false);
+cudaError_t launch_shared_swiglu(float* gate, const float* up, int width, int tokens, float limit, cudaStream_t stream);
 size_t fp8_block32_shared_scratch(int hidden, int intermediate, int tokens);
 // Optional write of the original FP32 input rows to mapped host memory.
 // The CPU may consume it once ready completes.

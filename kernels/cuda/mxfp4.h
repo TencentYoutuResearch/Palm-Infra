@@ -35,6 +35,7 @@ struct Mxfp4V41Batch {
     static constexpr int max_routes = max_tokens * Mxfp4Jobs::capacity;
     Mxfp4RouteGroup groups[max_routes];
     float weights[max_routes];
+    uint64_t active_slots;  // bit (token * top_k + rank in expert-id order)
     int tokens, top_k;
     int counts[Mxfp4RouteGroup::max_slots];
 };
@@ -67,11 +68,22 @@ cudaError_t launch_mxfp4_ffn(const Mxfp4Jobs& jobs, int count, const float* inpu
 size_t mxfp4_v41_batch_scratch(int tokens, int top_k);
 bool plan_mxfp4_v41_batch(const Mxfp4Jobs* rows, int tokens, int top_k, Mxfp4V41Batch& batch,
                          int max_group = 2);
+// Plan just the ready routes, including singleton groups. Other output slots
+// retain their previous contents until their own subset is launched.
+bool plan_mxfp4_v41_subset(const Mxfp4Jobs* rows, int tokens, int top_k, uint64_t active_slots,
+                           Mxfp4V41Batch& batch, int max_group = Mxfp4RouteGroup::max_slots);
 cudaError_t launch_mxfp4_v41_batch(const Mxfp4V41Batch& batch, const float* input, float limit,
                                    void* scratch, float* output, cudaStream_t stream);
 
 inline constexpr int mxfp4_v41_expert_rows_capacity = 32;
 size_t mxfp4_v41_expert_rows_scratch(int rows);
+// Route slots are token * top_k + rank in expert-id order. The input
+// activations are quantized once per layer and reused by all expert launches.
+size_t mxfp4_v41_prefill_input_bytes(int tokens);
+cudaError_t prepare_mxfp4_v41_prefill(const float* input, int tokens, void* packed, cudaStream_t stream);
+cudaError_t launch_mxfp4_v41_prefill_rows(const Mxfp4Expert& expert, int rows, const float* weights,
+    const int* slots, int top_k, const void* packed, float limit, void* scratch, float* routed,
+    cudaStream_t stream);
 // One 5120 x 2304 expert with aligned codes and package-native scales.
 // Weights are host routing scalars. The tensors and scratch are GPU accessible.
 cudaError_t launch_mxfp4_v41_expert_rows(const Mxfp4Expert& expert, int rows, const float* weights,

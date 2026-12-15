@@ -1,3 +1,4 @@
+#include "kernels/cuda/fp8_planes.cuh"
 #include "kernels/cuda/fp8_decode.h"
 #include "kernels/cuda/fp8.cuh"
 #include <type_traits>
@@ -370,44 +371,20 @@ __global__ __launch_bounds__(32 * Warps) void fp8_exception_gemm(const float* x,
     if (!lane) y[size_t(blockIdx.y) * rows + row] = Round ? detail::round_bf16(sum) : sum;
 }
 
-__device__ __forceinline__ uint32_t fp8_correction_bytes(const uint32_t* corrections, uint32_t offset) {
-    const auto* source = corrections + offset / 4;
-    return __funnelshift_r(source[0], source[1], (offset % 4) * 8);
-}
-
 template <int Tokens, int Stride, typename Stored, typename Select>
 __device__ __forceinline__ void fp8_exponent_plane_dot(
     const Fp8ExponentPlaneMatrix& weight, size_t block, uint32_t offset, unsigned tags,
     Select select, const Stored* activation, float scale, float (&sums)[Tokens]) {
-    const unsigned low_flags = tags & 15, high_flags = tags >> 4;
-    const uint32_t low = __byte_perm(fp8_correction_bytes(weight.corrections, offset), 0, select(low_flags));
-    const uint32_t high = __byte_perm(
-        fp8_correction_bytes(weight.corrections, offset + __popc(low_flags)), 0, select(high_flags));
-    const auto* tile = weight.codes + (block / 32) * 32 * 6;
-    const size_t lane = block % 32;
-    const uint4 a = reinterpret_cast<const uint4*>(tile)[lane];
-    const uint2 b = reinterpret_cast<const uint2*>(tile + 32 * 4)[lane];
-    const uint32_t words[7] = {a.x, a.y, a.z, a.w, b.x, b.y, 0};
     float dots[Tokens] = {};
-#pragma unroll
-    for (int i = 0; i < 32; i += 2) {
-        const int offset = i * 6;
-        const uint32_t pair = __funnelshift_r(words[offset / 32], words[offset / 32 + 1], offset % 32) & 0xfffu;
-        const uint32_t core = (pair & 0x01fu) | ((pair & 0x020u) << 2) |
-                              ((pair & 0x7c0u) << 2) | ((pair & 0x800u) << 4);
-        // Predict the top exponent bit as one and the next as one unless
-        // the two stored exponent bits are both set. Apply the exact flips.
-        const uint32_t predicted = 0x6060u ^ (((core & (core << 1)) << 1) & 0x2020u);
-        const uint32_t flips = (((low >> i) & 1u) << 5) | (((low >> (i + 1)) & 1u) << 13) |
-                               (((high >> i) & 1u) << 6) | (((high >> (i + 1)) & 1u) << 14);
-        const float2 value = e4m3x2(core | (predicted ^ flips));
+    detail::decode_plane_pairs(weight, block, offset, tags, select, [&](int i, uint32_t pair) {
+        const float2 value = e4m3x2(pair);
 #pragma unroll
         for (int token = 0; token < Tokens; ++token) {
             const auto* row = activation + token * Stride;
             dots[token] = fmaf(fp8_stage_value(row[i]), value.x, dots[token]);
             dots[token] = fmaf(fp8_stage_value(row[i + 1]), value.y, dots[token]);
         }
-    }
+    });
 #pragma unroll
     for (int token = 0; token < Tokens; ++token)
         sums[token] = fmaf(dots[token], scale, sums[token]);
@@ -676,7 +653,9 @@ cudaError_t launch_fp8_exponent_plane_projection(const float* x, Fp8ExponentPlan
             done += chunk * blocks;
             return cudaGetLastError();
         };
-        if (tokens <= 6) {
+        // A grid handles all complete token groups. Smaller launches consume
+        // the tail or take over when a larger shared-memory request fails.
+        if (shared_weight_rows >= 3) {
             if (const auto status = launch_rows(std::integral_constant<int, 6>{}); status != cudaSuccess)
                 return status;
             // If the wide 8192 projection could not opt in to enough shared
@@ -700,6 +679,12 @@ cudaError_t launch_fp8_exponent_plane_projection(const float* x, Fp8ExponentPlan
         return launch(std::integral_constant<int, 8192>{}, std::integral_constant<int, 32>{}, round);
     };
     return round_output ? select(std::true_type{}) : select(std::false_type{});
+}
+
+cudaError_t launch_shared_swiglu(float* gate, const float* up, int width, int tokens,
+                                  float limit, cudaStream_t stream) {
+    shared_swiglu<false><<<dim3((width + 127) / 128, tokens), 128, 0, stream>>>(gate, up, width, limit);
+    return cudaGetLastError();
 }
 
 size_t fp8_block32_shared_scratch(int hidden, int intermediate, int tokens) {
