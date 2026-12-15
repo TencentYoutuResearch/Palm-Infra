@@ -873,6 +873,19 @@ void check_v41_index(int visible, int top_k, int mode, bool append, bool ties = 
                   heads, width, visible, scores.data()), "CPU V4.1 index scores");
         close("V4.1 index scores", scratch.data + heads * width, scores.data(), visible, 0);
     }
+    if (mode == 1 && visible < capacity) {
+        // A prefill row may end partway through a selected candidate block.
+        // Its mask extends to the end of that block or the end of this call.
+        p.mask_extent = std::min(visible + 4, capacity);
+        if (visible)
+            std::fill(mask_ref.begin() + visible,
+                      mask_ref.begin() + std::min(p.mask_extent, ((visible - 1) / block_size + 1) * block_size), 1);
+        cuda_check(mollm_cuda::launch_v41_index_decode(p, q.data, weights.data, nullptr,
+            cache.data, mask.data, output.data, scratch.data, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        check(std::equal(mask_ref.begin(), mask_ref.end(), mask.data), "V4.1 prefill partial candidate block");
+        check(std::equal(output_ref.begin(), output_ref.end(), output.data), "V4.1 prefill causal indices");
+    }
 }
 
 void check_v41_compressor(int ratio) {
@@ -1066,5 +1079,6 @@ int main() {
     check_grouped_fp8_exponent_planes(1280, 1, 3);
     check_grouped_fp8_exponent_planes(1280, 1, 4);
     check_grouped_fp8_exponent_planes(1280, 1, 6);
+    check_v41_index(542, 512, 1, true);
     return 0;
 }

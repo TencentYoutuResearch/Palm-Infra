@@ -66,6 +66,7 @@ constexpr int v41_index_max_visible = 1024;
 struct V41IndexDecode {
     int heads, visible, rotary, top_k;
     int candidate_mode, candidate_width, block_size, keep_blocks;
+    int mask_extent = 0; // Zero limits the output mask to this row's visible keys.
     float head_scale;
     float query_cos[32], query_sin[32], key_cos[32], key_sin[32];
 };

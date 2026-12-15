@@ -431,8 +431,11 @@ __global__ void v41_index_candidate_mask(V41IndexDecode p, const float* scores, 
                 selected[ids[i]] = 1;
         __syncthreads();
     }
-    for (int i = lane; i < p.candidate_width; i += v41_index_threads)
-        mask[i] = i < p.visible ? selected[i / p.block_size] : 0;
+    const int extent = p.mask_extent ? p.mask_extent : p.visible;
+    for (int i = lane; i < p.candidate_width; i += v41_index_threads) {
+        const int block = i / p.block_size;
+        mask[i] = i < extent && block < blocks ? selected[block] : 0;
+    }
 }
 
 __global__ void v41_index_select(V41IndexDecode p, const float* scores, const uint8_t* mask,
@@ -762,7 +765,8 @@ cudaError_t launch_v41_index_decode(const V41IndexDecode& p, const float* query,
         p.rotary % 2 || p.candidate_mode < -1 || p.candidate_mode > 1 ||
         (p.candidate_mode && (!candidates || p.candidate_width < p.visible ||
                              p.candidate_width > INT_MAX - v41_index_threads)) ||
-        (p.candidate_mode == 1 && (p.block_size <= 0 || p.keep_blocks <= 0)) ||
+        (p.candidate_mode == 1 && (p.block_size <= 0 || p.keep_blocks <= 0 ||
+            (p.mask_extent && (p.mask_extent < p.visible || p.mask_extent > p.candidate_width)))) ||
         !query || !weights || !key_cache || !indices || !scratch || (new_key && !p.visible))
         return cudaErrorInvalidValue;
     float* scores = scratch + p.heads * v41_index_width;

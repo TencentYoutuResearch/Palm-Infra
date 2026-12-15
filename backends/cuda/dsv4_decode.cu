@@ -685,7 +685,7 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
     using namespace mollm_cuda;
     const int rows = token_rows(out);
     if (impl_->segment_mode != Impl::SegmentMode::NONE || in.size() < 7 ||
-        rows < 1 || rows > v41_verification_rows || (rows > 1 && !impl_->v41_verification) ||
+        rows < 1 || (impl_->v41_verification && rows > v41_verification_rows) ||
         !scalar(in[5]) || !scalar(in[6]))
         return false;
     const auto ip = [&](int i, int fallback = 0) {
@@ -709,7 +709,8 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
         return false;
     int32_t position, tokens;
     if (!impl_->read_uploaded_int(*in[5], position) || !impl_->read_uploaded_int(*in[6], tokens) ||
-        position < 0 || position > INT_MAX - rows || tokens != rows || (rows > 1 && position == 0))
+        position < 0 || position > INT_MAX - rows || tokens != rows ||
+        (impl_->v41_verification && rows > 1 && position == 0))
         return false;
     const int visible = (position + rows) / ratio;
     if (visible > v41_index_max_visible || visible > in[3]->shape[1] ||
@@ -723,6 +724,9 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
     p.top_k = static_cast<int>(out->shape[0]);
     p.candidate_mode = mode;
     p.candidate_width = mode ? static_cast<int>(in[4]->shape[0]) : 0;
+    // Prefill shares a candidate table across layers. Match the CPU mask
+    // through the last block, even when a row sees only part of that block.
+    if (mode == 1 && !impl_->v41_verification && rows > 1) p.mask_extent = visible;
     p.block_size = block_size;
     p.keep_blocks = keep_blocks;
     p.head_scale = (1.f / std::sqrt(float(heads))) * (1.f / std::sqrt(float(width)));
@@ -737,6 +741,8 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
     auto* cache = device_pointer<float>(*in[3]);
     auto* candidates = mode ? device_pointer<uint8_t>(*in[4]) : nullptr;
     auto* indices = device_pointer<int32_t>(*out);
+    // The same stream orders appends and queries, so all prefill rows can
+    // reuse one score buffer. Only verification needs intermediate snapshots.
     for (int row = 0; row < rows; ++row) {
         const int current = position + row;
         p.visible = (current + 1) / ratio;
@@ -749,7 +755,7 @@ bool CudaBackend::try_v41_index_decode(const GraphNode& node,
                 weights + size_t(row) * heads, append ? new_keys + size_t(row) * width : nullptr,
                 cache, candidates ? candidates + size_t(row) * p.candidate_width : nullptr,
                 indices + size_t(row) * p.top_k, static_cast<float*>(impl_->activation), cudaStreamPerThread);
-        if (status == cudaSuccess && owns_keys)
+        if (status == cudaSuccess && owns_keys && impl_->v41_verification)
             status = impl_->capture_state_prefix_row(*in[3], rows, row, cudaStreamPerThread);
         if (!report_cuda(status, "V4.1 index decode")) {
             impl_->failed = true;
