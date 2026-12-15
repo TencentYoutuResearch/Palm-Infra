@@ -1022,7 +1022,7 @@ std::unique_ptr<MoeExpertCache::Entry> MoeExpertCache::remove_entry_locked(
 
 MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
     const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down, int expert,
-    bool speculative, float prediction_confidence) {
+    bool speculative, float prediction_confidence, bool complete_union) {
     size_t required = 0;
     if (!expert_pair_bytes(gate_up, down, required, read_alignment_))
         return nullptr;
@@ -1063,7 +1063,13 @@ MoeExpertCache::Entry* MoeExpertCache::reserve_entry_locked(
             VictimKey best_key{};
             for (auto* entry : eviction_entries_) {
                 if (entry->is_loading() || entry->pins != 0) continue;
-                const auto key = victim_key_locked(entry, prefer_left);
+                auto key = victim_key_locked(entry, prefer_left);
+                // All hits in this union were marked before reserving misses.
+                // Old entries of this pair cannot serve the current block,
+                // even if the previous decode retained them for another token.
+                if (complete_union && entry->gate_up == gate_up && entry->down == down &&
+                    entry->forward_epoch != forward_epoch_)
+                    key.rank = -1;
                 if (!victim_entry || global_victim_before_locked(
                         entry, key, victim_entry, best_key)) {
                     victim_entry = entry;
@@ -1522,6 +1528,12 @@ void MoeExpertCache::score_prediction_locked(int layer, const std::vector<int>& 
 
 bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const MoeExpertTensorSource* down,
                                const std::vector<int>& experts) {
+    return request_many_impl(gate_up, down, experts, false);
+}
+
+bool MoeExpertCache::request_many_impl(const MoeExpertTensorSource* gate_up,
+                                       const MoeExpertTensorSource* down,
+                                       const std::vector<int>& experts, bool complete_union) {
     if (!valid_pair(gate_up, down, 0)) {
         std::fprintf(stderr, "Expert cache: invalid expert pair request\n");
         return false;
@@ -1589,7 +1601,8 @@ bool MoeExpertCache::request_many(const MoeExpertTensorSource* gate_up, const Mo
         route_width = previous_route == forward_epoch_ ? std::max(route_width, requested_width) : requested_width;
         queued_entries.reserve(missing.size());
         for (int expert : missing) {
-            auto* entry = reserve_entry_locked(gate_up, down, expert);
+            auto* entry = reserve_entry_locked(gate_up, down, expert, false, 0.0f,
+                                               complete_union);
             if (!entry) continue;  // acquire() refills a streaming window.
             ++misses_;
             queued_entries.push_back(entry);

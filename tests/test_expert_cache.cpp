@@ -155,6 +155,42 @@ void test_layer_hints() {
           stats.prefetch_load_bytes == 8, "one logical read per expert across hints and demand");
 }
 
+void test_prefill_union_reclaims_old_experts() {
+    for (bool complete : {false, true}) {
+        for (bool pinned : {false, true}) {
+            MoeExpertCache cache;
+            auto g1 = spec("g1", 0), d1 = spec("d1", 12);
+            g1.layer = d1.layer = 1;
+            check(cache.open(std::make_shared<PausedReads>(), 24, 1, false, false) &&
+                  cache.add_source(spec("g0", 0)) && cache.add_source(spec("d0", 12)) &&
+                  cache.add_source(g1) && cache.add_source(d1) &&
+                  cache.set_global_capacity_pool(true), "open three-slot union cache");
+            auto* gate = cache.find_source("g0");
+            auto* down = cache.find_source("d0");
+            auto* next = cache.find_source("g1");
+            auto* next_down = cache.find_source("d1");
+            ExpertLease lease;
+            cache.begin_forward_pass();
+            check(cache.borrow(next, next_down, 0, lease) &&
+                  cache.borrow(gate, down, 1, lease) &&
+                  cache.borrow(gate, down, 0, lease) &&
+                  cache.retain_for_next_forward(gate, down, {0}, true),
+                  "seed future layer, union hit and retained old expert");
+            if (!pinned) lease.reset();
+            cache.begin_forward_pass();
+            ExpertProvider& provider = cache;
+            check(complete ? provider.request_prefill_union(gate, down, {2, 1})
+                           : provider.request_many(gate, down, {2, 1}),
+                  "submit miss before hit");
+            const bool reclaim = complete && !pinned;
+            check(cache.contains(gate, down, 0) != reclaim &&
+                  cache.contains(next, next_down, 0) == reclaim &&
+                  cache.contains(gate, down, 1) && cache.contains(gate, down, 2),
+                  "only a complete union may recycle an unpinned retained old expert");
+        }
+    }
+}
+
 void test_popularity_across_evictions() {
     for (bool global : {false, true}) {
         MoeExpertCache cache;
@@ -767,6 +803,7 @@ void test_aligned_reads() {
 
 int main() {
     test_layer_hints();
+    test_prefill_union_reclaims_old_experts();
     test_popularity_across_evictions();
     test_hint_does_not_refresh_cache();
     test_consumed_active_victim();

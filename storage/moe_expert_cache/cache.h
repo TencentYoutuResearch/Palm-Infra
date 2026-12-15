@@ -115,6 +115,8 @@ public:
                                std::vector<ExpertLease>&) override;
     bool request_many(const ExpertSource*, const ExpertSource*,
                       const std::vector<int>&) override;
+    bool request_prefill_union(const ExpertSource*, const ExpertSource*,
+                               const std::vector<int>&) override;
     uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*, size_t route_width,
                             bool exact = false) const override;
     bool schedule_prediction(std::function<void()> task) override;
@@ -402,10 +404,14 @@ private:
     const Entry* find_entry_locked(const MoeExpertTensorSource* gate_up,
                                    const MoeExpertTensorSource* down,
                                    int expert) const;
+    bool request_many_impl(const MoeExpertTensorSource* gate_up,
+                           const MoeExpertTensorSource* down,
+                           const std::vector<int>& experts, bool complete_union);
     Entry* reserve_entry_locked(const MoeExpertTensorSource* gate_up,
                                 const MoeExpertTensorSource* down, int expert,
                                 bool speculative = false,
-                                float prediction_confidence = 0.0f);
+                                float prediction_confidence = 0.0f,
+                                bool complete_union = false);
     std::unique_ptr<Entry> remove_entry_locked(Entry* entry,
                                                bool count_eviction);
     size_t layer_capacity_bytes_locked(int layer) const;

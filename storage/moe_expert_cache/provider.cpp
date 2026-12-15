@@ -281,6 +281,11 @@ bool MoeExpertCache::request_many(const ExpertSource* gate, const ExpertSource* 
     return request_many(expert_source(gate), expert_source(down), experts);
 }
 
+bool MoeExpertCache::request_prefill_union(const ExpertSource* gate, const ExpertSource* down,
+                                            const std::vector<int>& experts) {
+    return request_many_impl(expert_source(gate), expert_source(down), experts, true);
+}
+
 bool MoeExpertCache::retain_for_next_forward(
     const ExpertSource* gate, const ExpertSource* down,
     const std::vector<int>& experts, bool keep) {

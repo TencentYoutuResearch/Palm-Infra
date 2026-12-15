@@ -861,9 +861,12 @@ bool kernel_qwen3_moe(const std::vector<const Tensor*>& inputs,
         expert_stream.emplace(*gate_up_source->provider);
         const bool native_experts = seq_len > 1 && host_moe_ffn &&
             host_moe_ffn->prefers_native_experts();
-        if (!expert_stream->begin(gate_up_source, down_source, selected_experts,
-                                   {}, {}, {}, {}, /*with_shared=*/false,
-                                   /*native=*/native_experts)) {
+        const bool complete_union = seq_len > 1;
+        if ((complete_union && !gate_up_source->provider->request_prefill_union(
+                                   gate_up_source, down_source, selected_experts)) ||
+            !expert_stream->begin(gate_up_source, down_source, selected_experts,
+                                  {}, {}, {}, {}, /*with_shared=*/false,
+                                  /*native=*/native_experts, /*submit=*/!complete_union)) {
             std::fprintf(stderr, "MOE: failed to request expert weights\n");
             return false;
         }

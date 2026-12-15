@@ -98,6 +98,12 @@ public:
                                        std::vector<ExpertLease>&) { return false; }
     virtual bool request_many(const ExpertSource*, const ExpertSource*,
                               const std::vector<int>&) = 0;
+    // Only for the complete union of a multi-token block. A partial route
+    // or a streaming refill cannot exclude other experts in this layer.
+    virtual bool request_prefill_union(const ExpertSource* gate, const ExpertSource* down,
+                                       const std::vector<int>& experts) {
+        return request_many(gate, down, experts);
+    }
     // Optional next-layer hints. Capture the current pass before copying a
     // prediction input. Zero indicates that this target cannot accept hints.
     virtual uint64_t prefetch_epoch(const ExpertSource*, const ExpertSource*,
