@@ -264,6 +264,7 @@ bool MoeExpertCache::open(std::shared_ptr<mollm::RangeTransport> transport, size
         prefetch_in_flight_ = 0;
         layer_stats_.clear();
         last_evicted_epoch_.clear();
+        popularity_.clear();
     }
     // The in-flight depth belongs to the storage backend: each one has its own
     // sweet spot. A local NVMe saturates after a couple of reads, a network
@@ -1012,10 +1013,9 @@ std::unique_ptr<MoeExpertCache::Entry> MoeExpertCache::remove_entry_locked(
             (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) |
             static_cast<uint32_t>(entry->expert);
         last_evicted_epoch_[key] = forward_epoch_;
-        // The popularity outlives the entry: the router keeps choosing the
-        // same experts, and a count that restarts at every residency cannot
-        // tell a popular expert from a one-off.
-        popularity_[key] += entry->access_count;
+        // Reloading seeds access_count from popularity_, so it already
+        // includes all previous residencies of this expert.
+        popularity_[key] = entry->access_count;
     }
     return removed;
 }

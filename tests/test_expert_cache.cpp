@@ -155,6 +155,45 @@ void test_layer_hints() {
           stats.prefetch_load_bytes == 8, "one logical read per expert across hints and demand");
 }
 
+void test_popularity_across_evictions() {
+    for (bool global : {false, true}) {
+        MoeExpertCache cache;
+        const auto open_cache = [&] {
+            return cache.open(std::make_shared<PausedReads>(), 16, 1, false, false) &&
+                   cache.add_source(spec("g", 0)) && cache.add_source(spec("d", 12)) &&
+                   cache.set_global_capacity_pool(global);
+        };
+        check(open_cache(), "open two-slot popularity cache");
+        const auto* g = cache.find_source("g");
+        const auto* d = cache.find_source("d");
+        ExpertLease hot;
+        for (int i = 0; i < 6; ++i)
+            check(cache.borrow(g, d, 1, hot), "warm and pin the frequent expert");
+        // Keep one slot pinned so the other slot alternates between 0 and 2.
+        // Each reload and borrow adds two points. Expert 0 must score six,
+        // below the resident expert's seven, even after two evictions.
+        for (int id : {0, 2, 0, 2, 0}) {
+            ExpertLease streaming;
+            check(cache.borrow(g, d, id, streaming), "rotate the unpinned slot");
+        }
+        hot.reset();
+        ExpertLease next;
+        check(cache.borrow(g, d, 2, next) && cache.contains(g, d, 1) && !cache.contains(g, d, 0),
+              "reloading does not count historical accesses twice");
+        next.reset();
+
+        check(open_cache(), "reopen cache with the same layer and expert IDs");
+        g = cache.find_source("g");
+        d = cache.find_source("d");
+        for (int id : {0, 1, 2}) {
+            ExpertLease lease;
+            check(cache.borrow(g, d, id, lease), "fill reopened cache");
+        }
+        check(!cache.contains(g, d, 0) && cache.contains(g, d, 1),
+              "reopening starts with fresh popularity counters");
+    }
+}
+
 void test_hint_does_not_refresh_cache() {
     auto transport = std::make_shared<PausedReads>();
     MoeExpertCache cache;
@@ -728,6 +767,7 @@ void test_aligned_reads() {
 
 int main() {
     test_layer_hints();
+    test_popularity_across_evictions();
     test_hint_does_not_refresh_cache();
     test_consumed_active_victim();
     test_ready_queue();
