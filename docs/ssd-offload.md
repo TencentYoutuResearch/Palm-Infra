@@ -266,23 +266,18 @@ CUTLASS checkout. The tested CUTLASS revision is
 cmake -S . -B build_cuda -DMOLLM_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=121a \
     -DMOLLM_CUTLASS_ROOT=/path/to/cutlass
 cmake --build build_cuda -j
-export MOLLM_CUDA_V41_PACK_ATTENTION_FP8=1
-export MOLLM_CUDA_V41_CUTLASS_MXFP8=1
 ```
 
-Set the variables before loading the model. The master switch
-`MOLLM_CUDA_V41_CUTLASS_MXFP8=1` enables eligible prefill GEMMs with at
-least 128 input rows. Attention additionally needs the packed weight option.
+A CUTLASS build automatically enables eligible prefill GEMMs with at least
+128 input rows. No runtime switches are needed.
 
 - Attention Wq_b, Wo_a and Wo_b unpack exponent planes one group at a time
   into reusable CUDA scratch and preserve the BF16 output boundary.
 - The Engram projection reads resident E4M3 codes directly and expands
-  block scales into scratch. Set `MOLLM_CUDA_V41_CUTLASS_ENGRAM=0` to
-  use the original projection. This setting is independent of Engram I/O.
+  block scales into scratch. Engram I/O is unchanged.
 - The shared expert in the host MoE bridge reuses packed activations for
   gate and up, applies the existing clipped SwiGLU and BF16 rounding,
-  and packs the result for down. Set `MOLLM_CUDA_V41_CUTLASS_SHARED=0`
-  to disable it. This switch leaves routed MXFP4 experts unchanged.
+  and packs the result for down. Routed MXFP4 experts are unchanged.
 
 At shutdown, stderr reports the number of attention projections, Engram
 projections and shared FFNs that used CUTLASS. The model file and expert
@@ -290,8 +285,7 @@ cache layout stay unchanged. Tensor Core accumulation can change logits
 and generated tokens. Short inputs, unsupported layouts, single-token
 decode and DSpark verification retain their original paths.
 
-Set `MOLLM_CUDA_V41_CUTLASS_MXFP8=0` to disable all three paths. Leave
-`MOLLM_CUTLASS_ROOT` empty to build without a CUTLASS dependency.
+Leave `MOLLM_CUTLASS_ROOT` empty to build without a CUTLASS dependency.
 
 ### Engram reads during CUDA inference
 

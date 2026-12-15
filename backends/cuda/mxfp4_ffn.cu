@@ -762,7 +762,7 @@ HostFfnResult CudaBackend::Impl::run_shared_bf16(const Tensor& x, const Tensor& 
 #ifdef MOLLM_CUTLASS_MXFP8
         // Use only the original FFN's scratch budget. Admission must not depend
         // on spare capacity left by a previous request.
-        if (options.v41_cutlass_shared && !v41_verification && segment_mode == SegmentMode::NONE) {
+        if (!v41_verification && segment_mode == SegmentMode::NONE) {
             launched = launch_mxfp8_shared(x.ptr<float>(), g, u, d, out.ptr<float>(), tokens,
                 h, i, limit, moe_scratch, bytes, cudaStreamPerThread);
             if (launched == cudaSuccess) ++cutlass_shared_ffns;

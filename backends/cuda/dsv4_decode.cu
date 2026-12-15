@@ -169,7 +169,11 @@ bool CudaBackend::prepare_fp8_weight(const Tensor& t, bool grouped, bool& handle
         const size_t code_bytes = size_t(n) * k, scale_bytes = size_t((n + 31) / 32) * (k / 32);
         const bool attention_shape = grouped ? (n == 8192 && k == 4096)
             : ((n == 32768 && k == 1280) || (n == 5120 && k == 8192));
-        if (attention_shape && impl_->options.v41_pack_attention_fp8) {
+        bool pack_attention = impl_->options.v41_pack_attention_fp8;
+#ifdef MOLLM_CUTLASS_MXFP8
+        pack_attention |= impl_->policy.prefer_fp8_exponent_planes;
+#endif
+        if (attention_shape && pack_attention) {
             if (impl_->policy.prefer_fp8_exponent_planes) {
                 const PackedAttentionFp8Planes planes(t.ptr<uint8_t>(), n, k);
                 const size_t tags = planes.codes.size() * sizeof(uint32_t);
@@ -860,11 +864,11 @@ bool CudaBackend::try_fp8_decode_projection(const GraphNode& node,
             return false;
         size_t mx_bytes = 0;
 #ifdef MOLLM_CUTLASS_MXFP8
-        if (impl_->options.v41_cutlass_mxfp8 && !impl_->v41_verification &&
+        if (!impl_->v41_verification &&
             impl_->segment_mode == Impl::SegmentMode::NONE) {
             if (prepared->fp8_exponent_planes && impl_->bf16_output_request == output)
                 mx_bytes = mollm_cuda::mxfp8_prefill_scratch(int(tokens), rows, inner, groups);
-            else if (impl_->options.v41_cutlass_engram && !prepared->compact_fp8() &&
+            else if (!prepared->compact_fp8() &&
                      !grouped && rows == 25600 && inner == 6144)
                 mx_bytes = mollm_cuda::mxfp8_raw_scratch(int(tokens), rows, inner);
         }

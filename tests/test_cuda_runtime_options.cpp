@@ -23,8 +23,7 @@ const char* const names[] = {
     "MOLLM_CUDA_DISABLE_GEOMETRIC_GROWTH", "MOLLM_CUDA_DISABLE_NVFP4_MOE",
     "MOLLM_CUDA_DISABLE_NVFP4_GROUPING", "MOLLM_CUDA_DISABLE_RESIDENT_ROUTES",
     "MOLLM_CUDA_DISABLE_MOE_GRAPHS", "MOLLM_CUDA_DISABLE_MOE_DEMAND_WAIT",
-    "MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE", "MOLLM_CUDA_V41_CUTLASS_MXFP8",
-    "MOLLM_CUDA_V41_CUTLASS_ENGRAM", "MOLLM_CUDA_V41_CUTLASS_SHARED",
+    "MOLLM_CUDA_DENSE_PREFILL_FP32_REFERENCE",
     "MOLLM_CUDA_Q4_SMALL_BATCH", "MOLLM_CUDA_NVFP4_BATCH_PIPELINE",
     "MOLLM_CUDA_NVFP4_MMA_PREPARE_SINGLES", "MOLLM_CUDA_NVFP4_DOWN_ROW_SCALE_PREFETCH",
     "MOLLM_CUDA_QSA_GQA_REUSE", "MOLLM_CUDA_QSA_DECODE_SPLIT", "MOLLM_CUDA_STRIDED_RESHAPE_VIEWS",
@@ -70,19 +69,6 @@ int main() {
     expect(!defaults.disable_mxfp4_prefill_grouping &&
            with("MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING", "1").disable_mxfp4_prefill_grouping,
            "MXFP4 prefill grouping opt-out");
-    expect(!defaults.v41_cutlass_mxfp8 &&
-           !with("MOLLM_CUDA_V41_CUTLASS_MXFP8", "0").v41_cutlass_mxfp8 &&
-           with("MOLLM_CUDA_V41_CUTLASS_MXFP8", "1").v41_cutlass_mxfp8,
-           "CUTLASS MXFP8 prefill requires explicit opt-in");
-    const auto mx = with("MOLLM_CUDA_V41_CUTLASS_MXFP8", "1");
-    expect(!defaults.v41_cutlass_shared && !defaults.v41_cutlass_engram &&
-           mx.v41_cutlass_engram && mx.v41_cutlass_shared, "MXFP8 subpaths inherit opt-in");
-    setenv("MOLLM_CUDA_V41_CUTLASS_SHARED", "0", 1);
-    expect(!read_runtime_options().v41_cutlass_shared && read_runtime_options().v41_cutlass_engram,
-           "disable shared MXFP8 independently");
-    setenv("MOLLM_CUDA_V41_CUTLASS_ENGRAM", "0", 1);
-    expect(!read_runtime_options().v41_cutlass_engram && read_runtime_options().v41_cutlass_mxfp8,
-           "disable Engram MXFP8 independently");
     expect(!defaults.mxfp4_prefill_ready &&
            !with("MOLLM_CUDA_MXFP4_PREFILL_READY", "0").mxfp4_prefill_ready &&
            with("MOLLM_CUDA_MXFP4_PREFILL_READY", "1").mxfp4_prefill_ready,
