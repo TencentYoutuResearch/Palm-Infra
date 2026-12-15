@@ -1063,5 +1063,8 @@ int main() {
     check_v41_sparse_prefill(23, 111, true);
     check_v41_sparse_prefill(472, 137, false);
     check_v41_sparse_prefill(472, 472, true);
+    check_grouped_fp8_exponent_planes(1280, 1, 3);
+    check_grouped_fp8_exponent_planes(1280, 1, 4);
+    check_grouped_fp8_exponent_planes(1280, 1, 6);
     return 0;
 }

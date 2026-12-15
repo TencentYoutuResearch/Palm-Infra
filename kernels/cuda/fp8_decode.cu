@@ -381,8 +381,14 @@ __device__ __forceinline__ void fp8_exponent_plane_dot(
 #pragma unroll
         for (int token = 0; token < Tokens; ++token) {
             const auto* row = activation + token * Stride;
-            dots[token] = fmaf(fp8_stage_value(row[i]), value.x, dots[token]);
-            dots[token] = fmaf(fp8_stage_value(row[i + 1]), value.y, dots[token]);
+            if constexpr (std::is_same_v<Stored, uint32_t>) {
+                const unsigned pair_bits = row[i / 2];
+                dots[token] = fmaf(__uint_as_float(pair_bits << 16), value.x, dots[token]);
+                dots[token] = fmaf(__uint_as_float(pair_bits & 0xffff0000u), value.y, dots[token]);
+            } else {
+                dots[token] = fmaf(fp8_stage_value(row[i]), value.x, dots[token]);
+                dots[token] = fmaf(fp8_stage_value(row[i + 1]), value.y, dots[token]);
+            }
         }
     });
 #pragma unroll
@@ -390,14 +396,26 @@ __device__ __forceinline__ void fp8_exponent_plane_dot(
         sums[token] = fmaf(dots[token], scale, sums[token]);
 }
 
+// One 32-bit shared load feeds two FMAs. A 17-word stride keeps lanes
+// in different banks. The 8192 x 6 case needs the tighter 33-half layout.
+template <int Inner, int Tokens>
+struct PlaneStage {
+    static constexpr bool paired = Tokens >= 3 && !(Inner == 8192 && Tokens == 6);
+    using Stored = std::conditional_t<paired, uint32_t, std::conditional_t<(Tokens > 2), uint16_t, float>>;
+    static constexpr int pitch = paired ? 17 : 33;
+    static constexpr int stride = Inner / 32 * pitch;
+    static constexpr int bytes = stride * Tokens * sizeof(Stored);
+};
+
 template <int Inner, int Warps, bool Round, int Tokens = 1, bool SelectorsInPadding = false>
 __global__ __launch_bounds__(Warps * 32) void fp8_exponent_plane_gemm(
     const float* x, Fp8ExponentPlaneMatrix weight, float* y, int rows_per_group, int rows, int width) {
-    using Stored = std::conditional_t<(Tokens > 2), uint16_t, float>;
+    using Stage = PlaneStage<Inner, Tokens>;
+    using Stored = typename Stage::Stored;
     extern __shared__ uint32_t shared_words[];
     auto* activation = reinterpret_cast<Stored*>(shared_words);
     constexpr int groups = Inner / 32, bands = (groups + 31) / 32;
-    constexpr int activation_stride = groups * 33;
+    constexpr int activation_stride = Stage::stride;
     uint32_t* selectors = nullptr;
     if constexpr (SelectorsInPadding) {
         // Six 8192-wide rows fill the GB10 opt-in shared memory budget.
@@ -423,13 +441,20 @@ __global__ __launch_bounds__(Warps * 32) void fp8_exponent_plane_gemm(
     x += size_t(blockIdx.y) * Tokens * width + size_t(first / rows_per_group) * Inner;
 #pragma unroll
     for (int token = 0; token < Tokens; ++token) {
-        for (int i = threadIdx.x; i < Inner; i += blockDim.x) {
-            const int slot = token * activation_stride + i / 32 * 33 + i % 32;
-            const float value = x[size_t(token) * width + i];
-            // The input has already been rounded to E4M3 and scaled by a
-            // normal power of two. Its low 16 FP32 bits are zero.
-            if constexpr (Tokens > 2) activation[slot] = __float_as_uint(value) >> 16;
-            else activation[slot] = value;
+        const auto* input = x + size_t(token) * width;
+        // Scaled E4M3 inputs have zero low 16 FP32 bits.
+        if constexpr (Stage::paired) {
+            for (int i = threadIdx.x; i < Inner / 2; i += blockDim.x) {
+                const float2 pair = make_float2(input[2 * i], input[2 * i + 1]);
+                activation[token * activation_stride + i / 16 * Stage::pitch + i % 16] =
+                    __byte_perm(__float_as_uint(pair.x), __float_as_uint(pair.y), 0x7632);
+            }
+        } else {
+            for (int i = threadIdx.x; i < Inner; i += blockDim.x) {
+                const int slot = token * activation_stride + i / 32 * Stage::pitch + i % 32;
+                if constexpr (Tokens > 2) activation[slot] = __float_as_uint(input[i]) >> 16;
+                else activation[slot] = input[i];
+            }
         }
     }
     __syncthreads();
@@ -457,7 +482,7 @@ __global__ __launch_bounds__(Warps * 32) void fp8_exponent_plane_gemm(
         }
         const uint32_t offset = weight.offsets[size_t(row) * bands + band] + prefix - bytes;
         fp8_exponent_plane_dot<Tokens, activation_stride>(weight, block, offset, tags, select,
-            activation + g * 33, detail::e8m0(scales[g]), sums);
+            activation + g * Stage::pitch, detail::e8m0(scales[g]), sums);
     }
 #pragma unroll
     for (int token = 0; token < Tokens; ++token) {
@@ -633,7 +658,7 @@ cudaError_t launch_fp8_exponent_plane_projection(const float* x, Fp8ExponentPlan
         auto launch_rows = [&](auto size) {
             constexpr int chunk = decltype(size)::value;
             constexpr int threads = (chunk == 1 ? count : reuse_warps) * 32;
-            constexpr int bytes = k_width / 32 * 33 * chunk * (chunk > 2 ? sizeof(uint16_t) : sizeof(float));
+            constexpr int bytes = PlaneStage<k_width, chunk>::bytes;
             constexpr bool selectors_in_padding = k_width == 8192 && chunk == 6;
             constexpr int selector_bytes = selectors_in_padding ? 0 : 16 * sizeof(uint32_t);
             const int blocks = (tokens - done) / chunk;
