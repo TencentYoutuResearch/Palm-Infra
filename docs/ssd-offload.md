@@ -287,6 +287,19 @@ decode and DSpark verification retain their original paths.
 
 Leave `MOLLM_CUTLASS_ROOT` empty to build without a CUTLASS dependency.
 
+### DeepSeek V4.1 runtime context
+
+For V4.1 text packages, set `--n-ctx` for the prompt plus generated tokens.
+The engine can grow the compressed KV, index key and candidate buffers at
+load time beyond the capacity recorded by the converter. For example, a
+1017 package exported with a 1024-token context can run with `--n-ctx 4096`.
+The engine keeps the sliding window and RoPE settings from the model.
+Larger contexts require additional memory. Prefill chunk limits still apply.
+
+The CUDA index fast path handles up to 1024 visible compressed keys per
+layer. Longer prefixes can use the existing CPU index fallback. The visible
+key count depends on the layer's compression ratio.
+
 ### Engram reads during CUDA inference
 
 For mapped DeepSeek V4.1 packages with direct Engram reads, CUDA can start

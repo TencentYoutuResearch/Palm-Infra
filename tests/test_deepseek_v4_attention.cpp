@@ -3,6 +3,7 @@
 #include "core/bf16.h"
 #include "backends/cpu/backend.h"
 #include "graph/execute.h"
+#include "engine/deepseek_v41_context.h"
 #include "graph/graph.h"
 #include "kernels/cpu/matmul/matmul.h"
 #include "runtime/threading.h"
@@ -250,6 +251,40 @@ int main() {
             CHECK(step_ok && step_cache == full_cache && step_ids == full_ids,
                   "V4.1 parallel indexer matches incremental causal keys and selections");
         }
+    }
+
+    for (int ratio : {1, 2}) {
+        Graph graph;
+        graph.nodes.resize(8);
+        auto& nodes = graph.nodes;
+        for (int i = 0; i < 4; ++i) {
+            nodes[i].params.str = {"aux_state" + std::to_string(i)};
+            nodes[i].out_shape[0] = i == 3 ? 128 : 512;
+            nodes[i].out_shape[1] = i == 0 ? 128 : (i == 2 ? 2 : 1024 / ratio);
+        }
+        nodes[4].op_type = OpType::DSV41_CANDIDATE_BUFFER;
+        nodes[4].out_prec = Precision::RAW_U8;
+        nodes[4].out_shape[0] = 1024 / ratio;
+        nodes[4].dim_expr[1] = {DIM_SEQ, 0};
+        nodes[5].op_type = OpType::DSV41_COMPRESS_KV;
+        nodes[5].params.i32 = {ratio};
+        nodes[5].inputs = {0, 0, 0, 2, 1, 0, 0};
+        for (int i : {6, 7}) {
+            nodes[i].op_type = OpType::DSV41_INDEX;
+            nodes[i].params.i32 = {ratio, 0, 0, i == 6, i == 6 ? 1 : -1};
+            nodes[i].inputs = {0, 0, 0, 3, 4, 0, 0};
+        }
+        CHECK(mollm::grow_v41_context(graph, 1024, 512) && nodes[1].out_shape[1] == 1024 / ratio,
+              "short contexts preserve the package layout");
+        nodes[7].inputs[4] = 99;
+        CHECK(!mollm::grow_v41_context(graph, 1024, 4097) && nodes[1].out_shape[1] == 1024 / ratio,
+              "invalid shared V4.1 candidate input rejects growth before resizing");
+        nodes[7].inputs[4] = 4;
+        CHECK(mollm::grow_v41_context(graph, 1024, 4097) &&
+                  nodes[1].out_shape[1] == 4097 / ratio && nodes[3].out_shape[1] == 4097 / ratio &&
+                  nodes[4].out_shape[0] == 4097 / ratio && nodes[4].dim_expr[1].kind == DIM_SEQ &&
+                  nodes[0].out_shape[1] == 128 && nodes[2].out_shape[1] == 2,
+              "runtime V4.1 context grows KV, shared index and mask but preserves ring and partial");
     }
 
     {

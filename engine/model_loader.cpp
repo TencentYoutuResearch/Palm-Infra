@@ -1,4 +1,5 @@
 #include "engine/engine.h"
+#include "engine/deepseek_v41_context.h"
 #include "kernels/cpu/models/deepseek_v41.h"
 #include "engine/logical_prefill.h"
 #include "engine/routed_expert_weight.h"
@@ -669,6 +670,18 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
                              g.graph_inputs.end());
     }
 
+    const auto model_variant = package_metadata_.find("model_variant");
+    const bool v41_package = model_variant != package_metadata_.end() &&
+                             model_variant->second == "deepseek-v4.1";
+    if (v41_package && (&g == &graph_prefill_ || &g == &graph_decode_)) {
+        const auto ctx = package_metadata_.find("n_ctx");
+        if (ctx == package_metadata_.end() ||
+            !mollm::grow_v41_context(g, std::atoi(ctx->second.c_str()), cfg_.n_ctx)) {
+            std::fprintf(stderr, "Engine: invalid DeepSeek-V4.1 context or auxiliary state layout\n");
+            return false;
+        }
+    }
+
     // Repair legacy Hy4 graph conventions in memory, without rewriting the
     // weight package: GGUF rotary pairing and the shared-expert clamp.
     const auto architecture = package_metadata_.find("architecture");
@@ -780,9 +793,6 @@ bool LLMEngine::load_graph(Graph& g, ExecContext& exec_ctx, const char* path,
     }
 
     const auto routed_expert_rows = mollm::routed_fp16_expert_rows(g);
-    const auto model_variant = package_metadata_.find("model_variant");
-    const bool v41_package = model_variant != package_metadata_.end() &&
-                             model_variant->second == "deepseek-v4.1";
     const bool build_cpu_weight_sidecars =
         !(already_loaded && &g == &graph_mtp_ && cfg_.device == Device::CUDA) &&
         (!accelerator_backend_ ||
@@ -1920,13 +1930,17 @@ bool LLMEngine::load_impl(const EngineConfig& cfg) {
         char* context_end = nullptr;
         const long package_context =
             std::strtol(context_it->second.c_str(), &context_end, 10);
-        if (!context_end || *context_end != '\0' || package_context <= 0) {
+        if (!context_end || *context_end != '\0' || package_context <= 0 ||
+            package_context > std::numeric_limits<int>::max()) {
             fprintf(stderr,
                     "Engine: %s package has invalid n_ctx metadata\n",
                     hy4 ? "Hy4" : "DeepSeek-V4");
             return false;
         }
-        if (cfg_.n_ctx > package_context) {
+        const auto variant = package_metadata_.find("model_variant");
+        const bool runtime_capacity = !hy4 && variant != package_metadata_.end() &&
+                                      variant->second == "deepseek-v4.1";
+        if (cfg_.n_ctx > package_context && !runtime_capacity) {
             fprintf(
                 stderr,
                 "Engine: requested n_ctx=%d exceeds this %s "
