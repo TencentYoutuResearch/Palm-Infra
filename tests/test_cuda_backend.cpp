@@ -2726,7 +2726,9 @@ bool test_gdn(CudaBackend& backend, bool sigmoid_output_gate = false) {
             graph.nodes[10].out_shape[0] = output_width;
             graph.nodes[10].out_shape[1] = sequence_length;
             graph.nodes[10].inputs = {9, 1, 2, 3, 4, 5, 6, 7};
-            const bool reclaim=contract && backend.independent_stateful_mutable_input(graph.nodes[10])==7;
+            // Prefill planning enables graph output recycling even when decode
+            // capture is active. Only the GDN state input must survive.
+            const bool reclaim = contract;
             graph.nodes[11].op_type = OpType::ADD; graph.nodes[11].inputs = {3, 3};
             graph.nodes[12].op_type = OpType::ADD; graph.nodes[12].inputs = {11, 11};
             graph.nodes[13].op_type = OpType::ADD; graph.nodes[13].inputs = {10, 10};
@@ -3674,7 +3676,9 @@ bool test_conservative_shortconv_graph(CudaBackend& backend, bool ple_conv = fal
         graph.nodes[5].op_type = ple_conv ? OpType::PLE_DILATED_CONV : OpType::SHORTCONV;
         graph.nodes[5].inputs = {4, 1, 2};
         graph.nodes[5].params.i32 = ple_conv ? std::vector<int32_t>{3, 2, 3} : std::vector<int32_t>{4, 3};
-        const bool reclaim=contract && backend.independent_stateful_mutable_input(graph.nodes[5])==2;
+        // The prefill recycling scope exposes the SHORTCONV contract. PLE
+        // convolution keeps the conservative lifetime in every mode.
+        const bool reclaim = contract && !ple_conv;
         graph.nodes[6].op_type = OpType::ADD; graph.nodes[6].inputs = {0, 0};
         graph.nodes[7].op_type = OpType::ADD; graph.nodes[7].inputs = {6, 6};
         graph.nodes[8].op_type = OpType::ADD; graph.nodes[8].inputs = {5, 5};
