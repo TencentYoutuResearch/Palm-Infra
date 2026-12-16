@@ -255,6 +255,24 @@ polling for all expert queues.
 On macOS the file transport requests uncached access with `F_NOCACHE` and
 serves reads with the existing worker pool.
 
+### DeepSeek V4.1 MXFP4 expert options
+
+The default converter writes the original E8M0 scales. For 5120 × 2304
+experts, `models/deepseek_v41.py --compact-expert-scales` also writes an
+optional CUDA lookup mask after each expert's raw scales. The mask encodes
+rows containing only E8M0 codes 120 and 121. Other rows use the original
+scales. This increases the package size and the bytes per cache slot.
+Existing packages work without conversion.
+
+CUDA groups compatible prefill rows by default. Set
+`MOLLM_CUDA_MXFP4_PREFILL_READY=1` to batch ready experts on the supported
+coherent host path. Setting `MOLLM_CUDA_DISABLE_MXFP4_PREFILL_GROUPING=1`
+disables both optimizations for comparison.
+
+`MOLLM_SSD_IO_DEPTH` overrides the requested expert read queue depth with
+a positive integer. The transport can cap the depth. By default the
+requested depth follows the configured number of I/O workers.
+
 ### Optional CUTLASS MXFP8 prefill on DGX Spark
 
 For DeepSeek V4.1 Flash 1017, configure a CUDA build with an existing

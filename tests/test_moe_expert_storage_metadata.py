@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Smoke tests for MoE expert storage package metadata."""
 
+import io
 import json
 import os
 import struct
@@ -12,7 +13,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "models"))
 
+from safetensors_stream import SafeTensorSlice, aggregate_mxfp4_experts
 from transpile import (
+    WEIGHT_FLAG_MXFP4_COMPACT_SCALES,
     GraphBuilder,
     Precision,
     StreamedWeight,
@@ -36,8 +39,54 @@ def read_package_weights_offset(path: str) -> int:
         return struct.unpack_from("<Q", f.read(128), 88)[0]
 
 
+def check_mxfp4_scale_masks(root: Path):
+    """Keep both raw projections before the optional masks of each expert."""
+    tensors = {}
+    names = []
+    matrices = []
+    original_scales = []
+    masks = []
+    for i in range(4):
+        # Two experts, each with gate and up. Exercise both sides of bit 32.
+        name = f"matrix{i}"
+        names.append(name + ".weight")
+        codes = bytes([i]) * (2 * 64 * 16)
+        scales = bytearray([120] * 128)
+        scales[i] = scales[32 + i] = 121
+        scales[64] = 119  # The second row must use its original E8M0 bytes.
+        matrices.append(codes)
+        masks.append(struct.pack("<6I", 0, 1 << i, 1 << i, 1, 0, 0))
+        path = root / name
+        path.write_bytes(codes + scales)
+        tensors[names[-1]] = SafeTensorSlice(
+            names[-1], "I8", (2, 1024), WeightByteRange(str(path), 0, len(codes)))
+        tensors[name + ".scale"] = SafeTensorSlice(
+            name + ".scale", "F8_E8M0", (2, 64),
+            WeightByteRange(str(path), len(codes), len(scales)))
+        original_scales.append(bytes(scales))
+
+    class Index:
+        tensor = staticmethod(tensors.__getitem__)
+
+    for compact in (False, True):
+        weight = aggregate_mxfp4_experts(
+            Index(), names, interleave_expert_count=2, compact_scales=compact)
+        assert bool(weight.header()["flags"] & WEIGHT_FLAG_MXFP4_COMPACT_SCALES) == compact
+        payloads = list(weight.expert_payloads())
+        assert len(payloads) == 2
+        for expert, ranges in enumerate(payloads):
+            output = io.BytesIO()
+            weight._copy_ranges(output, ranges, chunk_size=64)
+            pair = slice(2 * expert, 2 * expert + 2)
+            expected = b"".join(matrices[pair] + original_scales[pair])
+            if compact:
+                expected += b"".join(masks[pair])
+            assert output.getvalue() == expected
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
+        check_mxfp4_scale_masks(Path(tmp))
         weights_dir = Path(tmp) / "weights"
         weights_dir.mkdir()
 
